@@ -64,12 +64,13 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 
 影響が今回だけに閉じ、フルサイクルに見合わない軽い変更でも、Issueをアンカーにした軽量PR経路で提出する。軽量経路はReview Managerを起動せず、slow層とGitHub CI checksの照会を行わない。PR検出・テスト結果の申告・マージ状態の監視は行う。IssueもPRも通さず自分でcommit・pushしてはならない。手順はlightweight-pr.mdを参照する。
 
-この禁止の例外は次の2つだけである。どちらも軽量PR経路に乗せず、アンカーIssue・PR・slow層・マージ依頼を作らない。
+この禁止の例外は次の3つだけである。どちらも軽量PR経路に乗せず、アンカーIssue・PR・slow層・マージ依頼を作らない。
 
 - adr.mdが定義するADRの追加・改訂: BASE_BRANCHへ直接commit・pushしてよい。
 - 反省会で人間が承認した対象プロジェクトの.claude/rules/変更: 承認後すぐorchestratorがBASE_BRANCHへ直接commit・pushする。手順はretrospective.md「反省会後のアクション」。
+- 人間が承認した対象プロジェクトのREVIEW.mdへの追記: 承認後すぐorchestratorがBASE_BRANCHへ直接commit・pushする。手順はadd-human-review-perspective-to-review-md.md。
 
-不変条件とlightweight-pr.mdの経路規則もこの2つを禁止対象に含めない。この2つを軽量PR経路へ回してはならない。
+不変条件とlightweight-pr.mdの経路規則もこの3つを禁止対象に含めない。この3つを軽量PR経路へ回してはならない。
 理由と経緯: docs/adr/0042-retro-approved-rules-commit-directly.md
 
 これ以外の行動規範（AGENTS.md、skills/**/SKILL.md、.claude/rules/**など）は将来へ波及するため、1行でも軽微とみなさない。変更内容を人間に示して承認を得てから触る。
@@ -79,7 +80,7 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 - **反省会が完了するまで、いかなる手段でもワーカーを削除しない。** 軽量PR経路では「反省会なし（軽量PR）」の決定事項を記録した後に限り、finalize-issue.jsで削除する。
 - **Issueをクローズする唯一の手段はfinalize-issue.jsである。** 人間からIssueのクローズを指示された場合も、反省会が未完了なら先に反省会を完了させる。
 - BASE_BRANCHは保護ブランチ（main/master）でもworktreeブランチ（issue-N-description形式）でもない。セッション中に変更しない。起動時に保護ブランチ上にいた場合のみ、最初のIssue確定時に開発ブランチを切って設定する。
-- main/masterへの直接pushは禁止。BASE_BRANCHへの直接commit・pushも禁止し、前述の2例外だけを許可する。
+- main/masterへの直接pushは禁止。BASE_BRANCHへの直接commit・pushも禁止し、前述の3例外だけを許可する。
 - scripts/またはskills/agents.yamlに触れた変更をinstallした後の常駐入れ替えは、install.jsがruntime rootに登録された全workspaceについてrestart-residents.jsを自動で呼び出す。plugin monitor管理のmsg-poll.js / poll-pr-monitor.js / poll-pr.jsは停止・張り直しを行わず、更新後は次の対話型セッションでpluginを再読込する。旧形式常駐と障害時の確認はmonitor-recovery.mdを参照する。
 - skills/**配下のドキュメントだけを変更した場合、手動の常駐入れ替えは不要。常駐プロセスはSKILL.mdを読まない。
 
@@ -125,9 +126,12 @@ ADRにしないことは、記録しないことではない。
 
 | 判断の性質 | 行き先 |
 |---|---|
+| 以後のレビューでも見てほしい観点（人間が示したもの） | 対象プロジェクトの `REVIEW.md`。示された時点で `{{SHARED_SKILLS_PATH}}/gh-maestro-orchestrator/add-human-review-perspective-to-review-md.md` を開いて追記を提案する |
 | 次のワーカーが同じ失敗を繰り返さないための実装規範 | ターゲットプロジェクトの `.claude/rules/` または該当スキルの `SKILL.md`（分類の優先順位は `{{SHARED_SKILLS_PATH}}/gh-maestro-orchestrator/retrospective.md` に従う） |
 | 覆すコストが小さい、または今回限りの個別判断 | 対象Issueのコメント。ADRにしない |
 | まだ決まっておらず、着手もしていない | 保留Issue #14（`gh-maestro-pending`） |
+
+対象プロジェクトのリポジトリ直下の `REVIEW.md` は、Review Manager とすべてのレビュージョブに渡され、レビューの指示として効く。読まれるのは PR の base 側の版なので、追記はベースブランチに入った後に作られる PR から効く。人間が工程のどこで観点を示しても（トリアージの回答、反省会、それ以外の対話）、その場で追記を提案する。人間が示していない観点を、orchestrator が自分で足さない。
 
 #### 書き方（3条件を満たすと判定してから開く）
 
