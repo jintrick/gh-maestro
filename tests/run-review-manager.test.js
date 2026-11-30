@@ -85,6 +85,72 @@ test('buildPrompt normalizes backslash paths to forward slashes', () => {
   assert.match(prompt, /C:\/ws\/\.gh-maestro\/records\/pr\/5\/review\/manifest\.json/);
 });
 
+test('RMの両フェーズへ同じbase側REVIEW.md本文を渡す', () => {
+  const snapshot = { baseRefOid: 'a'.repeat(40), status: 'present', blobOid: 'b'.repeat(40) };
+  const content = 'Do not report minor style issues.\n';
+  const phase1 = buildPrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    mainGhDir: 'C:\\main\\.gh-maestro', skillPath: SKILL_MD,
+    reviewInstructionsSnapshot: snapshot,
+    reviewInstructionsContent: content,
+  });
+  const phase2 = buildFinalizePrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    outputFile: 'C:\\ws\\manager.json', mainGhDir: 'C:\\main\\.gh-maestro',
+    resultsFile: 'C:\\ws\\results.json', skillPath: SKILL_MD,
+    reviewInstructionsSnapshot: snapshot,
+    reviewInstructionsContent: content,
+  });
+
+  for (const result of [phase1.prompt, phase2.prompt]) {
+    assert.match(result, /base commit a{40}/);
+    assert.match(result, /blob b{40}/);
+    assert.match(result, /Do not report minor style issues\./);
+  }
+});
+
+test('superviseReviewManager: base OID取得失敗の操作と理由を不完全レビュー通知へ残す', async () => {
+  const testDir = path.join(tmpBase, 'base-oid-notification');
+  fs.mkdirSync(testDir, { recursive: true });
+  const ghDir = path.join(testDir, '.gh-maestro');
+  const lockFile = path.join(ghDir, 'records', 'pr', '819', 'review', 'manager.running');
+  const startingFile = reviewManagerStartingPath(lockFile);
+  const startupToken = 'base-oid-notification-token';
+  fs.mkdirSync(path.dirname(startingFile), { recursive: true });
+  fs.writeFileSync(startingFile, JSON.stringify({ pid: process.pid, startTime: null, token: startupToken }), 'utf8');
+
+  const previousStartupToken = process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN;
+  process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN = startupToken;
+  const notifications = [];
+  let result;
+  try {
+    result = await superviseReviewManager({
+      pr: '819', repo: 'owner/repo', issue: '819', workspace: testDir,
+      ghDir, lockFile, logFile: path.join(testDir, 'rm.log'),
+      outputFile: path.join(ghDir, 'records', 'pr', '819', 'review', 'manager.json'),
+      deadlineMs: 30000, log: () => {}, signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: false, error: 'PR #819 のbase取得に失敗しました: gh unavailable' }),
+      notifyReviewInputFailureFn: input => {
+        notifications.push(input);
+        return { posted: true, commentUrl: 'https://github.com/owner/repo/pull/819#issuecomment-1' };
+      },
+    });
+  } finally {
+    if (previousStartupToken === undefined) {
+      delete process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN;
+    } else {
+      process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN = previousStartupToken;
+    }
+  }
+
+  assert.equal(result.outcome, 'setup-failed');
+  assert.match(result.reason, /gh unavailable/);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].commentBody, /base側 base OID取得失敗.*PR #819 のbase取得に失敗しました: gh unavailable/);
+  assert.equal(notifications[0].failureLabel, 'base側 base OID取得失敗');
+  assert.match(notifications[0].failureDetail, /gh unavailable/);
+});
+
 // ── buildFinalizePrompt（フェーズ2: 統合・完否判断） ──────────────────────
 
 // ── runJobsDeterministically / judgeJobRun（決定論的ジョブ実行・モデル介入なし） ──
@@ -596,6 +662,7 @@ test('superviseReviewManager: setupReviewWorktree失敗時もmanager.startingを
       deadlineMs: 30000,
       log,
       signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: true, baseSha: 'a'.repeat(40) }),
     });
   } finally {
     if (previousStartupToken === undefined) {

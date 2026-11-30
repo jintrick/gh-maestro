@@ -10,6 +10,7 @@ const checkpoint = require('../../scripts/shared/review-checkpoint');
 const processLiveness = require('../../scripts/shared/process-liveness');
 const { validateManifest, ALL_LEAF_IDS, TRUNK_TO_LEAVES } = require('../../scripts/run-review-jobs');
 const { buildReviewManagerLaunchSpec } = require('../../scripts/shared/worker-factory');
+const { createFakeGh } = require('../helpers/fake-gh');
 
 const root = path.resolve(__dirname, '../..');
 const worker = path.join(root, 'tests/fixtures/review-resume-worker.js');
@@ -18,9 +19,10 @@ function command(cmd, args, opts = {}) {
   assert.equal(r.status, 0, `${cmd}: ${r.stderr || r.error}`);
   return r.stdout.trim();
 }
-function plan(head) {
+function plan(head, baseRefOid = head) {
   const leaves = ALL_LEAF_IDS.map(id => ({ id, trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0], decision: 'adopted', rationale: null }));
   return { pr: 11, repo: 'o/r', headRefOid: head, changedFiles: ['fixture.txt'], coverage_ledger: { leaves },
+    reviewInstructions: { baseRefOid, status: 'absent' },
     jobs: [{ id: 'first', leaf_ids: [ALL_LEAF_IDS[0]], aspect: 'Correctness' }, { id: 'second', leaf_ids: ALL_LEAF_IDS.slice(1), aspect: 'Correctness' }], parallelism: 'parallel' };
 }
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -67,13 +69,21 @@ async function scenario(mode) {
     command('git', ['init', '--bare', remote], { env });
     command('git', ['-C', ws, 'remote', 'add', 'origin', remote], { env });
     command('git', ['-C', ws, 'push', 'origin', 'HEAD:refs/pull/11/head'], { env });
+    const fakeGh = createFakeGh({
+      binDir: path.join(base, 'bin'),
+      baseEnv: env,
+      fixtures: [{
+        match: ['pr', 'view', '11', '--repo', 'o/r', '--json', 'baseRefOid'],
+        stdout: JSON.stringify({ baseRefOid: head }),
+      }],
+    });
     const config = path.join(home, '.gh-maestro');
     fs.mkdirSync(config, { recursive: true });
     fs.writeFileSync(path.join(config, 'config.json'), JSON.stringify({ skillAgentMap: { 'gh-maestro-reviewer': 'claude' }, agents: { claude: { command: process.execPath, extraArgs: [worker], nonInteractiveTokens: [], promptDelivery: 'positional' } } }));
     fs.cpSync(path.join(root, 'skills/gh-maestro-reviewer'), path.join(config, 'skills/gh-maestro-reviewer'), { recursive: true });
     const skill = path.join(home, '.claude/skills/gh-maestro-reviewer');
     fs.mkdirSync(skill, { recursive: true }); fs.writeFileSync(path.join(skill, 'SKILL.md'), 'fixture');
-    const original = plan(mode === 'head-change' ? 'different-head' : head);
+    const original = plan(mode === 'head-change' ? 'different-head' : head, head);
     fs.writeFileSync(path.join(fixture, 'plan.json'), JSON.stringify(plan(head)));
     const saved = checkpoint.create(ws, 11, original, validateManifest);
     saved.state.attempts = 1;
@@ -82,7 +92,7 @@ async function scenario(mode) {
     const oldWorktree = path.join(ws, '.gh-maestro/worktrees/review-pr-11');
     fs.mkdirSync(oldWorktree, { recursive: true }); fs.writeFileSync(path.join(oldWorktree, 'old-marker'), 'old');
     const args = [path.join(root, 'scripts/start-review-manager.js'), ...(mode === 'fresh' ? [] : ['--resume']), '11', 'o/r', ws, '1'];
-    command(process.execPath, args, { env });
+    command(process.execPath, args, { env: fakeGh.env });
     safeToCleanup = false;
     const runningPath = path.join(ws, '.gh-maestro/records/pr/11/review/manager.running');
     await waitUntil(() => fs.existsSync(runningPath), 'manager registration');

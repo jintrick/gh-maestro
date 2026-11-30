@@ -29,7 +29,15 @@ const { parseFlags } = require('./shared/workspace');
 const { parseJsonText, readJsonFile } = require('./shared/json-file');
 const { toWinPath } = require('./shared/win-path');
 const checkpoint = require('./shared/review-checkpoint');
-const { validateManifest } = require('./run-review-jobs');
+const {
+  validateManifest,
+  validateReviewInstructionRanges,
+  notifyManifestProblem,
+  buildReviewInstructionsFailureComment,
+} = require('./run-review-jobs');
+const { readPrBase, FULL_SHA_RE } = require('./shared/pr-view');
+const { readFileEntryAtRef } = require('./shared/git-ref');
+const { verifyReviewInstructionsSnapshot } = require('./shared/review-instructions');
 const { _validateAgainstSchema } = require('./shared/json-schema');
 const { VALID_ASPECTS, VALID_SEVERITIES, FINDING_REQUIRED_FIELDS } = require('./shared/review-aspects');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
@@ -40,6 +48,14 @@ const DEFAULT_DEADLINE_MS = 30 * 60 * 1000; // 30 minutes
 const GRACEFUL_SHUTDOWN_GRACE_MS = 5000; // 5 seconds for child process to exit normally
 
 let _recordCycleEvent = recordCycleEvent;
+
+class ReviewInstructionAcquisitionError extends Error {
+  constructor(stage, message) {
+    super(message);
+    this.name = 'ReviewInstructionAcquisitionError';
+    this.stage = stage;
+  }
+}
 
 const USAGE = `run-review-manager.js — Review Managerをheadless起動してPRレビューを実行する
 
@@ -103,6 +119,127 @@ RE_REVIEW=${toUnix(reReviewPath)}
 RE_REVIEW に指定されたファイルも読み、PRIOR_FINDINGS の扱いに関する手順に従ってください。`;
 }
 
+function reviewInstructionsPromptSuffix(snapshot, content) {
+  if (!snapshot || snapshot.status !== 'present') return '';
+  return `
+出典は PR base commit ${snapshot.baseRefOid} のルート REVIEW.md（blob ${snapshot.blobOid}）です。この全文をレビュー方針として適用してください。確認項目は担当可能な既存の葉・幹へ割り当て、manifestのjobへ必要に応じて reviewInstructionRanges（1始まりのstartLine/endLine配列）を記録してください。指示本文やbase/blob OIDはmanifestへ転記しないでください。既存のレビュー成果物契約と4幹は維持してください。
+
+<REVIEW.md>
+${content}
+</REVIEW.md>`;
+}
+
+function readReviewInstructionsAtBase(workspace, baseRefOid) {
+  const result = readFileEntryAtRef(workspace, baseRefOid, 'REVIEW.md');
+  if (result.status === 'unknown') {
+    throw new ReviewInstructionAcquisitionError(
+      'REVIEW.md',
+      `base ${baseRefOid} のルート REVIEW.md の確認・読み取りに失敗しました: ${result.reason}`,
+    );
+  }
+  if (result.status === 'absent') {
+    return { snapshot: { baseRefOid, status: 'absent' }, content: '' };
+  }
+  return {
+    snapshot: { baseRefOid, status: 'present', blobOid: result.objectId },
+    content: result.content,
+  };
+}
+
+function loadReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef) {
+  const result = verifyReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef);
+  if (result.ok) return { snapshot, content: result.content };
+
+  const base = snapshot && snapshot.baseRefOid ? `base ${snapshot.baseRefOid} の` : '';
+  let detail;
+  if (result.kind === 'presence-mismatch') {
+    detail = `REVIEW.mdの有無がcheckpointと一致しません (${result.actual})`;
+  } else if (result.kind === 'blob-mismatch') {
+    detail = `REVIEW.md blob OIDがcheckpointと一致しません (${result.actualBlobOid})`;
+  } else if (result.kind === 'invalid-snapshot') {
+    detail = 'REVIEW.md snapshotの形式が不正です';
+  } else {
+    detail = `REVIEW.mdの読み取りに失敗しました (${result.fileStatus}: ${result.detail || '原因不明'})`;
+  }
+  throw new ReviewInstructionAcquisitionError('REVIEW.md snapshot', `${base}${detail}`);
+}
+
+function ensureCommitAvailable(workspace, oid) {
+  if (!FULL_SHA_RE.test(oid)) throw new ReviewInstructionAcquisitionError('base commit', `base commit OIDが不正です: ${oid}`);
+  try {
+    const objectSpec = `${oid}^{commit}`;
+    const check = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
+    if (check.status === 0) return;
+
+    const fetched = spawnSync('git', ['-C', workspace, 'fetch', '--no-tags', 'origin', oid], { encoding: 'utf8', stdio: 'pipe' });
+    if (fetched.status !== 0) {
+      throw new ReviewInstructionAcquisitionError(
+        'base commit',
+        `base commit ${oid} のfetchに失敗しました: ${(fetched.stderr || '').toString().trim() || fetched.error?.message || `exit ${fetched.status}`}`,
+      );
+    }
+    const verify = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
+    if (verify.status !== 0) {
+      throw new ReviewInstructionAcquisitionError(
+        'base commit',
+        `base commit ${oid} をfetch後に確認できません: ${(verify.stderr || '').toString().trim() || verify.error?.message || `exit ${verify.status}`}`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ReviewInstructionAcquisitionError) throw error;
+    throw new ReviewInstructionAcquisitionError(
+      'base commit',
+      `base commit ${oid} の存在確認またはfetchに失敗しました: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function reportReviewInstructionFailure({
+  workspace,
+  pr,
+  repo,
+  error,
+  reviewWtDir = null,
+  notifyFn = notifyManifestProblem,
+  log = () => {},
+}) {
+  const stage = error && typeof error.stage === 'string' ? error.stage : 'REVIEW.md';
+  const operation = `base側 ${stage}取得`;
+  const detail = `${operation}失敗: ${error instanceof Error ? error.message : String(error)}`;
+  let notification;
+  try {
+    notification = notifyFn({
+      workspace,
+      pr,
+      repo,
+      commentBody: buildReviewInstructionsFailureComment(pr, detail),
+      failureLabel: `${operation}失敗`,
+      failureDetail: detail,
+    });
+  } catch (notifyError) {
+    notification = { posted: false, error: notifyError && notifyError.message ? notifyError.message : String(notifyError) };
+  }
+
+  let notificationResult;
+  if (notification && notification.posted) {
+    notificationResult = `不完全レビュー通知に記録しました${notification.commentUrl ? `: ${notification.commentUrl}` : ''}`;
+  } else if (notification && notification.skipped) {
+    notificationResult = '不完全レビュー通知は既存の通知済みセンチネルでスキップされました';
+  } else {
+    notificationResult = `不完全レビュー通知にも失敗しました: ${notification && notification.error ? notification.error : '結果を取得できませんでした'}`;
+  }
+  log(`base側 REVIEW.md の取得失敗: ${detail}; ${notificationResult}`);
+  return {
+    outcome: 'setup-failed',
+    exitCode: 1,
+    artifact: null,
+    agentPid: null,
+    reviewWtDir,
+    reason: `${detail}; ${notificationResult}`,
+    notification,
+  };
+}
+
 /**
  * フェーズ1（計画）プロンプトを構築する。
  * RMはdiff読解・観点採否（coverage ledger）・実行manifest書き出しまでを行い、ジョブは実行しない。
@@ -113,7 +250,7 @@ RE_REVIEW に指定されたファイルも読み、PRIOR_FINDINGS の扱いに�
  *   workspace は RM専用worktree、mainGhDir はメインワークスペースの .gh-maestro。
  * @returns {{prompt: string}}
  */
-function buildPrompt({ pr, repo, issue, workspace, mainGhDir, skillPath, priorFindingsFile = null }) {
+function buildPrompt({ pr, repo, issue, workspace, mainGhDir, skillPath, priorFindingsFile = null, reviewInstructionsSnapshot, reviewInstructionsContent = '' }) {
   const toUnix = p => p.replace(/\\/g, '/');
   const scriptsDir = toUnix(path.join(__dirname));
   const manifestFile = reviewArtifactPath(workspace, pr, '.manifest.json');
@@ -127,7 +264,11 @@ SKILL=${toUnix(skillPath)}
 ISSUE=${issue}
 GH_DIR=${toUnix(mainGhDir)}
 MANIFEST=${toUnix(manifestFile)}`;
-  return { prompt: prompt + priorFindingsPromptSuffix(skillPath, priorFindingsFile) };
+  return {
+    prompt: prompt
+      + priorFindingsPromptSuffix(skillPath, priorFindingsFile)
+      + reviewInstructionsPromptSuffix(reviewInstructionsSnapshot, reviewInstructionsContent),
+  };
 }
 
 /**
@@ -140,7 +281,7 @@ MANIFEST=${toUnix(manifestFile)}`;
  * @param {{pr: string, repo: string, issue: string|number, workspace: string, outputFile: string, mainGhDir: string, resultsFile: string}} params
  * @returns {{prompt: string}}
  */
-function buildFinalizePrompt({ pr, repo, issue, workspace, outputFile, mainGhDir, resultsFile, skillPath, priorFindingsFile = null }) {
+function buildFinalizePrompt({ pr, repo, issue, workspace, outputFile, mainGhDir, resultsFile, skillPath, priorFindingsFile = null, reviewInstructionsSnapshot, reviewInstructionsContent = '' }) {
   const toUnix = p => p.replace(/\\/g, '/');
   const scriptsDir = toUnix(path.join(__dirname));
   const draftFile = generateStagingPath(outputFile);
@@ -156,7 +297,11 @@ SKILL=${toUnix(skillPath)}
 ISSUE=${issue}
 GH_DIR=${toUnix(mainGhDir)}
 DRAFT=${toUnix(draftFile)}`;
-  return { prompt: prompt + priorFindingsPromptSuffix(skillPath, priorFindingsFile) };
+  return {
+    prompt: prompt
+      + priorFindingsPromptSuffix(skillPath, priorFindingsFile)
+      + reviewInstructionsPromptSuffix(reviewInstructionsSnapshot, reviewInstructionsContent),
+  };
 }
 
 /**
@@ -170,7 +315,7 @@ DRAFT=${toUnix(draftFile)}`;
  * @param {(msg: string) => void} log
  * @returns {string} 作成したworktreeの絶対パス
  */
-function setupReviewWorktree(workspace, pr, log) {
+function setupReviewWorktree(workspace, pr, log, baseRefOid = null) {
   const worktreesRoot = path.join(workspace, '.gh-maestro', 'worktrees');
   fs.mkdirSync(worktreesRoot, { recursive: true });
 
@@ -198,6 +343,8 @@ function setupReviewWorktree(workspace, pr, log) {
   if (fetchR.status !== 0) {
     throw new Error(`PR head の fetch に失敗しました: ${(fetchR.stderr || '').toString().trim()}`);
   }
+
+  if (baseRefOid) ensureCommitAvailable(workspace, baseRefOid);
 
   const resetR = spawnSync('git', ['-C', dir, 'reset', '--hard', fetchRef], { stdio: 'pipe', encoding: 'utf8' });
   if (resetR.status !== 0) {
@@ -529,6 +676,11 @@ let _injectedRunReviewJobsOnce = null;
 module.exports = {
   buildPrompt,
   buildFinalizePrompt,
+  priorFindingsPromptSuffix,
+  reviewInstructionsPromptSuffix,
+  readReviewInstructionsAtBase,
+  loadReviewInstructionsSnapshot,
+  ensureCommitAvailable,
   generateStagingPath,
   setupReviewWorktree, teardownReviewWorktree,
   pollForArtifact, validateArtifactContent,
@@ -1132,7 +1284,7 @@ function publishReviewArtifact({
 async function superviseReviewManager({
   pr, repo, workspace, ghDir, lockFile, logFile,
   outputFile, deadlineMs, log, signal, issue, lockOwner, startedAt = new Date().toISOString(), resume = false,
-  priorFindingsFile = null,
+  priorFindingsFile = null, readPrBaseFn = readPrBase, notifyReviewInputFailureFn = notifyManifestProblem,
 }) {
   // 1. ディレクトリ作成・ロック
   try {
@@ -1162,13 +1314,30 @@ async function superviseReviewManager({
   clearStaleIncompleteSentinel(workspace, pr);
   log(`run-review-manager started pr=${pr} repo=${repo}`);
 
+  const baseResult = readPrBaseFn(pr, repo);
+  if (!baseResult.ok && !resume) {
+    return reportReviewInstructionFailure({
+      workspace, pr, repo,
+      error: new ReviewInstructionAcquisitionError('base OID', baseResult.error),
+      notifyFn: notifyReviewInputFailureFn,
+      log,
+    });
+  }
+
   // 2. review worktree セットアップ
-  let reviewWtDir;
+  let reviewWtDir = reviewWorktreeDir(workspace, pr);
   try {
-    reviewWtDir = setupReviewWorktree(workspace, pr, log);
+    reviewWtDir = setupReviewWorktree(workspace, pr, log, baseResult.ok ? baseResult.baseSha : null);
   } catch (e) {
+    if (e instanceof ReviewInstructionAcquisitionError && !resume) {
+      return reportReviewInstructionFailure({
+        workspace, pr, repo, error: e, reviewWtDir,
+        notifyFn: notifyReviewInputFailureFn,
+        log,
+      });
+    }
     log(`review worktree のセットアップに失敗しました: ${e.message}`);
-    return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir: null, reason: `worktree setup: ${e.message}` };
+    return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir, reason: `worktree setup: ${e.message}` };
   }
 
   const worktreeGhDir = path.join(reviewWtDir, '.gh-maestro');
@@ -1186,9 +1355,49 @@ async function superviseReviewManager({
   try {
   if (resume) {
     prior = checkpoint.select(workspace, pr, repo, head, validateManifest);
+    if (!prior) {
+      const candidate = checkpoint.load(workspace, pr, validateManifest);
+      if (candidate && candidate.state.manifest.headRefOid === head
+          && !Object.prototype.hasOwnProperty.call(candidate.state.manifest, 'reviewInstructions')) {
+        return {
+          outcome: 'setup-failed',
+          exitCode: 1,
+          reviewWtDir,
+          reason: `checkpoint に REVIEW.md の版の記録がありません: ${candidate.file}。既存結果を再開に使えないため、--resume を付けずに新規レビューを開始してください`,
+        };
+      }
+    }
   }
   } catch (error) {
     return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: error.message };
+  }
+
+  if (!prior && !baseResult.ok) {
+    log(`PR base commit の取得に失敗しました: ${baseResult.error}`);
+    return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: baseResult.error };
+  }
+
+  let reviewInstructionsSnapshot;
+  let reviewInstructionsContent;
+  try {
+    if (prior) {
+      ensureCommitAvailable(workspace, prior.state.manifest.reviewInstructions.baseRefOid);
+      ({ snapshot: reviewInstructionsSnapshot, content: reviewInstructionsContent } = loadReviewInstructionsSnapshot(
+        reviewWtDir,
+        prior.state.manifest.reviewInstructions,
+      ));
+    } else {
+      ({ snapshot: reviewInstructionsSnapshot, content: reviewInstructionsContent } = readReviewInstructionsAtBase(
+        reviewWtDir,
+        baseResult.baseSha,
+      ));
+    }
+  } catch (error) {
+    return reportReviewInstructionFailure({
+      workspace, pr, repo, error, reviewWtDir,
+      notifyFn: notifyReviewInputFailureFn,
+      log,
+    });
   }
 
 
@@ -1223,7 +1432,10 @@ async function superviseReviewManager({
     try { checkpoint.begin(workspace, pr); } catch (error) {
       return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: error.message };
     }
-    const { prompt: phase1Prompt } = buildPrompt({ pr, repo, issue, workspace: reviewWtDir, mainGhDir: ghDir, skillPath, priorFindingsFile });
+    const { prompt: phase1Prompt } = buildPrompt({
+      pr, repo, issue, workspace: reviewWtDir, mainGhDir: ghDir, skillPath, priorFindingsFile,
+      reviewInstructionsSnapshot, reviewInstructionsContent,
+    });
     const phase1 = await superviseAgentPhase({
       pr, repo, issue, workspace, reviewWtDir, logFile, log, signal,
       promptText: phase1Prompt, targetPath: manifestPath, watchSentinel: false, deadlineMs,
@@ -1236,6 +1448,16 @@ async function superviseReviewManager({
     const validation = validateManifest(manifest);
     if (!validation.valid || !Array.isArray(manifest.jobs) || String(manifest.pr) !== String(pr) || manifest.repo !== repo || manifest.headRefOid !== head) {
       return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest 不正またはPR/HEAD不一致: ${manifestPath}: ${validation.errors.join('; ')}` };
+    }
+    manifest.reviewInstructions = reviewInstructionsSnapshot;
+    const reviewRangeErrors = validateReviewInstructionRanges(manifest, reviewInstructionsContent);
+    if (reviewRangeErrors.length > 0) {
+      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest内REVIEW.md担当範囲が不正です: ${reviewRangeErrors.join('; ')}` };
+    }
+    try {
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    } catch (error) {
+      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `snapshot付きmanifestの保存に失敗しました: ${manifestPath}: ${error.message}` };
     }
     try { prior = checkpoint.create(workspace, pr, manifest, validateManifest); } catch (error) {
       return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: error.message };
@@ -1276,7 +1498,8 @@ async function superviseReviewManager({
 
   // ── フェーズC: RM が結果統合・完否判断 ─────────────────────────────────────────
   const { prompt: phase2Prompt } = buildFinalizePrompt({
-    pr, repo, issue, workspace: reviewWtDir, outputFile: worktreeOutputFile, mainGhDir: ghDir, resultsFile: resultsPath, skillPath, priorFindingsFile,
+    pr, repo, issue, workspace: reviewWtDir, outputFile: worktreeOutputFile, mainGhDir: ghDir,
+    resultsFile: resultsPath, skillPath, priorFindingsFile, reviewInstructionsSnapshot, reviewInstructionsContent,
   });
   const phase2 = await superviseAgentPhase({
     pr, repo, issue, workspace, reviewWtDir, logFile, log, signal,

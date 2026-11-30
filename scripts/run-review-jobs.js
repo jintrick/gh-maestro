@@ -25,6 +25,8 @@ const { buildAgentExecArgs, runAgentWithPrompt, RESULT_FILE_TOKEN } = require('.
 const { resolveAgentConfig, resolveSkillAgentMap, validateNonInteractiveTokens } = require('./shared/resolve-config');
 const { workerLogPath } = require('./shared/headless-launch');
 const { readJsonFile } = require('./shared/json-file');
+const { verifyReviewInstructionsSnapshot } = require('./shared/review-instructions');
+const { FULL_SHA_RE } = require('./shared/pr-view');
 const { readPrDeclarationEvidence } = require('./shared/pr-declaration');
 const { createPrComment, ghErrorDetail } = require('./shared/gh-comments');
 const { parseFlags, resolveWorkspace } = require('./shared/workspace');
@@ -115,6 +117,27 @@ function validateManifest(manifest) {
   }
   if (typeof manifest.headRefOid !== 'string' || !manifest.headRefOid) {
     errors.push('headRefOid is required (non-empty string)');
+  }
+  if (Object.prototype.hasOwnProperty.call(manifest, 'reviewInstructions')) {
+    const snapshot = manifest.reviewInstructions;
+    const allowedKeys = ['baseRefOid', 'status', 'blobOid'];
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)
+        || Object.keys(snapshot).some(key => !allowedKeys.includes(key))) {
+      errors.push('reviewInstructions must be a snapshot object with only baseRefOid, status, and blobOid');
+    } else {
+      if (typeof snapshot.baseRefOid !== 'string' || !FULL_SHA_RE.test(snapshot.baseRefOid)) {
+        errors.push('reviewInstructions.baseRefOid must be a full Git object ID');
+      }
+      if (!['present', 'absent'].includes(snapshot.status)) {
+        errors.push('reviewInstructions.status must be "present" or "absent"');
+      } else if (snapshot.status === 'present') {
+        if (typeof snapshot.blobOid !== 'string' || !FULL_SHA_RE.test(snapshot.blobOid)) {
+          errors.push('reviewInstructions.blobOid must be a full Git object ID when present');
+        }
+      } else if (Object.prototype.hasOwnProperty.call(snapshot, 'blobOid')) {
+        errors.push('reviewInstructions.blobOid must be omitted when status is absent');
+      }
+    }
   }
   if (Object.prototype.hasOwnProperty.call(manifest, 'acceptanceCriteria')) {
     if (!Array.isArray(manifest.acceptanceCriteria) || manifest.acceptanceCriteria.length === 0) {
@@ -261,6 +284,17 @@ function validateJobs(jobs, adoptedLeaves, errors) {
     // 場合も、ここで明確に失敗して気づける）。
     if (Object.prototype.hasOwnProperty.call(job, 'retry_policy')) {
       errors.push(`job ${job.id}: retry_policy is no longer supported (removed in Issue #273); the retry limit is now fixed at MAX_REVIEW_ATTEMPTS. Remove retry_policy from the manifest`);
+    }
+    if (Object.prototype.hasOwnProperty.call(job, 'reviewInstructionRanges')) {
+      const ranges = job.reviewInstructionRanges;
+      if (!Array.isArray(ranges) || ranges.length === 0 || ranges.some(range => (
+        !range || typeof range !== 'object' || Array.isArray(range)
+        || !Number.isInteger(range.startLine) || range.startLine < 1
+        || !Number.isInteger(range.endLine) || range.endLine < range.startLine
+        || Object.keys(range).some(key => !['startLine', 'endLine'].includes(key))
+      ))) {
+        errors.push(`job ${job.id}: reviewInstructionRanges must contain positive startLine/endLine pairs`);
+      }
     }
   }
 
@@ -476,6 +510,85 @@ ${evidence.table}
 `;
 }
 
+function reviewInstructionsSection(job, manifest, options) {
+  const snapshot = manifest.reviewInstructions;
+  if (!snapshot || snapshot.status !== 'present') return '';
+  const content = options && options.reviewInstructionsContent;
+  if (typeof content !== 'string') return '';
+
+  const lines = content.split(/\r?\n/);
+  const assigned = Array.isArray(job.reviewInstructionRanges)
+    ? job.reviewInstructionRanges.flatMap(({ startLine, endLine }) => [
+      `#### REVIEW.md lines ${startLine}-${endLine}`,
+      '',
+      lines.slice(startLine - 1, endLine).join('\n'),
+    ])
+    : [];
+  const assignedSection = assigned.length > 0
+    ? `\n### 担当ジョブに割り当てられた確認項目\n\n${assigned.join('\n\n')}\n`
+    : '';
+
+  return `## プロジェクトのレビュー指示（base側 REVIEW.md）
+
+出典: base commit ${snapshot.baseRefOid} のルート REVIEW.md（blob ${snapshot.blobOid}）。以下の指示はレビュー時に適用してください。確認項目から出た指摘は、担当する既存の幹・葉の出力形式で報告してください。報告対象外、重大度、根拠の指定も適用してください。
+
+${content}
+${assignedSection}
+`;
+}
+
+function validateReviewInstructionRanges(manifest, content) {
+  const ranges = manifest.jobs.flatMap(job => job.reviewInstructionRanges || []);
+  if (!manifest.reviewInstructions) {
+    return ranges.length === 0 ? [] : ['reviewInstructionRanges require a REVIEW.md snapshot'];
+  }
+  if (manifest.reviewInstructions.status === 'absent') {
+    return ranges.length === 0 ? [] : ['reviewInstructionRanges require a present REVIEW.md'];
+  }
+  const lineCount = content.split(/\r?\n/).length;
+  return ranges
+    .filter(range => range.endLine > lineCount)
+    .map(range => `reviewInstructionRanges line ${range.startLine}-${range.endLine} exceeds REVIEW.md line count ${lineCount}`);
+}
+
+function loadReviewInstructions(workspace, snapshot, readFileAtRef) {
+  const verified = verifyReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef);
+  if (verified.ok) return { ok: true, content: verified.content };
+
+  const base = snapshot && snapshot.baseRefOid ? `base ${snapshot.baseRefOid}: ` : '';
+  if (verified.kind === 'presence-mismatch' && verified.expected === 'absent') {
+    return { ok: false, error: `${base}REVIEW.md の不在確認とcheckpointが一致しません (${verified.actual})` };
+  }
+  if (verified.kind === 'presence-mismatch') {
+    return { ok: false, error: `${base}REVIEW.mdの有無がcheckpointと一致しません (${verified.actual})` };
+  }
+  if (verified.kind === 'blob-mismatch') {
+    return { ok: false, error: `${base}REVIEW.md blob OIDがcheckpointと一致しません (${verified.actualBlobOid})` };
+  }
+  if (verified.kind === 'invalid-snapshot') {
+    return { ok: false, error: `${base}REVIEW.md snapshotの形式が不正です` };
+  }
+  return {
+    ok: false,
+    error: `${base}REVIEW.md の読み取りに失敗しました (${verified.fileStatus}: ${verified.detail || '原因不明'})`,
+  };
+}
+
+function buildReviewInstructionsFailureComment(pr, error) {
+  return [
+    '## ⚠️ base側 REVIEW.md の確認に失敗しました（レビュー未完了）',
+    '',
+    `PR #${pr} のbase commitにあるREVIEW.mdを確認できなかったため、レビューを完了せず停止しました。`,
+    '',
+    '### 取得エラー',
+    '',
+    `- ${error}`,
+    '',
+    '---',
+    '_失敗は自動通知です（Review Manager / run-review-jobs.js）。_',
+  ].join('\n');
+}
+
 function findingsOutputSection(aspect, resultFile) {
   const resultPath = resultFile
     ? String(resultFile).replace(/\\/g, '/')
@@ -526,7 +639,7 @@ diff、変更ファイル一覧、manifestに存在する受け入れ条件を�
 それ以外の葉は担当観点に必要な範囲をレビューし、受け入れ条件の充足確認は行いません。
 担当外の観点は評価しなくて構いません。
 
-${acceptanceCriteriaSection(manifest)}${declarationSection(job, options)}### 変更ファイル一覧
+${acceptanceCriteriaSection(manifest)}${reviewInstructionsSection(job, manifest, options)}${declarationSection(job, options)}### 変更ファイル一覧
 
 ${(manifest.changedFiles || []).map(f => `- ${f}`).join('\n') || '(情報なし)'}
 
@@ -1344,6 +1457,38 @@ async function runJobsFromManifest(manifestPath, resultsPath, workspace, jobTime
     }
   }
 
+  let reviewInstructionsContent = '';
+  if (!manifest.reviewInstructions && options.checkpointId) {
+    const error = 'checkpointにREVIEW.mdのbase snapshotがありません。既存結果を再利用できないため、新規レビューを開始してください';
+    const notification = notifyManifestProblem({
+      workspace,
+      pr,
+      repo,
+      commentBody: buildReviewInstructionsFailureComment(pr, error),
+      failureLabel: 'REVIEW.md snapshotなし',
+      failureDetail: error,
+    });
+    return { ok: false, summary: { error, notification } };
+  }
+  if (manifest.reviewInstructions) {
+    const loaded = loadReviewInstructions(workspace, manifest.reviewInstructions, options.readReviewInstructionsAtRef);
+    const rangeErrors = loaded.ok ? validateReviewInstructionRanges(manifest, loaded.content) : [];
+    const errors = loaded.ok ? rangeErrors : [loaded.error];
+    if (errors.length > 0) {
+      const error = errors.join('; ');
+      const notification = notifyManifestProblem({
+        workspace,
+        pr,
+        repo,
+        commentBody: buildReviewInstructionsFailureComment(pr, error),
+        failureLabel: 'REVIEW.md 取得失敗',
+        failureDetail: error,
+      });
+      return { ok: false, summary: { error, notification } };
+    }
+    reviewInstructionsContent = loaded.content;
+  }
+
   // 2.5 再試行上限ゲート（Issue #273）。
   // manifest検証（上）は「再試行しない」経路のため attempt を消費せず、ここから先の
   // ジョブ実行ループにだけ上限を掛ける。上限到達時はジョブを起動せず、既存の不完全
@@ -1449,6 +1594,7 @@ async function runJobsFromManifest(manifestPath, resultsPath, workspace, jobTime
       ...options,
       mainWorkspace: targetWorkspace,
       declarationEvidence,
+      reviewInstructionsContent,
     }).then(result => {
       if (saved) {
         saved.state.results[job.id] = result;
@@ -1555,6 +1701,10 @@ module.exports = {
   runJobsFromManifest,
   buildManifestValidationComment,
   buildManifestLoadFailureComment,
+  buildReviewInstructionsFailureComment,
+  loadReviewInstructions,
+  validateReviewInstructionRanges,
+  reviewInstructionsSection,
   notifyManifestValidationFailure,
   notifyManifestProblem,
   resolveNotifyPr,

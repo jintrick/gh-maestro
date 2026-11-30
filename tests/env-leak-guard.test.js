@@ -140,6 +140,7 @@ test('GIT_DIR 注入下で superviseReviewManager を呼んでも victim リポ�
         pr: '999', repo: 'o/r', workspace,
         ghDir, lockFile, logFile, outputFile, promptFile,
         deadlineMs: 5000, log: (m) => logs.push(m), signal: { aborted: false },
+        readPrBaseFn: () => ({ ok: true, baseSha: 'a'.repeat(40) }),
       });
     } finally {
       delete process.env.GIT_DIR;
