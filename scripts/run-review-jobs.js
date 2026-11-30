@@ -25,7 +25,7 @@ const { buildAgentExecArgs, runAgentWithPrompt, RESULT_FILE_TOKEN } = require('.
 const { resolveAgentConfig, resolveSkillAgentMap, validateNonInteractiveTokens } = require('./shared/resolve-config');
 const { workerLogPath } = require('./shared/headless-launch');
 const { readJsonFile } = require('./shared/json-file');
-const { readFileEntryAtRef } = require('./shared/git-ref');
+const { verifyReviewInstructionsSnapshot } = require('./shared/review-instructions');
 const { FULL_SHA_RE } = require('./shared/pr-view');
 const { readPrDeclarationEvidence } = require('./shared/pr-declaration');
 const { createPrComment, ghErrorDetail } = require('./shared/gh-comments');
@@ -551,37 +551,41 @@ function validateReviewInstructionRanges(manifest, content) {
     .map(range => `reviewInstructionRanges line ${range.startLine}-${range.endLine} exceeds REVIEW.md line count ${lineCount}`);
 }
 
-function loadReviewInstructions(workspace, snapshot, readFileAtRef = readFileEntryAtRef) {
-  const file = readFileAtRef(workspace, snapshot.baseRefOid, 'REVIEW.md');
-  if (snapshot.status === 'absent') {
-    return file.status === 'absent'
-      ? { ok: true, content: '' }
-      : { ok: false, error: `base ${snapshot.baseRefOid}: REVIEW.md の不在確認とcheckpointが一致しません (${file.status}: ${file.reason || file.objectId || '内容なし'})` };
+function loadReviewInstructions(workspace, snapshot, readFileAtRef) {
+  const verified = verifyReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef);
+  if (verified.ok) return { ok: true, content: verified.content };
+
+  const base = snapshot && snapshot.baseRefOid ? `base ${snapshot.baseRefOid}: ` : '';
+  if (verified.kind === 'presence-mismatch' && verified.expected === 'absent') {
+    return { ok: false, error: `${base}REVIEW.md の不在確認とcheckpointが一致しません (${verified.actual})` };
   }
-  if (file.status === 'absent') {
-    return { ok: false, error: `base ${snapshot.baseRefOid}: REVIEW.mdの有無がcheckpointと一致しません (absent)` };
+  if (verified.kind === 'presence-mismatch') {
+    return { ok: false, error: `${base}REVIEW.mdの有無がcheckpointと一致しません (${verified.actual})` };
   }
-  if (file.status !== 'present') {
-    return { ok: false, error: `base ${snapshot.baseRefOid}: REVIEW.md の読み取りに失敗しました (${file.status}: ${file.reason || '原因不明'})` };
+  if (verified.kind === 'blob-mismatch') {
+    return { ok: false, error: `${base}REVIEW.md blob OIDがcheckpointと一致しません (${verified.actualBlobOid})` };
   }
-  if (file.objectId !== snapshot.blobOid) {
-    return { ok: false, error: `base ${snapshot.baseRefOid}: REVIEW.md blob OIDがcheckpointと一致しません (${file.objectId})` };
+  if (verified.kind === 'invalid-snapshot') {
+    return { ok: false, error: `${base}REVIEW.md snapshotの形式が不正です` };
   }
-  return { ok: true, content: file.content };
+  return {
+    ok: false,
+    error: `${base}REVIEW.md の読み取りに失敗しました (${verified.fileStatus}: ${verified.detail || '原因不明'})`,
+  };
 }
 
 function buildReviewInstructionsFailureComment(pr, error) {
   return [
-    '## ⚠️ base側 REVIEW.md の確認に失敗しました（レビューは実行されていません）',
+    '## ⚠️ base側 REVIEW.md の確認に失敗しました（レビュー未完了）',
     '',
-    `PR #${pr} のbase commitにあるREVIEW.mdをcheckpointと照合できなかったため、レビュージョブを起動せず停止しました。`,
+    `PR #${pr} のbase commitにあるREVIEW.mdを確認できなかったため、レビューを完了せず停止しました。`,
     '',
     '### 取得エラー',
     '',
     `- ${error}`,
     '',
     '---',
-    '_失敗は自動通知です（run-review-jobs.js）。_',
+    '_失敗は自動通知です（Review Manager / run-review-jobs.js）。_',
   ].join('\n');
 }
 

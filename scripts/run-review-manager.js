@@ -29,9 +29,15 @@ const { parseFlags } = require('./shared/workspace');
 const { parseJsonText, readJsonFile } = require('./shared/json-file');
 const { toWinPath } = require('./shared/win-path');
 const checkpoint = require('./shared/review-checkpoint');
-const { validateManifest, validateReviewInstructionRanges } = require('./run-review-jobs');
+const {
+  validateManifest,
+  validateReviewInstructionRanges,
+  notifyManifestProblem,
+  buildReviewInstructionsFailureComment,
+} = require('./run-review-jobs');
 const { readPrBase, FULL_SHA_RE } = require('./shared/pr-view');
 const { readFileEntryAtRef } = require('./shared/git-ref');
+const { verifyReviewInstructionsSnapshot } = require('./shared/review-instructions');
 const { _validateAgainstSchema } = require('./shared/json-schema');
 const { VALID_ASPECTS, VALID_SEVERITIES, FINDING_REQUIRED_FIELDS } = require('./shared/review-aspects');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
@@ -42,6 +48,14 @@ const DEFAULT_DEADLINE_MS = 30 * 60 * 1000; // 30 minutes
 const GRACEFUL_SHUTDOWN_GRACE_MS = 5000; // 5 seconds for child process to exit normally
 
 let _recordCycleEvent = recordCycleEvent;
+
+class ReviewInstructionAcquisitionError extends Error {
+  constructor(stage, message) {
+    super(message);
+    this.name = 'ReviewInstructionAcquisitionError';
+    this.stage = stage;
+  }
+}
 
 const USAGE = `run-review-manager.js — Review Managerをheadless起動してPRレビューを実行する
 
@@ -118,7 +132,10 @@ ${content}
 function readReviewInstructionsAtBase(workspace, baseRefOid) {
   const result = readFileEntryAtRef(workspace, baseRefOid, 'REVIEW.md');
   if (result.status === 'unknown') {
-    throw new Error(`base ${baseRefOid} のルート REVIEW.md の確認・読み取りに失敗しました: ${result.reason}`);
+    throw new ReviewInstructionAcquisitionError(
+      'REVIEW.md',
+      `base ${baseRefOid} のルート REVIEW.md の確認・読み取りに失敗しました: ${result.reason}`,
+    );
   }
   if (result.status === 'absent') {
     return { snapshot: { baseRefOid, status: 'absent' }, content: '' };
@@ -129,38 +146,98 @@ function readReviewInstructionsAtBase(workspace, baseRefOid) {
   };
 }
 
-function loadReviewInstructionsSnapshot(workspace, snapshot) {
-  const result = readFileEntryAtRef(workspace, snapshot.baseRefOid, 'REVIEW.md');
-  if (snapshot.status === 'absent') {
-    if (result.status === 'absent') return { snapshot, content: '' };
-    throw new Error(`base ${snapshot.baseRefOid} のREVIEW.md不在確認がcheckpointと一致しません: ${result.reason || result.status}`);
+function loadReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef) {
+  const result = verifyReviewInstructionsSnapshot(workspace, snapshot, readFileAtRef);
+  if (result.ok) return { snapshot, content: result.content };
+
+  const base = snapshot && snapshot.baseRefOid ? `base ${snapshot.baseRefOid} の` : '';
+  let detail;
+  if (result.kind === 'presence-mismatch') {
+    detail = `REVIEW.mdの有無がcheckpointと一致しません (${result.actual})`;
+  } else if (result.kind === 'blob-mismatch') {
+    detail = `REVIEW.md blob OIDがcheckpointと一致しません (${result.actualBlobOid})`;
+  } else if (result.kind === 'invalid-snapshot') {
+    detail = 'REVIEW.md snapshotの形式が不正です';
+  } else {
+    detail = `REVIEW.mdの読み取りに失敗しました (${result.fileStatus}: ${result.detail || '原因不明'})`;
   }
-  if (result.status === 'absent') {
-    throw new Error(`base ${snapshot.baseRefOid} のREVIEW.mdの有無がcheckpointと一致しません`);
-  }
-  if (result.status !== 'present') {
-    throw new Error(`base ${snapshot.baseRefOid} のREVIEW.mdをcheckpointから読み取れません: ${result.reason || result.status}`);
-  }
-  if (result.objectId !== snapshot.blobOid) {
-    throw new Error(`base ${snapshot.baseRefOid} のREVIEW.md blob OIDがcheckpointと一致しません (${result.objectId})`);
-  }
-  return { snapshot, content: result.content };
+  throw new ReviewInstructionAcquisitionError('REVIEW.md snapshot', `${base}${detail}`);
 }
 
 function ensureCommitAvailable(workspace, oid) {
-  if (!FULL_SHA_RE.test(oid)) throw new Error(`base commit OIDが不正です: ${oid}`);
-  const objectSpec = `${oid}^{commit}`;
-  const check = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
-  if (check.status === 0) return;
+  if (!FULL_SHA_RE.test(oid)) throw new ReviewInstructionAcquisitionError('base commit', `base commit OIDが不正です: ${oid}`);
+  try {
+    const objectSpec = `${oid}^{commit}`;
+    const check = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
+    if (check.status === 0) return;
 
-  const fetched = spawnSync('git', ['-C', workspace, 'fetch', '--no-tags', 'origin', oid], { encoding: 'utf8', stdio: 'pipe' });
-  if (fetched.status !== 0) {
-    throw new Error(`base commit ${oid} のfetchに失敗しました: ${(fetched.stderr || '').toString().trim() || fetched.error?.message || `exit ${fetched.status}`}`);
+    const fetched = spawnSync('git', ['-C', workspace, 'fetch', '--no-tags', 'origin', oid], { encoding: 'utf8', stdio: 'pipe' });
+    if (fetched.status !== 0) {
+      throw new ReviewInstructionAcquisitionError(
+        'base commit',
+        `base commit ${oid} のfetchに失敗しました: ${(fetched.stderr || '').toString().trim() || fetched.error?.message || `exit ${fetched.status}`}`,
+      );
+    }
+    const verify = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
+    if (verify.status !== 0) {
+      throw new ReviewInstructionAcquisitionError(
+        'base commit',
+        `base commit ${oid} をfetch後に確認できません: ${(verify.stderr || '').toString().trim() || verify.error?.message || `exit ${verify.status}`}`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ReviewInstructionAcquisitionError) throw error;
+    throw new ReviewInstructionAcquisitionError(
+      'base commit',
+      `base commit ${oid} の存在確認またはfetchに失敗しました: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
-  const verify = spawnSync('git', ['-C', workspace, 'cat-file', '-e', objectSpec], { encoding: 'utf8', stdio: 'pipe' });
-  if (verify.status !== 0) {
-    throw new Error(`base commit ${oid} をfetch後に確認できません: ${(verify.stderr || '').toString().trim() || `exit ${verify.status}`}`);
+}
+
+function reportReviewInstructionFailure({
+  workspace,
+  pr,
+  repo,
+  error,
+  reviewWtDir = null,
+  notifyFn = notifyManifestProblem,
+  log = () => {},
+}) {
+  const stage = error && typeof error.stage === 'string' ? error.stage : 'REVIEW.md';
+  const operation = `base側 ${stage}取得`;
+  const detail = `${operation}失敗: ${error instanceof Error ? error.message : String(error)}`;
+  let notification;
+  try {
+    notification = notifyFn({
+      workspace,
+      pr,
+      repo,
+      commentBody: buildReviewInstructionsFailureComment(pr, detail),
+      failureLabel: `${operation}失敗`,
+      failureDetail: detail,
+    });
+  } catch (notifyError) {
+    notification = { posted: false, error: notifyError && notifyError.message ? notifyError.message : String(notifyError) };
   }
+
+  let notificationResult;
+  if (notification && notification.posted) {
+    notificationResult = `不完全レビュー通知に記録しました${notification.commentUrl ? `: ${notification.commentUrl}` : ''}`;
+  } else if (notification && notification.skipped) {
+    notificationResult = '不完全レビュー通知は既存の通知済みセンチネルでスキップされました';
+  } else {
+    notificationResult = `不完全レビュー通知にも失敗しました: ${notification && notification.error ? notification.error : '結果を取得できませんでした'}`;
+  }
+  log(`base側 REVIEW.md の取得失敗: ${detail}; ${notificationResult}`);
+  return {
+    outcome: 'setup-failed',
+    exitCode: 1,
+    artifact: null,
+    agentPid: null,
+    reviewWtDir,
+    reason: `${detail}; ${notificationResult}`,
+    notification,
+  };
 }
 
 /**
@@ -1207,7 +1284,7 @@ function publishReviewArtifact({
 async function superviseReviewManager({
   pr, repo, workspace, ghDir, lockFile, logFile,
   outputFile, deadlineMs, log, signal, issue, lockOwner, startedAt = new Date().toISOString(), resume = false,
-  priorFindingsFile = null, readPrBaseFn = readPrBase,
+  priorFindingsFile = null, readPrBaseFn = readPrBase, notifyReviewInputFailureFn = notifyManifestProblem,
 }) {
   // 1. ディレクトリ作成・ロック
   try {
@@ -1239,17 +1316,28 @@ async function superviseReviewManager({
 
   const baseResult = readPrBaseFn(pr, repo);
   if (!baseResult.ok && !resume) {
-    log(`PR base commit の取得に失敗しました: ${baseResult.error}`);
-    return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir: null, reason: baseResult.error };
+    return reportReviewInstructionFailure({
+      workspace, pr, repo,
+      error: new ReviewInstructionAcquisitionError('base OID', baseResult.error),
+      notifyFn: notifyReviewInputFailureFn,
+      log,
+    });
   }
 
   // 2. review worktree セットアップ
-  let reviewWtDir;
+  let reviewWtDir = reviewWorktreeDir(workspace, pr);
   try {
     reviewWtDir = setupReviewWorktree(workspace, pr, log, baseResult.ok ? baseResult.baseSha : null);
   } catch (e) {
+    if (e instanceof ReviewInstructionAcquisitionError && !resume) {
+      return reportReviewInstructionFailure({
+        workspace, pr, repo, error: e, reviewWtDir,
+        notifyFn: notifyReviewInputFailureFn,
+        log,
+      });
+    }
     log(`review worktree のセットアップに失敗しました: ${e.message}`);
-    return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir: null, reason: `worktree setup: ${e.message}` };
+    return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir, reason: `worktree setup: ${e.message}` };
   }
 
   const worktreeGhDir = path.join(reviewWtDir, '.gh-maestro');
@@ -1305,8 +1393,11 @@ async function superviseReviewManager({
       ));
     }
   } catch (error) {
-    log(`base側 REVIEW.md の取得に失敗しました: ${error.message}`);
-    return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: error.message };
+    return reportReviewInstructionFailure({
+      workspace, pr, repo, error, reviewWtDir,
+      notifyFn: notifyReviewInputFailureFn,
+      log,
+    });
   }
 
 

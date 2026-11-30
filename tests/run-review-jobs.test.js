@@ -800,7 +800,7 @@ test('buildJobPrompt passes manifest acceptance criteria without external lookup
   }
 });
 
-test('REVIEW.md のsnapshot照合は確認済み不在と読み取り失敗を区別する', () => {
+test('REVIEW.md のsnapshot照合は不在・読み取り失敗・blob OID不一致を区別する', () => {
   const oid = 'a'.repeat(40);
   const blobOid = 'b'.repeat(40);
   const present = loadReviewInstructions('/review-worktree', {
@@ -823,6 +823,12 @@ test('REVIEW.md のsnapshot照合は確認済み不在と読み取り失敗を�
   }, () => ({ status: 'absent', reason: 'missing path' }));
   assert.equal(mismatch.ok, false);
   assert.match(mismatch.error, /一致しません/);
+
+  const blobMismatch = loadReviewInstructions('/review-worktree', {
+    baseRefOid: oid, status: 'present', blobOid,
+  }, () => ({ status: 'present', content: 'Changed base content.\n', objectId: 'c'.repeat(40) }));
+  assert.equal(blobMismatch.ok, false);
+  assert.match(blobMismatch.error, /blob OIDがcheckpointと一致しません/);
 
   const failed = loadReviewInstructions('/review-worktree', {
     baseRefOid: oid, status: 'present', blobOid,

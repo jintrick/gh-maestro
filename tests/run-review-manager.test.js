@@ -109,6 +109,48 @@ test('RMの両フェーズへ同じbase側REVIEW.md本文を渡す', () => {
   }
 });
 
+test('superviseReviewManager: base OID取得失敗の操作と理由を不完全レビュー通知へ残す', async () => {
+  const testDir = path.join(tmpBase, 'base-oid-notification');
+  fs.mkdirSync(testDir, { recursive: true });
+  const ghDir = path.join(testDir, '.gh-maestro');
+  const lockFile = path.join(ghDir, 'records', 'pr', '819', 'review', 'manager.running');
+  const startingFile = reviewManagerStartingPath(lockFile);
+  const startupToken = 'base-oid-notification-token';
+  fs.mkdirSync(path.dirname(startingFile), { recursive: true });
+  fs.writeFileSync(startingFile, JSON.stringify({ pid: process.pid, startTime: null, token: startupToken }), 'utf8');
+
+  const previousStartupToken = process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN;
+  process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN = startupToken;
+  const notifications = [];
+  let result;
+  try {
+    result = await superviseReviewManager({
+      pr: '819', repo: 'owner/repo', issue: '819', workspace: testDir,
+      ghDir, lockFile, logFile: path.join(testDir, 'rm.log'),
+      outputFile: path.join(ghDir, 'records', 'pr', '819', 'review', 'manager.json'),
+      deadlineMs: 30000, log: () => {}, signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: false, error: 'PR #819 のbase取得に失敗しました: gh unavailable' }),
+      notifyReviewInputFailureFn: input => {
+        notifications.push(input);
+        return { posted: true, commentUrl: 'https://github.com/owner/repo/pull/819#issuecomment-1' };
+      },
+    });
+  } finally {
+    if (previousStartupToken === undefined) {
+      delete process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN;
+    } else {
+      process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN = previousStartupToken;
+    }
+  }
+
+  assert.equal(result.outcome, 'setup-failed');
+  assert.match(result.reason, /gh unavailable/);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].commentBody, /base側 base OID取得失敗.*PR #819 のbase取得に失敗しました: gh unavailable/);
+  assert.equal(notifications[0].failureLabel, 'base側 base OID取得失敗');
+  assert.match(notifications[0].failureDetail, /gh unavailable/);
+});
+
 // ── buildFinalizePrompt（フェーズ2: 統合・完否判断） ──────────────────────
 
 // ── runJobsDeterministically / judgeJobRun（決定論的ジョブ実行・モデル介入なし） ──

@@ -501,7 +501,7 @@ test('setupReviewWorktree fetches a base commit OID that is not reachable from t
   const baseOid = builderGit(['rev-parse', 'HEAD']).stdout.trim();
   assert.equal(builderGit(['push', 'origin', 'main']).status, 0);
 
-  assert.equal(spawnSync('git', ['clone', '--single-branch', '--branch', 'review-head', origin, workspace], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['clone', '--no-local', '--single-branch', '--branch', 'review-head', origin, workspace], { encoding: 'utf8' }).status, 0);
   const workspaceGit = (args) => spawnSync('git', ['-C', workspace, ...args], { encoding: 'utf8' });
   assert.notEqual(workspaceGit(['cat-file', '-e', `${baseOid}^{commit}`]).status, 0);
 
