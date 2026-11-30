@@ -19,6 +19,7 @@ const {
   buildPrompt, buildFinalizePrompt, generateStagingPath,
   validateArtifactContent, atomicCopyStaging,
   boundedCleanup, pollForArtifact,
+  loadReviewInstructionsSnapshot,
   superviseReviewManager, clearStaleIncompleteSentinel, resetRetryCount,
   findIncompleteSentinel, readIncompleteSentinel, incompleteSentinelOutcome,
   persistReviewManifest, runJobsDeterministically, mapAgentPhaseFailure,
@@ -392,6 +393,7 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
       startedAt: '2026-11-19T00:00:00.000Z',
       log: () => {},
       signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: true, baseSha: git(['rev-parse', 'HEAD']).stdout.trim() }),
     });
 
     assert.equal(phaseResult.outcome, 'setup-failed');
@@ -468,6 +470,57 @@ test('setupReviewWorktree: 作成した worktree から workspace の node_modul
     assert.equal(fs.readFileSync(path.join(dir, 'node_modules', 'marker.txt'), 'utf8'), 'marker');
   } finally {
     teardownReviewWorktree(ws, '77', () => {});
+  }
+});
+
+test('setupReviewWorktree fetches a base commit OID that is not reachable from the PR head', () => {
+  const fixture = path.join(tmpBase, 'setup-base-fetch');
+  const builder = path.join(fixture, 'builder');
+  const origin = path.join(fixture, 'origin.git');
+  const workspace = path.join(fixture, 'workspace');
+  fs.mkdirSync(fixture, { recursive: true });
+  const builderGit = gitInitRepoWithCommit(builder);
+  const common = builderGit(['rev-parse', 'HEAD']).stdout.trim();
+  assert.equal(builderGit(['branch', '-M', 'main']).status, 0);
+  assert.equal(spawnSync('git', ['init', '--bare', origin], { encoding: 'utf8' }).status, 0);
+  assert.equal(builderGit(['remote', 'add', 'origin', origin]).status, 0);
+  assert.equal(builderGit(['push', '-u', 'origin', 'main']).status, 0);
+
+  assert.equal(builderGit(['checkout', '-b', 'review-head', common]).status, 0);
+  fs.writeFileSync(path.join(builder, 'head.txt'), 'head', 'utf8');
+  assert.equal(builderGit(['add', 'head.txt']).status, 0);
+  assert.equal(builderGit(['commit', '-m', 'PR head']).status, 0);
+  const headOid = builderGit(['rev-parse', 'HEAD']).stdout.trim();
+  assert.equal(builderGit(['push', 'origin', 'HEAD:refs/pull/77/head']).status, 0);
+  assert.equal(builderGit(['push', 'origin', 'HEAD:refs/heads/review-head']).status, 0);
+
+  assert.equal(builderGit(['checkout', 'main']).status, 0);
+  fs.writeFileSync(path.join(builder, 'REVIEW.md'), 'Base review policy\n', 'utf8');
+  assert.equal(builderGit(['add', 'REVIEW.md']).status, 0);
+  assert.equal(builderGit(['commit', '-m', 'base policy']).status, 0);
+  const baseOid = builderGit(['rev-parse', 'HEAD']).stdout.trim();
+  assert.equal(builderGit(['push', 'origin', 'main']).status, 0);
+
+  assert.equal(spawnSync('git', ['clone', '--single-branch', '--branch', 'review-head', origin, workspace], { encoding: 'utf8' }).status, 0);
+  const workspaceGit = (args) => spawnSync('git', ['-C', workspace, ...args], { encoding: 'utf8' });
+  assert.notEqual(workspaceGit(['cat-file', '-e', `${baseOid}^{commit}`]).status, 0);
+
+  const reviewWorktree = setupReviewWorktree(workspace, '77', () => {}, baseOid);
+  try {
+    assert.equal(workspaceGit(['cat-file', '-e', `${baseOid}^{commit}`]).status, 0);
+    const blobOid = builderGit(['rev-parse', `${baseOid}:REVIEW.md`]).stdout.trim();
+    fs.writeFileSync(path.join(builder, 'REVIEW.md'), 'Advanced base policy\n', 'utf8');
+    assert.equal(builderGit(['add', 'REVIEW.md']).status, 0);
+    assert.equal(builderGit(['commit', '-m', 'advance base policy']).status, 0);
+    assert.equal(builderGit(['push', 'origin', 'main']).status, 0);
+
+    const loaded = loadReviewInstructionsSnapshot(workspace, {
+      baseRefOid: baseOid, status: 'present', blobOid,
+    });
+    assert.equal(loaded.content, 'Base review policy\n');
+    assert.equal(spawnSync('git', ['-C', reviewWorktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), headOid);
+  } finally {
+    teardownReviewWorktree(workspace, '77', () => {});
   }
 });
 

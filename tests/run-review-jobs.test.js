@@ -26,6 +26,8 @@ const {
   runJobsFromManifest,
   buildManifestValidationComment,
   buildManifestLoadFailureComment,
+  loadReviewInstructions,
+  validateReviewInstructionRanges,
   notifyManifestValidationFailure,
   notifyManifestProblem,
   resolveNotifyPr,
@@ -176,6 +178,45 @@ test('validateManifest: valid manifest passes', () => {
   const { valid, errors } = validateManifest(manifest);
   assert.equal(valid, true, 'unexpected errors: ' + errors.join('; '));
   assert.deepEqual(errors, []);
+});
+
+test('validateManifest validates REVIEW.md snapshots and line-range assignments', () => {
+  const leaves = ALL_LEAF_IDS.map(id => ({
+    id,
+    trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0],
+    decision: 'adopted',
+    rationale: null,
+  }));
+  const base = {
+    pr: 123,
+    repo: 'owner/repo',
+    headRefOid: 'c'.repeat(40),
+    coverage_ledger: { leaves },
+    jobs: [{
+      id: 'job-1',
+      leaf_ids: [...ALL_LEAF_IDS],
+      aspect: 'Correctness',
+      reviewInstructionRanges: [{ startLine: 2, endLine: 4 }],
+    }],
+  };
+  const snapshot = { baseRefOid: 'a'.repeat(40), status: 'present', blobOid: 'b'.repeat(40) };
+  assert.equal(validateManifest({ ...base, reviewInstructions: snapshot }).valid, true);
+  assert.equal(validateManifest({ ...base, reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'absent' } }).valid, true);
+
+  const contentInManifest = validateManifest({
+    ...base,
+    reviewInstructions: { ...snapshot, content: 'do not copy this into the manifest' },
+  });
+  assert.equal(contentInManifest.valid, false);
+  assert.ok(contentInManifest.errors.some(error => error.includes('only baseRefOid, status, and blobOid')));
+
+  const invalidRange = validateManifest({
+    ...base,
+    reviewInstructions: snapshot,
+    jobs: [{ ...base.jobs[0], reviewInstructionRanges: [{ startLine: 0, endLine: 1 }] }],
+  });
+  assert.equal(invalidRange.valid, false);
+  assert.ok(invalidRange.errors.some(error => error.includes('positive startLine/endLine')));
 });
 
 test('validateManifest: missing leaf from coverage_ledger fails', () => {
@@ -756,6 +797,73 @@ test('buildJobPrompt passes manifest acceptance criteria without external lookup
     assert.doesNotMatch(prompt, /gh issue view/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW.md のsnapshot照合は確認済み不在と読み取り失敗を区別する', () => {
+  const oid = 'a'.repeat(40);
+  const blobOid = 'b'.repeat(40);
+  const present = loadReviewInstructions('/review-worktree', {
+    baseRefOid: oid, status: 'present', blobOid,
+  }, (workspace, ref, file) => {
+    assert.equal(workspace, '/review-worktree');
+    assert.equal(ref, oid);
+    assert.equal(file, 'REVIEW.md');
+    return { status: 'present', content: 'Check API errors.\n', objectId: blobOid };
+  });
+  assert.deepEqual(present, { ok: true, content: 'Check API errors.\n' });
+
+  const absent = loadReviewInstructions('/review-worktree', {
+    baseRefOid: oid, status: 'absent',
+  }, () => ({ status: 'absent', reason: 'missing path' }));
+  assert.deepEqual(absent, { ok: true, content: '' });
+
+  const mismatch = loadReviewInstructions('/review-worktree', {
+    baseRefOid: oid, status: 'present', blobOid,
+  }, () => ({ status: 'absent', reason: 'missing path' }));
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.error, /一致しません/);
+
+  const failed = loadReviewInstructions('/review-worktree', {
+    baseRefOid: oid, status: 'present', blobOid,
+  }, () => ({ status: 'unknown', reason: 'object unavailable' }));
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /object unavailable/);
+});
+
+test('REVIEW.md の担当行は本文の範囲内に限り、各ジョブへ全文と割当箇所を渡す', () => {
+  const content = 'General reporting rule.\nCheck API errors.\nUse concrete evidence.\n';
+  const job = {
+    id: 'job-1',
+    leaf_ids: ['correctness/logic-invariants'],
+    aspect: 'Correctness',
+    reviewInstructionRanges: [{ startLine: 2, endLine: 2 }],
+  };
+  const manifest = {
+    pr: 123,
+    repo: 'owner/repo',
+    headRefOid: 'c'.repeat(40),
+    changedFiles: ['src/a.ts'],
+    reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'present', blobOid: 'b'.repeat(40) },
+    jobs: [job],
+  };
+  assert.deepEqual(validateReviewInstructionRanges(manifest, content), []);
+  assert.match(validateReviewInstructionRanges(manifest, 'short')[0], /exceeds REVIEW.md line count/);
+
+  const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gjpm-review-md-'));
+  try {
+    writeReviewFixtures(skillsDir, job.leaf_ids);
+    const prompt = buildJobPrompt(job, manifest, skillsDir, {
+      reviewSkillsDir: skillsDir,
+      reviewInstructionsContent: content,
+    });
+    assert.match(prompt, /base側 REVIEW.md/);
+    assert.match(prompt, /Check API errors\./);
+    assert.match(prompt, /Use concrete evidence\./);
+    assert.match(prompt, /担当ジョブに割り当てられた確認項目/);
+    assert.match(prompt, /REVIEW\.md lines 2-2/);
+  } finally {
+    fs.rmSync(skillsDir, { recursive: true, force: true });
   }
 });
 
@@ -1631,6 +1739,7 @@ test('checkpoint saves each completed job before other jobs finish and skips it 
   const secondLeaf = 'correctness/api-contract';
   const plan = {
     pr: 11, repo: 'o/r', headRefOid: 'abc', changedFiles: ['a.js'],
+    reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'absent' },
     coverage_ledger: { leaves: ALL_LEAF_IDS.map(id => ({ id,
       trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0],
       decision: [firstLeaf, secondLeaf].includes(id) ? 'adopted' : 'excluded',
@@ -1653,7 +1762,10 @@ test('checkpoint saves each completed job before other jobs finish and skips it 
     return child;
   });
   try {
-    const pending = runJobsFromManifest(file, resultFile, ws, 5000, 5000, '11', 'o/r', path.join(ws, '.gh-maestro'), { mainWorkspace: ws, checkpointId: entry.id, reviewSkillsDir: skills });
+    const pending = runJobsFromManifest(file, resultFile, ws, 5000, 5000, '11', 'o/r', path.join(ws, '.gh-maestro'), {
+      mainWorkspace: ws, checkpointId: entry.id, reviewSkillsDir: skills,
+      readReviewInstructionsAtRef: () => ({ status: 'absent' }),
+    });
     assert.equal(children.length, 2);
     const promptFile = promptFileInOwnedDir('review-job-first-review-');
     fs.writeFileSync(resultFileFromPrompt(fs.readFileSync(promptFile, 'utf8')), '[]');
@@ -1664,7 +1776,10 @@ test('checkpoint saves each completed job before other jobs finish and skips it 
     children[1].emit('close', 1);
     await pending;
     const oldCount = children.length;
-    const pendingAgain = runJobsFromManifest(file, resultFile, ws, 5000, 5000, '11', 'o/r', path.join(ws, '.gh-maestro'), { mainWorkspace: ws, checkpointId: entry.id, reviewSkillsDir: skills });
+    const pendingAgain = runJobsFromManifest(file, resultFile, ws, 5000, 5000, '11', 'o/r', path.join(ws, '.gh-maestro'), {
+      mainWorkspace: ws, checkpointId: entry.id, reviewSkillsDir: skills,
+      readReviewInstructionsAtRef: () => ({ status: 'absent' }),
+    });
     assert.equal(children.length, oldCount + 1);
     const secondPrompt = promptFileInOwnedDir('review-job-second-review-');
     fs.writeFileSync(resultFileFromPrompt(fs.readFileSync(secondPrompt, 'utf8')), '[]');
@@ -1688,6 +1803,7 @@ test('checkpoint write failure kills remaining workers and waits for close befor
   const firstLeaf = 'correctness/logic-invariants';
   const secondLeaf = 'correctness/api-contract';
   const plan = { pr: 11, repo: 'o/r', headRefOid: 'abc', changedFiles: ['a.js'],
+    reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'absent' },
     coverage_ledger: { leaves: ALL_LEAF_IDS.map(id => ({ id,
       trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0],
       decision: [firstLeaf, secondLeaf].includes(id) ? 'adopted' : 'excluded',
@@ -1714,6 +1830,7 @@ test('checkpoint write failure kills remaining workers and waits for close befor
     let returned = false;
     const pending = runJobsFromManifest(file, path.join(ws, 'result.json'), ws, 5000, 5000, '11', 'o/r', path.join(ws, '.gh-maestro'), {
       mainWorkspace: ws, checkpointId: entry.id, reviewSkillsDir: skills,
+      readReviewInstructionsAtRef: () => ({ status: 'absent' }),
       registerProcessFn: () => {}, unregisterProcessFn: () => {}, getProcessStartTimeFn: () => '2026-01-01T00:00:00Z',
       // 偽の子は endpoint を claim しないため、確立済みとして観測する liveness を使う。
       liveness: processLiveness.createLiveness({ probePid: () => 'alive' }),

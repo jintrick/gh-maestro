@@ -85,6 +85,30 @@ test('buildPrompt normalizes backslash paths to forward slashes', () => {
   assert.match(prompt, /C:\/ws\/\.gh-maestro\/records\/pr\/5\/review\/manifest\.json/);
 });
 
+test('RMの両フェーズへ同じbase側REVIEW.md本文を渡す', () => {
+  const snapshot = { baseRefOid: 'a'.repeat(40), status: 'present', blobOid: 'b'.repeat(40) };
+  const content = 'Do not report minor style issues.\n';
+  const phase1 = buildPrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    mainGhDir: 'C:\\main\\.gh-maestro', skillPath: SKILL_MD,
+    reviewInstructionsSnapshot: snapshot,
+    reviewInstructionsContent: content,
+  });
+  const phase2 = buildFinalizePrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    outputFile: 'C:\\ws\\manager.json', mainGhDir: 'C:\\main\\.gh-maestro',
+    resultsFile: 'C:\\ws\\results.json', skillPath: SKILL_MD,
+    reviewInstructionsSnapshot: snapshot,
+    reviewInstructionsContent: content,
+  });
+
+  for (const result of [phase1.prompt, phase2.prompt]) {
+    assert.match(result, /base commit a{40}/);
+    assert.match(result, /blob b{40}/);
+    assert.match(result, /Do not report minor style issues\./);
+  }
+});
+
 // ── buildFinalizePrompt（フェーズ2: 統合・完否判断） ──────────────────────
 
 // ── runJobsDeterministically / judgeJobRun（決定論的ジョブ実行・モデル介入なし） ──
@@ -596,6 +620,7 @@ test('superviseReviewManager: setupReviewWorktree失敗時もmanager.startingを
       deadlineMs: 30000,
       log,
       signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: true, baseSha: 'a'.repeat(40) }),
     });
   } finally {
     if (previousStartupToken === undefined) {

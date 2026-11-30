@@ -47,6 +47,7 @@ const { runJobsFromManifest, validateManifest, ALL_LEAF_IDS, TRUNK_TO_LEAVES, _s
 function validManifest() {
   return {
     pr: 11, repo: 'o/r', headRefOid: 'abc', changedFiles: ['a.js'],
+    reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'absent' },
     coverage_ledger: { leaves: ALL_LEAF_IDS.map(id => ({
       id, trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0],
       decision: 'adopted', rationale: null,
@@ -65,7 +66,12 @@ test('completed checkpoint is merged without consuming another attempt', async (
     const manifestFile = path.join(ws, 'manifest.json');
     const resultFile = path.join(ws, 'results.json');
     fs.writeFileSync(manifestFile, JSON.stringify(plan));
-    const result = await runJobsFromManifest(manifestFile, resultFile, ws, 1000, 1000, '11', 'o/r', path.join(ws, '.gh-maestro'), { mainWorkspace: ws, checkpointId: entry.id, readDeclarationEvidence: () => ({ status: 'absent', head: '0'.repeat(40) }) });
+    const result = await runJobsFromManifest(manifestFile, resultFile, ws, 1000, 1000, '11', 'o/r', path.join(ws, '.gh-maestro'), {
+      mainWorkspace: ws,
+      checkpointId: entry.id,
+      readDeclarationEvidence: () => ({ status: 'absent', head: '0'.repeat(40) }),
+      readReviewInstructionsAtRef: () => ({ status: 'absent' }),
+    });
     assert.equal(result.ok, true, JSON.stringify(result.summary));
     assert.equal(JSON.parse(fs.readFileSync(resultFile)).jobs[0].jobId, 'a');
     assert.equal(checkpoint.read(ws, 11, entry.id, validateManifest).state.attempts, 2);
@@ -88,7 +94,12 @@ test('resume refuses pending jobs after the attempt limit', async () => {
     fs.writeFileSync(manifestFile, JSON.stringify(plan));
     let restored;
     _setFinalizeReviewForTest(async resultsPath => { restored = JSON.parse(fs.readFileSync(resultsPath, 'utf8')); return { ok: true }; });
-    const result = await runJobsFromManifest(manifestFile, path.join(ws, 'results.json'), ws, 1000, 1000, '11', 'o/r', path.join(ws, '.gh-maestro'), { mainWorkspace: ws, checkpointId: entry.id, readDeclarationEvidence: () => ({ status: 'absent', head: '0'.repeat(40) }) });
+    const result = await runJobsFromManifest(manifestFile, path.join(ws, 'results.json'), ws, 1000, 1000, '11', 'o/r', path.join(ws, '.gh-maestro'), {
+      mainWorkspace: ws,
+      checkpointId: entry.id,
+      readDeclarationEvidence: () => ({ status: 'absent', head: '0'.repeat(40) }),
+      readReviewInstructionsAtRef: () => ({ status: 'absent' }),
+    });
     assert.equal(result.summary.retryLimitReached, true);
     assert.equal(restored.jobs[0].status, 'success');
     assert.equal(restored.jobs[0].jobId, 'a');
@@ -108,6 +119,18 @@ test('resume selects only the same PR, repository and HEAD, preserving older run
   checkpoint.begin(ws, 11);
   assert.equal(checkpoint.select(ws, 11, 'o/r', 'abc', validateManifest), null);
   assert.ok(fs.existsSync(entry.file));
+});
+
+test('resume excludes legacy checkpoints without a REVIEW.md snapshot', () => {
+  const ws = scope.mkdtemp('rm-legacy-review-snapshot-');
+  try {
+    const legacyManifest = validManifest();
+    delete legacyManifest.reviewInstructions;
+    const entry = checkpoint.create(ws, 11, legacyManifest, validateManifest);
+
+    assert.equal(checkpoint.load(ws, 11, validateManifest).id, entry.id);
+    assert.equal(checkpoint.select(ws, 11, legacyManifest.repo, legacyManifest.headRefOid, validateManifest), null);
+  } finally { fs.rmSync(ws, { recursive: true, force: true }); }
 });
 
 test('新しい周回はpendingで旧チェックポイントを選ばず、失敗終端後も確定済み状態を保持する', () => {

@@ -90,4 +90,49 @@ function readFileAtRef(cwd, ref, filePath, { spawnSyncFn = spawnSync } = {}) {
   };
 }
 
-module.exports = { runGit, readFileAtRef, parseTreeEntries, normalizeGitPath, OBJECT_ID_RE };
+/**
+ * ref内の通常ファイルをtreeで特定してから内容を読む。
+ * tree entryが無い場合だけabsentを返し、シンボリックリンクや読取不整合はunknownにする。
+ *
+ * @param {string} cwd リポジトリのルート
+ * @param {string} ref 検証済みまたはローカルに存在するref
+ * @param {string} filePath ref内の相対ファイルパス
+ * @param {{spawnSyncFn?: Function}} [options]
+ * @returns {{status:'present',content:string,objectId:string}|{status:'absent',reason:string}|{status:'unknown',reason:string}}
+ */
+function readFileEntryAtRef(cwd, ref, filePath, { spawnSyncFn = spawnSync } = {}) {
+  const treeResult = runGit(
+    ['ls-tree', '-z', '--end-of-options', ref, '--', filePath],
+    cwd,
+    spawnSyncFn,
+  );
+  if (treeResult.status !== 'ok') {
+    return {
+      status: 'unknown',
+      reason: `git ls-tree (${ref}:${filePath}) に失敗しました: ${treeResult.error || treeResult.stderr.trim() || `exit ${treeResult.exitCode}`}`,
+    };
+  }
+
+  let entries;
+  try {
+    entries = parseTreeEntries(treeResult.stdout);
+  } catch (error) {
+    return { status: 'unknown', reason: `git ls-tree (${ref}:${filePath}) の解析に失敗しました: ${error.message}` };
+  }
+  const entry = entries.find(item => item.path === normalizeGitPath(filePath));
+  if (!entry) return { status: 'absent', reason: `${ref}:${filePath} is not present` };
+  if (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
+    return { status: 'unknown', reason: `${ref}:${filePath} は通常ファイルではありません (mode ${entry.mode}, type ${entry.type})` };
+  }
+
+  const fileResult = readFileAtRef(cwd, ref, filePath, { spawnSyncFn });
+  if (fileResult.status !== 'present') {
+    return {
+      status: 'unknown',
+      reason: `${ref}:${filePath} のtree entryを確認した後の読み取りに失敗しました: ${fileResult.reason || fileResult.status}`,
+    };
+  }
+  return { status: 'present', content: fileResult.content, objectId: entry.objectId };
+}
+
+module.exports = { runGit, readFileAtRef, readFileEntryAtRef, parseTreeEntries, normalizeGitPath, OBJECT_ID_RE };

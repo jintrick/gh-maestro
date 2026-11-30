@@ -33,8 +33,10 @@ Node.jsの決定論的ツール（`run-review-jobs.js` / `finalize-review.js`）
 - `GH_DIR`: メインワークスペースの `.gh-maestro` ディレクトリ
 - フェーズ1: `MANIFEST` 書き出し先パス（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manifest.json`）
 - フェーズ2: `OUTPUT` 最終JSON書き出し先（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manager.json`）、`RESULTS` ジョブ結果JSON（`<WORKSPACE>/.gh-maestro/review-results-<PR>.json`）
+- base 側にルート `REVIEW.md` がある場合: 起動プロンプト末尾に、base commit と blob OID を示した本文が渡される。フェーズ1・2とも、この内容をレビュー指示として適用する。PR head や作業ツリーから同名ファイルを読み直さない。
 
 `OUTPUT` は**あなたが直接書くのではなく**、`finalize-review.js --mode complete` がatomic writeする。
+`REVIEW.md` の本文や snapshot OID は manifest へ転記しない。スーパーバイザが検証済みのbase OIDと、blob OIDまたは確認済み不在を manifest に記録する。
 
 ## フェーズ手順
 

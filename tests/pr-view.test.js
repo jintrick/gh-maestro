@@ -6,6 +6,8 @@ const {
   parsePrViewResponse,
   parsePrHeadResponse,
   readPrHead,
+  parsePrBaseResponse,
+  readPrBase,
 } = require('../scripts/shared/pr-view');
 
 test('parsePrViewResponse はquery-test-statusで使うコメント・HEAD・authorを共有して読む', () => {
@@ -58,4 +60,42 @@ test('readPrHead は取得成功とGitHub・応答失敗を判別する', () => 
   });
   assert.equal(malformed.ok, false);
   assert.match(malformed.error, /headRefOid/);
+});
+
+test('parsePrBaseResponse は完全なbase commit OIDだけを受理する', () => {
+  assert.deepEqual(parsePrBaseResponse(JSON.stringify({ baseRefOid: 'c'.repeat(40) })), {
+    ok: true,
+    baseSha: 'c'.repeat(40),
+  });
+  assert.deepEqual(parsePrBaseResponse(JSON.stringify({ baseRefOid: 'd'.repeat(64) })), {
+    ok: true,
+    baseSha: 'd'.repeat(64),
+  });
+  assert.equal(parsePrBaseResponse(JSON.stringify({ baseRefOid: 'abc1234' })).ok, false);
+  assert.equal(parsePrBaseResponse(JSON.stringify({ baseRefOid: 123 })).ok, false);
+  assert.equal(parsePrBaseResponse('{invalid').ok, false);
+});
+
+test('readPrBase はbase取得の成功と失敗を区別する', () => {
+  const oid = 'e'.repeat(40);
+  const success = readPrBase('42', 'owner/project', {
+    ghPrViewFn: (pr, repo) => {
+      assert.equal(pr, '42');
+      assert.equal(repo, 'owner/project');
+      return { status: 0, stdout: JSON.stringify({ baseRefOid: oid }) };
+    },
+  });
+  assert.deepEqual(success, { ok: true, baseSha: oid });
+
+  const ghFailure = readPrBase('42', 'owner/project', {
+    ghPrViewFn: () => ({ status: 1, stderr: 'API unavailable' }),
+  });
+  assert.equal(ghFailure.ok, false);
+  assert.match(ghFailure.error, /API unavailable/);
+
+  const thrownFailure = readPrBase('42', 'owner/project', {
+    ghPrViewFn: () => { throw new Error('gh spawn failed'); },
+  });
+  assert.equal(thrownFailure.ok, false);
+  assert.match(thrownFailure.error, /gh spawn failed/);
 });
