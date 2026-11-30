@@ -117,8 +117,8 @@ node "{{SCRIPTS_PATH}}/comment-issue.js" --issue <N> --repo $REPO --workspace $W
 人間の返答を受け取るまで待つ。承認された項目だけを実施し、却下・保留も決定事項に残す。
 
 - 構造修正・Lint・テストの提案: 事前調査で記載した影響範囲と弊害を根拠にIssueを起票する。規模が大きければ起票せず、人間に再判断を求める。
-- `REVIEW.md` への追記: `add-human-review-perspective-to-review-md.md` の提案・反映手順に従う。承認後は許可された例外に従いBASE_BRANCHへ直接commit/pushし、`git show --stat` で `REVIEW.md` だけを確認する。
-- `.claude/rules/` の追加: 内容を人間に提示して承認を得てから対象プロジェクトへ反映する。承認後は許可された例外に従いBASE_BRANCHへ直接commit/pushし、`git show --stat` で対象だけを確認する。
+- `REVIEW.md` への追記: `add-human-review-perspective-to-review-md.md` の提案・反映手順に従う。既存のステージ済み変更を保全したまま `git add -- REVIEW.md` のうえで `git commit -m "<メッセージ>" -- REVIEW.md` のように commit 対象を `REVIEW.md` だけに限定してコミットし、push の前に `git show --stat` で `REVIEW.md` だけであることを確かめてから BASE_BRANCH へ push する。
+- `.claude/rules/` の追加: 内容を人間に提示して承認を得てから対象プロジェクトへ反映する。承認後は許可された例外に従い、既存のステージ済み変更を保全したまま `git add -- <対象ファイル>` のうえで `git commit -m "<メッセージ>" -- <対象ファイル>` のように commit 対象をそのパスだけに限定してコミットし、push の前に `git show --stat` で対象だけであることを確かめてから BASE_BRANCH へ push する。
 - coder SKILL.md の更新: 内容を人間に提示して承認を得てから反映する。
 
 最後に、承認・却下・保留と反映先を次の決定事項本文へまとめる。本文ファイルは `/tmp/retro-decision-<N>.md` に作成し、`stage-9` の finalize-issue.js 呼び出しへ渡す。ここでは別途コメント投稿しない（二重投稿防止）。人間がまだ返答していない、または承認された対応が未完了なら finalize しない。
