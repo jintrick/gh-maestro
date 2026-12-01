@@ -10,6 +10,8 @@ cat <RESULTS>
 
 ジョブは決定論的スーパーバイザが既に実行済みである。あなたは結果を受領して統合・完否判断を行う。base側にルート `REVIEW.md` がある場合は、起動プロンプト末尾に渡された同一 snapshot の本文を統合にも適用する。作業ツリーやPR headから読み直さない。
 
+受け入れ条件の照合結果は、resultsの `coverage_ledger` にある `correctness/acceptance-criteria` のdecisionとrationaleで確認する。採用葉のジョブが成功していれば照合を実施した。除外理由が「条件なし」という本文読解の結果なら条件なしとして扱う。Issue本文の取得不能理由が記録されている場合、照合は行われていない。条件なしと取り違えず、その具体的理由を保持する。
+
 ### 5. 重複指摘の統合
 
 複数の観点（aspect）から出た**同一箇所・同一欠陥**の指摘は、1件へ統合する。同じ不具合が別々の観点で2件投稿されるとPRノイズになる（PR #288で実際に発生）。統合は**既存の結果を畳むだけ**であり、新規欠陥を追加してはならない。指摘の重複関係はpath・line_anchor・summaryの類似性から判断する。真に別の欠陥は別件のまま残す。
@@ -48,6 +50,7 @@ completeにする場合は、既存のジョブ結果の指摘だけを統合し
 
 - 全採用葉が成功していれば **complete**
 - 失敗が残れば **incomplete**
+- 受け入れ条件葉が取得不能理由付きで除外されていても、他のレビュー葉が成功すればReview Managerのレビューはcompleteにできる。照合が行われなかった事実はledgerのrationaleに保持し、条件なしや照合済みと判断しない。
 
 #### complete の場合
 
@@ -78,5 +81,6 @@ node <SCRIPTS>/finalize-review.js \
 `finalize-review.js --mode incomplete` は:
 
 - 成功した葉・失敗した葉・除外した葉・失敗理由に加え、**最後の実行で成功したジョブの指摘内容**を明記したプレーンコメントをPRに投稿する
+- 結果に含まれる場合、PR HEADとReview Manager世代時刻もコメントに記録する。同世代の `manager.generation.json` と照合できるよう値を保つ
 - `<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manager.incomplete` センチネルファイルを作成する
 - 正式なfindings JSONは書き出さない

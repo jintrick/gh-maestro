@@ -181,6 +181,29 @@ test('buildIncompleteComment includes success, failure, and excluded sections', 
   assert.match(comment, /leaf correctness\/api-contract missing/);
 });
 
+test('buildIncompleteComment records the PR HEAD and Review Manager generation', () => {
+  const results = {
+    manifest_ref: {
+      pr: 5,
+      repo: 'o/r',
+      headRefOid: 'a'.repeat(40),
+      reviewGenerationStartTime: '2026-08-01T10:00:00.000Z',
+    },
+    coverage_ledger: { leaves: [] },
+    jobs: [],
+  };
+  const comment = buildIncompleteComment(results, {
+    passed: false,
+    failures: ['job failed'],
+    successLeaves: [],
+    failedLeaves: [],
+    excludedLeaves: [],
+  });
+
+  assert.match(comment, /PR HEAD: a{40}/);
+  assert.match(comment, /Review Manager 世代: 2026-08-01T10:00:00\.000Z/);
+});
+
 test('buildIncompleteComment: 成功ジョブの指摘内容を含む（Issue #273）', () => {
   const finding = {
     aspect: 'Correctness',

@@ -84,17 +84,19 @@ node "{{SCRIPTS_PATH}}/start-review-manager.js" --prior-findings-file <前回の
 
 #### 7-[5/6] マージ判断の依頼【必須】
 
-受け入れ条件を満たしていると分かるまで、人間にマージの判断を求めない。照合するのはCorrectnessの `correctness/acceptance-criteria` であり、orchestratorは自分で照合せず結果を読み取る。マージ候補として提示してよいのは、次をすべて満たすときだけである。
+受け入れ条件の照合が実施されたかを確認してから、人間にマージの判断を求める。orchestrator自身で条件を照合せず、Review Managerのcoverage ledger・完了記録・所見から状態を読み取る。マージ候補として提示してよいのは、次をすべて満たすときだけである。
 
-- **レビュー完了**: `PR_REVIEW:...Posted inline findings: N` の到着、または `<workspace>/.gh-maestro/records/pr/<PR>/review/manager.json` の生成。`REVIEW_MANAGER_STARTED` と不完全レビューは完了ではない。
-- **受け入れ条件の照合**: 同じディレクトリの `manifest.json` に `acceptanceCriteria` があり、`coverage_ledger` で `correctness/acceptance-criteria` が `adopted`。Issueに受け入れ条件があるのにこれを満たさなければ照合されていないので、提示せずその事実を人間に示す。
+- **レビュー完了**: `PR_REVIEW:...Posted inline findings: N` の到着、または `<workspace>/.gh-maestro/records/pr/<PR>/review/manager.json` の生成。同ディレクトリの `manager.generation.json` が同じ周回を `complete` と示すことを確認する。`REVIEW_MANAGER_STARTED` と不完全レビューは完了ではない。
+- **レビュー世代とHEAD**: `manifest.json` の `reviewGenerationStartTime` が `manager.generation.json` の `startTime` と一致し、manifestの `headRefOid` と `manager.json` の `headRefOid` が現在レビューするPR HEADに一致すること。値の不一致、記録の欠落・破損、manifestの永続化失敗は未確認として提示を保留する。
+- **受け入れ条件の照合**: `manifest.json` の `coverage_ledger.leaves` から `id: "correctness/acceptance-criteria"` の `decision` と `rationale` を確認する。同一世代でcompleteかつ `adopted` なら照合実施としてfindingsも確認する。同一世代でcompleteかつ `excluded` の理由が本文を読んだ結果「受け入れ条件なし」なら、条件なしとして示す。除外理由にIssue本文取得失敗がある場合は照合未実施と具体的な理由を示し、マージ候補の提示を保留する。ほかの除外理由、対応するmanifestがない場合、同一周回を確認できない場合も照合済みや条件なしに読み替えず、未確認として提示を保留する。incompleteの場合は同一HEADと世代時刻が記載されたPRコメントの成功葉・失敗葉・除外理由を確認できるが、レビュー完了条件を満たすまでは提示しない。
 - **BLOCKERゼロ**: 受け入れ条件の未達を含むBLOCKERが無い。findingsは1問題×3観点で重複するのでクラスタでtriageする。転送済みBLOCKER/MAJORは、修正pushへのexplorerの事実確認か再レビューが済むまで未解消とする。
 
-提示は `工程7-[5/6]` と名乗り、受け入れ条件の照合結果、レビュー結果、テスト申告、CI checksを示す。7-[3/6]を実施した場合はtriage結果、該当すればbase違いと取得できなかった項目、修正pushがあればpushごとに7-[4/6]で選んだものと理由を1行で示す。問いは「人間への発言の規範」に従う。
+提示は `工程7-[5/6]` と名乗り、受け入れ条件の照合状態と根拠、レビュー結果、テスト申告、CI checksを示す。Issue本文を取得できなかった場合は、照合未実施の事実と理由を示す。7-[3/6]を実施した場合はtriage結果、該当すればbase違いと取得できなかった項目、修正pushがあればpushごとに7-[4/6]で選んだものと理由を1行で示す。問いは「人間への発言の規範」に従う。
 
 提示前に `node "{{SCRIPTS_PATH}}/review-threads.js" status --pr <PR> --repo $REPO` を実行し、未解決threadの全件数とReview Manager分を示す。取得失敗は0件扱いせず、人間に伝える。
 
 テスト申告とCI checksは、次のとおり確認して事実を示す。
+
 - **テスト申告状態の確認と事実提示（Issue #209）**:
   - `node "{{SCRIPTS_PATH}}/query-test-status.js" --pr <PR>` を実行し、成功時に返るJSON 1行をテスト申告状態の正本として確認する。このコマンドは現在のPRコメントとHEADをGitHubから取得するため、`poll-reviews.js` の内部状態ファイルや「新しいコメントがあるか」の推測を使わない。
   - `status`・`lint`・`typecheck` の値の意味は `query-test-status.js --help` に従う。`STALE` はSHA不一致、`NONE` は申告なしまたは照合不能である。`unavailable`/`missing` を状態のない GREEN と読み替えない。lint と型チェックの結果は機械停止条件ではなく、止めるかは orchestrator と人間が判断する。

@@ -87,9 +87,10 @@ function select(workspace, pr, repo, head, validateManifest) {
     throw new Error(`review checkpoint PR/repo 不一致: ${prior.file}`);
   }
   if (prior.state.manifest.headRefOid !== head) return null;
-  // REVIEW.md is selected from the base commit. A checkpoint without that
-  // snapshot predates the contract and cannot safely resume with current rules.
-  if (!Object.prototype.hasOwnProperty.call(prior.state.manifest, 'reviewInstructions')) return null;
+  // These inputs must match the plan retained in this checkpoint. Older
+  // checkpoints cannot safely resume under the current review input contract.
+  if (!Object.prototype.hasOwnProperty.call(prior.state.manifest, 'reviewInstructions')
+      || !Object.prototype.hasOwnProperty.call(prior.state.manifest, 'issueBodyEvidence')) return null;
   return prior;
 }
 function begin(workspace, pr) {

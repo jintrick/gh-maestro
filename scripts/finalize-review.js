@@ -223,10 +223,14 @@ function atomicWrite(payload, outputPath) {
  * @returns {string}
  */
 function buildIncompleteComment(results, gateResult, suppression = null) {
+  const reviewGenerationStartTime = results.manifest_ref && results.manifest_ref.reviewGenerationStartTime;
   const lines = [
     '## ⚠️ 不完全レビュー',
     '',
     'このレビューは**不完全**です。以下の理由により、正式なReview Managerレビュー完了とはみなされません。',
+    ...(typeof reviewGenerationStartTime === 'string'
+      ? ['', `PR HEAD: ${results.manifest_ref.headRefOid}`, `Review Manager 世代: ${reviewGenerationStartTime}`]
+      : []),
     '',
     '---',
     '',
