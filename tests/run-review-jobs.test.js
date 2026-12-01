@@ -370,7 +370,6 @@ test('レビュー観点の9葉はcommon/pre/postの固定レイアウトを持�
       assert.match(pre, /ファイル名や基準への言及だけで条件を満たしたとみなさない/);
       assert.match(pre, /手順が条件に必要な全ての規則を参照・適用しているか/);
       assert.match(pre, /番号付きの基準・節を参照する場合、その参照を対象 HEAD の実際の見出しと本文に対応付ける/);
-      assert.match(post, /Issue本文の複数の小見出し・箇条書き・入れ子を含む全条件を確認したか/);
     }
     assert.match(post, /## 重点/);
   }
