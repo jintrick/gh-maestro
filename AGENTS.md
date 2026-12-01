@@ -49,6 +49,7 @@ gh-maestroは割り当て可能なモデル資源を、判断の価値に応じ�
 理由と経緯: docs/adr/0051-test-quality-by-declaration-and-verification.md
 理由と経緯: docs/adr/0060-mutation-check-scope-limited.md
 - 決定論的な検証と公開は、可能な限りモデルのプロンプトの外に置く。
+理由と経緯: docs/adr/0067-acceptance-criteria-read-by-llm.md
 - ガードはAIの事故を防ぐためにある。同じマシンの人間が意図的に迂回することは想定しない。ローカルシェルから状態ファイルやトークンを読めることを根拠に、ガードが無効だと判定しない。理由と経緯: `docs/adr/0029-spawn-guard-is-not-a-security-boundary.md`
 
 ## 正本
