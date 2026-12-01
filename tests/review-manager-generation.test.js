@@ -111,3 +111,53 @@ test('failed世代は未確認のまま残り、次の起動で新世代にな�
     assert.equal(readReviewManagerGeneration(workspace, '42').state, 'complete');
   });
 });
+
+test('manifest検査で失敗した世代は検査エラーを保持し、次の世代の確認結果には影響しない', () => {
+  withTempDir((workspace) => {
+    const startTime = '2026-08-02T10:00:00.000Z';
+    const validationError = 'unknown leaf id: "unregistered/leaf"';
+    beginReviewManagerGeneration(workspace, '42', startTime);
+
+    assert.deepEqual(
+      recordReviewManagerResult(workspace, '42', startTime, 'failed', validationError),
+      { version: 1, startTime, state: 'failed', manifestValidationError: validationError },
+    );
+    assert.deepEqual(readReviewManagerGeneration(workspace, '42'), {
+      version: 1, startTime, state: 'failed', manifestValidationError: validationError,
+    });
+    assert.deepEqual(inspectReviewManagerResult(workspace, '42', startTime), {
+      status: 'unconfirmed', state: 'failed',
+    });
+
+    const nextStart = '2026-08-03T10:00:00.000Z';
+    assert.deepEqual(beginReviewManagerGeneration(workspace, '42', nextStart), {
+      version: 1, startTime: nextStart, state: 'running',
+    });
+    assert.deepEqual(readReviewManagerGeneration(workspace, '42'), {
+      version: 1, startTime: nextStart, state: 'running',
+    });
+  });
+});
+
+test('manifest検査エラーはfailed状態の非空文字列だけを世代記録として受理する', () => {
+  withTempDir((workspace) => {
+    const file = reviewArtifactPath(workspace, '42', '.generation.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      startTime: '2026-08-02T10:00:00.000Z',
+      state: 'running',
+      manifestValidationError: 'unknown leaf id',
+    }), 'utf8');
+
+    assert.throws(() => readReviewManagerGeneration(workspace, '42'), /manifest検査エラーが不正です/);
+
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      startTime: '2026-08-02T10:00:00.000Z',
+      state: 'failed',
+      manifestValidationError: '',
+    }), 'utf8');
+    assert.throws(() => readReviewManagerGeneration(workspace, '42'), /manifest検査エラーが不正です/);
+  });
+});

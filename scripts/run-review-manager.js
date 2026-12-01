@@ -19,7 +19,9 @@ const {
 const {
   beginReviewManagerGeneration,
   recordReviewManagerResult,
+  readReviewManagerGeneration,
 } = require('./shared/review-manager-generation');
+const { fencedData } = require('./shared/prompt-data');
 const {
   assertValidPr, reviewArtifactPath,
   reviewWorktreeBranchName, reviewWorktreeFetchRef, reviewWorktreeDir,
@@ -273,6 +275,15 @@ ${evidence.body}
 取得エラー: ${evidence.reason}`;
 }
 
+function previousManifestValidationPromptSuffix(error) {
+  if (!error) return '';
+  return `
+
+## 前回のmanifest検査エラー（スクリプト記録）
+前回のフェーズ1が出力したmanifestは、スクリプトの検査で拒否されました。次の記録を参考に、同じ形式上の誤りを避けてmanifestを作成してください。レビュー観点の採否とレビュー範囲は、通常と同じ基準で判断してください。
+${fencedData(error)}`;
+}
+
 function applyUnavailableIssueBody(manifest, evidence) {
   if (!evidence || evidence.status !== 'unavailable'
       || !manifest.coverage_ledger || !Array.isArray(manifest.coverage_ledger.leaves)) return;
@@ -296,7 +307,14 @@ function applyUnavailableIssueBody(manifest, evidence) {
   }
 }
 
-function buildPrompt({ pr, repo, issue, workspace, mainGhDir, skillPath, priorFindingsFile = null, reviewInstructionsSnapshot, reviewInstructionsContent = '', issueBodyEvidence }) {
+function buildPrompt({
+  pr, repo, issue, workspace, mainGhDir, skillPath,
+  priorFindingsFile = null,
+  reviewInstructionsSnapshot,
+  reviewInstructionsContent = '',
+  issueBodyEvidence,
+  previousManifestValidationError,
+}) {
   const toUnix = p => p.replace(/\\/g, '/');
   const scriptsDir = toUnix(path.join(__dirname));
   const manifestFile = reviewArtifactPath(workspace, pr, '.manifest.json');
@@ -314,7 +332,8 @@ MANIFEST=${toUnix(manifestFile)}`;
     prompt: prompt
       + priorFindingsPromptSuffix(skillPath, priorFindingsFile)
       + reviewInstructionsPromptSuffix(reviewInstructionsSnapshot, reviewInstructionsContent)
-      + issueBodyPromptSuffix(issueBodyEvidence),
+      + issueBodyPromptSuffix(issueBodyEvidence)
+      + previousManifestValidationPromptSuffix(previousManifestValidationError),
   };
 }
 
@@ -1347,11 +1366,16 @@ async function superviseReviewManager({
   notifyReviewInputFailureFn = notifyManifestProblem,
 }) {
   // 1. ディレクトリ作成・ロック
+  let previousManifestValidationError;
   try {
     fs.mkdirSync(ghDir, { recursive: true });
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     fs.mkdirSync(path.dirname(lockFile), { recursive: true });
     const owner = lockOwner || processLiveness.captureSelf();
+    const previousGeneration = readReviewManagerGeneration(workspace, pr);
+    if (previousGeneration && previousGeneration.state === 'failed') {
+      previousManifestValidationError = previousGeneration.manifestValidationError;
+    }
     beginReviewManagerGeneration(workspace, pr, startedAt);
     writeRunningReviewManager(lockFile, { processRef: owner, startTime: startedAt, issue });
     // manager.starting はReview Managerの終了フックを含むshimが所有する。
@@ -1520,6 +1544,7 @@ async function superviseReviewManager({
     const { prompt: phase1Prompt } = buildPrompt({
       pr, repo, issue, workspace: reviewWtDir, mainGhDir: ghDir, skillPath, priorFindingsFile,
       reviewInstructionsSnapshot, reviewInstructionsContent, issueBodyEvidence,
+      previousManifestValidationError,
     });
     const phase1 = await superviseAgentPhase({
       pr, repo, issue, workspace, reviewWtDir, logFile, log, signal,
@@ -1528,12 +1553,30 @@ async function superviseReviewManager({
     if (phase1.outcome !== 'target') return mapAgentPhaseFailure(phase1, reviewWtDir);
     let manifest;
     try { manifest = readJsonFile(manifestPath); } catch (error) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `${manifestPath}: ${error.message}` };
+      const manifestValidationError = error.kind === 'parse'
+        ? `manifest JSON parse failed: ${error.message}`
+        : `manifest read failed: ${error.code || error.name}`;
+      return {
+        outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef,
+        reviewWtDir, reason: `${manifestPath}: ${error.message}`, manifestValidationError,
+      };
     }
-    delete manifest.acceptanceCriteria;
+    if (manifest && typeof manifest === 'object') delete manifest.acceptanceCriteria;
     const validation = validateManifest(manifest);
-    if (!validation.valid || !Array.isArray(manifest.jobs) || String(manifest.pr) !== String(pr) || manifest.repo !== repo || manifest.headRefOid !== head) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest 不正またはPR/HEAD不一致: ${manifestPath}: ${validation.errors.join('; ')}` };
+    const manifestErrors = validation.errors.slice();
+    if (manifest && typeof manifest === 'object') {
+      if (String(manifest.pr) !== String(pr)) manifestErrors.push('manifest PR does not match the requested PR');
+      if (manifest.repo !== repo) manifestErrors.push('manifest repo does not match the requested repository');
+      if (manifest.headRefOid !== head) manifestErrors.push('manifest HEAD does not match the PR HEAD');
+    }
+    if (!validation.valid || !Array.isArray(manifest && manifest.jobs)
+        || String(manifest.pr) !== String(pr) || manifest.repo !== repo || manifest.headRefOid !== head) {
+      const errorText = manifestErrors.join('; ') || 'manifest structure is invalid';
+      return {
+        outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef,
+        reviewWtDir, reason: `manifest 不正またはPR/HEAD不一致: ${manifestPath}: ${errorText}`,
+        manifestValidationError: errorText,
+      };
     }
     manifest.reviewInstructions = reviewInstructionsSnapshot;
     manifest.issueBodyEvidence = issueBodyEvidence;
@@ -1541,11 +1584,21 @@ async function superviseReviewManager({
     applyUnavailableIssueBody(manifest, issueBodyEvidence);
     const attachedValidation = validateManifest(manifest);
     if (!attachedValidation.valid) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `入力記録付きmanifestが不正です: ${attachedValidation.errors.join('; ')}` };
+      const errorText = attachedValidation.errors.join('; ');
+      return {
+        outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef,
+        reviewWtDir, reason: `入力記録付きmanifestが不正です: ${errorText}`,
+        manifestValidationError: errorText,
+      };
     }
     const reviewRangeErrors = validateReviewInstructionRanges(manifest, reviewInstructionsContent);
     if (reviewRangeErrors.length > 0) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest内REVIEW.md担当範囲が不正です: ${reviewRangeErrors.join('; ')}` };
+      const errorText = reviewRangeErrors.join('; ');
+      return {
+        outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef,
+        reviewWtDir, reason: `manifest内REVIEW.md担当範囲が不正です: ${errorText}`,
+        manifestValidationError: errorText,
+      };
     }
     try {
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
@@ -1805,7 +1858,13 @@ if (require.main === module) {
         : 1;
       if (exitCode !== 0) {
         try {
-          recordReviewManagerResult(workspace, pr, reviewManagerStartTime, 'failed');
+          recordReviewManagerResult(
+            workspace,
+            pr,
+            reviewManagerStartTime,
+            'failed',
+            supervisionResult && supervisionResult.manifestValidationError,
+          );
         } catch (error) {
           log(`Review Manager失敗世代の記録に失敗しました: ${error.message}`);
         }

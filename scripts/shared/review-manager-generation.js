@@ -17,7 +17,16 @@ function validateRecord(value, filePath) {
     || !RESULT_STATES.has(value.state)) {
     throw new Error(`Review Manager 世代記録が不正です: ${filePath}`);
   }
-  return { version: value.version, startTime: value.startTime, state: value.state };
+  if (Object.prototype.hasOwnProperty.call(value, 'manifestValidationError')
+      && (value.state !== 'failed' || typeof value.manifestValidationError !== 'string'
+        || !value.manifestValidationError.trim())) {
+    throw new Error(`Review Manager 世代記録のmanifest検査エラーが不正です: ${filePath}`);
+  }
+  const record = { version: value.version, startTime: value.startTime, state: value.state };
+  if (Object.prototype.hasOwnProperty.call(value, 'manifestValidationError')) {
+    record.manifestValidationError = value.manifestValidationError;
+  }
+  return record;
 }
 
 function readReviewManagerGeneration(workspace, pr) {
@@ -51,20 +60,33 @@ function beginReviewManagerGeneration(workspace, pr, startTime) {
   return record;
 }
 
-function recordReviewManagerResult(workspace, pr, startTime, state) {
+function recordReviewManagerResult(workspace, pr, startTime, state, manifestValidationError) {
   if (state !== 'complete' && state !== 'incomplete' && state !== 'failed') {
     throw new Error(`Review Manager の結果状態が不正です: ${state}`);
+  }
+  if (manifestValidationError !== undefined
+      && (state !== 'failed' || typeof manifestValidationError !== 'string' || !manifestValidationError.trim())) {
+    throw new Error('Review Manager manifest検査エラーの記録が不正です');
   }
   const current = readReviewManagerGeneration(workspace, pr);
   if (!current || current.startTime !== startTime) {
     throw new Error('Review Manager 世代記録が現在のmanager.runningと一致しません');
   }
-  if (current.state === state) return current;
+  if (current.state === state) {
+    if (manifestValidationError === undefined || current.manifestValidationError === manifestValidationError) return current;
+    if (current.manifestValidationError) {
+      throw new Error('Review Manager世代記録に別のmanifest検査エラーがあります');
+    }
+    const record = { ...current, manifestValidationError };
+    atomicWriteJson(reviewArtifactPath(workspace, pr, '.generation.json'), record);
+    return record;
+  }
   if (current.state !== 'running') {
     if (state === 'failed') return current;
     throw new Error(`Review Manager 世代記録は既に結果状態です: ${current.state}`);
   }
   const record = { ...current, state };
+  if (manifestValidationError !== undefined) record.manifestValidationError = manifestValidationError;
   atomicWriteJson(reviewArtifactPath(workspace, pr, '.generation.json'), record);
   return record;
 }
