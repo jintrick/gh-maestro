@@ -370,7 +370,6 @@ test('レビュー観点の9葉はcommon/pre/postの固定レイアウトを持�
       assert.match(pre, /ファイル名や基準への言及だけで条件を満たしたとみなさない/);
       assert.match(pre, /手順が条件に必要な全ての規則を参照・適用しているか/);
       assert.match(pre, /番号付きの基準・節を参照する場合、その参照を対象 HEAD の実際の見出しと本文に対応付ける/);
-      assert.match(post, /manifest に列挙された受け入れ条件をすべて確認したか/);
     }
     assert.match(post, /## 重点/);
   }
@@ -722,7 +721,7 @@ test('launchJobWorker: エージェントが非0終了ならfailedで終了す�
   }
 });
 
-test('validateManifest: acceptanceCriteria is optional and validates non-empty string arrays', () => {
+test('validateManifest validates Issue body evidence and preserves readable legacy checkpoints', () => {
   const leaves = ALL_LEAF_IDS.map(id => ({
     id,
     trunk: Object.entries(TRUNK_TO_LEAVES).find(([, lvs]) => lvs.includes(id))[0],
@@ -733,14 +732,26 @@ test('validateManifest: acceptanceCriteria is optional and validates non-empty s
     jobs: [{ id: 'job-1', leaf_ids: [...ALL_LEAF_IDS], aspect: 'Correctness' }],
   };
   assert.equal(validateManifest(base).valid, true);
-  assert.equal(validateManifest({ ...base, acceptanceCriteria: ['条件A', '条件B'] }).valid, true);
-  for (const value of ['', [''], ['  '], '条件A', [], [1]]) {
-    const result = validateManifest({ ...base, acceptanceCriteria: value });
-    assert.equal(result.valid, false, `expected invalid acceptanceCriteria: ${JSON.stringify(value)}`);
-  }
+  const available = { ...base, issueBodyEvidence: { status: 'available', body: '' } };
+  assert.equal(validateManifest(available).valid, true);
+  const wrongAspect = structuredClone(available);
+  wrongAspect.jobs[0].aspect = 'Resilience & Security';
+  const wrongAspectResult = validateManifest(wrongAspect);
+  assert.equal(wrongAspectResult.valid, false);
+  assert.ok(wrongAspectResult.errors.some(error => error.includes('may only be assigned to a Correctness job')));
+  const unassigned = structuredClone(available);
+  unassigned.jobs[0].leaf_ids = unassigned.jobs[0].leaf_ids.filter(id => id !== 'correctness/acceptance-criteria');
+  const unassignedResult = validateManifest(unassigned);
+  assert.equal(unassignedResult.valid, false);
+  assert.ok(unassignedResult.errors.some(error => error.includes('must be assigned to a Correctness job when adopted')));
+  assert.equal(validateManifest({ ...base, issueBodyEvidence: { status: 'unavailable', reason: 'gh timed out' } }).valid, false);
+  assert.equal(validateManifest({ ...base, issueBodyEvidence: { status: 'available', body: 42 } }).valid, false);
+  assert.equal(validateManifest({ ...base, issueBodyEvidence: { status: 'unavailable', reason: ' ' } }).valid, false);
+  assert.equal(validateManifest({ ...base, issueBodyEvidence: { status: 'unknown' } }).valid, false);
+  assert.equal(validateManifest({ ...base, acceptanceCriteria: ['条件A'] }).valid, true);
 });
 
-test('validateManifest: 受け入れ条件がある場合は照合葉の採用とCorrectnessジョブへの割り当てを必須にする', () => {
+test('validateManifest: Issue本文取得不能時は受け入れ条件葉を除外し、理由を残す', () => {
   const leaves = ALL_LEAF_IDS.map(id => ({
     id,
     trunk: Object.entries(TRUNK_TO_LEAVES).find(([, lvs]) => lvs.includes(id))[0],
@@ -750,51 +761,52 @@ test('validateManifest: 受け入れ条件がある場合は照合葉の採用�
     id: `job-${index + 1}`, leaf_ids: [...leaf_ids], aspect,
   }));
   const manifest = {
-    pr: 1, repo: 'o/r', headRefOid: 'abc', acceptanceCriteria: ['条件A'],
+    pr: 1, repo: 'o/r', headRefOid: 'abc',
+    issueBodyEvidence: { status: 'unavailable', reason: 'Issue API unavailable' },
     coverage_ledger: { leaves }, jobs,
   };
-  assert.equal(validateManifest(manifest).valid, true);
+  const wronglyAdopted = validateManifest(manifest);
+  assert.equal(wronglyAdopted.valid, false);
+  assert.ok(wronglyAdopted.errors.some(error => error.includes('must be excluded with the Issue body retrieval reason')));
 
   const excludedLeaf = structuredClone(manifest);
   const acceptanceEntry = excludedLeaf.coverage_ledger.leaves.find(leaf => leaf.id === 'correctness/acceptance-criteria');
   acceptanceEntry.decision = 'excluded';
-  acceptanceEntry.rationale = '差分に関連しない';
+  acceptanceEntry.rationale = '対象Issue本文を取得できないため照合を行いません。取得エラー: Issue API unavailable';
   excludedLeaf.jobs.find(job => job.aspect === 'Correctness').leaf_ids = excludedLeaf.jobs
     .find(job => job.aspect === 'Correctness').leaf_ids.filter(id => id !== 'correctness/acceptance-criteria');
-  const excludedResult = validateManifest(excludedLeaf);
-  assert.equal(excludedResult.valid, false);
-  assert.ok(excludedResult.errors.some(error => error.includes('must be adopted when acceptanceCriteria is present')));
+  assert.equal(validateManifest(excludedLeaf).valid, true);
 
-  const wrongTrunk = structuredClone(manifest);
-  const correctnessJob = wrongTrunk.jobs.find(job => job.aspect === 'Correctness');
-  correctnessJob.leaf_ids = correctnessJob.leaf_ids.filter(id => id !== 'correctness/acceptance-criteria');
-  wrongTrunk.jobs.find(job => job.aspect === 'Test Quality').leaf_ids.push('correctness/acceptance-criteria');
-  const wrongTrunkResult = validateManifest(wrongTrunk);
-  assert.equal(wrongTrunkResult.valid, false);
-  assert.ok(wrongTrunkResult.errors.some(error => error.includes('must be assigned to a Correctness job')));
+  const stillAssigned = structuredClone(excludedLeaf);
+  stillAssigned.jobs.find(job => job.aspect === 'Correctness').leaf_ids.push('correctness/acceptance-criteria');
+  const assignedResult = validateManifest(stillAssigned);
+  assert.equal(assignedResult.valid, false);
+  assert.ok(assignedResult.errors.some(error => error.includes('must not be assigned when issueBodyEvidence is unavailable')));
 });
 
-test('buildJobPrompt passes manifest acceptance criteria without external lookup', () => {
+test('buildJobPrompt passes the unchanged Issue body only to its acceptance criteria job', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gjpm-acceptance-'));
   try {
-    writeReviewFixtures(tmpDir, ['correctness/acceptance-criteria']);
-    const prompt = buildJobPrompt(
+    writeReviewFixtures(tmpDir, ['correctness/acceptance-criteria', 'correctness/logic-invariants']);
+    const body = '  ## 受け入れ条件\r\n\r\n- 保存後に内容を保持する\n### 失敗時\n  - 状態を維持する  ';
+    const manifest = {
+      pr: 123, repo: 'o/r', headRefOid: 'abc123', changedFiles: ['src/a.ts'],
+    };
+    const acceptancePrompt = buildJobPrompt(
       { id: 'job-1', leaf_ids: ['correctness/acceptance-criteria'], aspect: 'Correctness' },
-      {
-        pr: 123, repo: 'o/r', headRefOid: 'abc123', changedFiles: ['src/a.ts'],
-        acceptanceCriteria: ['保存後に内容を保持する', '失敗時に状態を維持する'],
-      },
-      tmpDir,
-      { reviewSkillsDir: tmpDir },
+      manifest, tmpDir, { reviewSkillsDir: tmpDir, issueBodyEvidence: { status: 'available', body } },
     );
-    assert.match(prompt, /保存後に内容を保持する/);
-    assert.match(prompt, /失敗時に状態を維持する/);
-    assert.match(prompt, /manifestに存在する受け入れ条件/);
-    assert.match(prompt, /変更ファイル一覧やdiffに無い場合も/);
-    assert.match(prompt, /条件自体の是非も論じない/);
-    assert.match(prompt, /一般的な基準への参照だけで/);
-    assert.match(prompt, /特定の役割に動作を求める場合/);
-    assert.doesNotMatch(prompt, /gh issue view/);
+    assert.ok(acceptancePrompt.includes(body));
+    assert.match(acceptancePrompt, /複数の小見出し・箇条書き・入れ子/);
+    assert.match(acceptancePrompt, /変更ファイル一覧やdiffに無い場合も/);
+    assert.doesNotMatch(acceptancePrompt, /gh issue view/);
+
+    const otherPrompt = buildJobPrompt(
+      { id: 'job-2', leaf_ids: ['correctness/logic-invariants'], aspect: 'Correctness' },
+      manifest, tmpDir, { reviewSkillsDir: tmpDir, issueBodyEvidence: { status: 'available', body } },
+    );
+    assert.doesNotMatch(otherPrompt, /受け入れ条件の判定入力/);
+    assert.doesNotMatch(otherPrompt, /保存後に内容を保持する/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

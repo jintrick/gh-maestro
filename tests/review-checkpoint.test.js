@@ -48,6 +48,8 @@ function validManifest() {
   return {
     pr: 11, repo: 'o/r', headRefOid: 'abc', changedFiles: ['a.js'],
     reviewInstructions: { baseRefOid: 'a'.repeat(40), status: 'absent' },
+    issueBodyEvidence: { status: 'available', body: 'acceptance criteria text' },
+    reviewGenerationStartTime: '2026-08-01T10:00:00.000Z',
     coverage_ledger: { leaves: ALL_LEAF_IDS.map(id => ({
       id, trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0],
       decision: 'adopted', rationale: null,
@@ -74,6 +76,7 @@ test('completed checkpoint is merged without consuming another attempt', async (
     });
     assert.equal(result.ok, true, JSON.stringify(result.summary));
     assert.equal(JSON.parse(fs.readFileSync(resultFile)).jobs[0].jobId, 'a');
+    assert.equal(JSON.parse(fs.readFileSync(resultFile)).manifest_ref.reviewGenerationStartTime, plan.reviewGenerationStartTime);
     assert.equal(checkpoint.read(ws, 11, entry.id, validateManifest).state.attempts, 2);
   } finally { fs.rmSync(ws, { recursive: true, force: true }); }
 });
@@ -126,6 +129,19 @@ test('resume excludes legacy checkpoints without a REVIEW.md snapshot', () => {
   try {
     const legacyManifest = validManifest();
     delete legacyManifest.reviewInstructions;
+    const entry = checkpoint.create(ws, 11, legacyManifest, validateManifest);
+
+    assert.equal(checkpoint.load(ws, 11, validateManifest).id, entry.id);
+    assert.equal(checkpoint.select(ws, 11, legacyManifest.repo, legacyManifest.headRefOid, validateManifest), null);
+  } finally { fs.rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('resume excludes legacy checkpoints without Issue body evidence', () => {
+  const ws = scope.mkdtemp('rm-legacy-issue-body-');
+  try {
+    const legacyManifest = validManifest();
+    delete legacyManifest.issueBodyEvidence;
+    legacyManifest.acceptanceCriteria = ['old copied condition'];
     const entry = checkpoint.create(ws, 11, legacyManifest, validateManifest);
 
     assert.equal(checkpoint.load(ws, 11, validateManifest).id, entry.id);

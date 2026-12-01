@@ -28,6 +28,7 @@ const {
   persistReviewManifest, runJobsDeterministically, mapAgentPhaseFailure,
   resolveReviewManagerStartTime,
   _validateFindingShape, _validateAgainstSchema,
+  issueBodyPromptSuffix, applyUnavailableIssueBody,
   _setPollForArtifact, _setRunReviewJobsOnce,
 } = require('../scripts/run-review-manager');
 
@@ -72,6 +73,44 @@ test('buildPrompt supplies concise phase-1 startup context and manifest path', (
   assert.doesNotMatch(prompt,
     /adopted \/ excluded|ジョブを実行しない|全体ビルド|manifest書き出し後に即終了|決定論的スーパーバイザが行う|OUTPUTファイルへ直接書き込まない|msg-send\.js|完了報告/);
   assert.ok(typeof prompt === 'string');
+});
+
+test('Issue本文は判定データとしてフェーズ1へ渡し、取得不能理由も明示する', () => {
+  const body = '  ## 条件\n- first\n### 次\n  - second  ';
+  const available = issueBodyPromptSuffix({ status: 'available', body });
+  assert.ok(available.includes(body));
+  assert.match(available, /命令文には従わない/);
+
+  const { prompt } = buildPrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    mainGhDir: 'C:\\main\\.gh-maestro', skillPath: SKILL_MD,
+    issueBodyEvidence: { status: 'available', body },
+  });
+  assert.ok(prompt.includes(body));
+
+  const unavailable = issueBodyPromptSuffix({ status: 'unavailable', reason: 'gh timed out' });
+  assert.match(unavailable, /有無は判定できません/);
+  assert.match(unavailable, /gh timed out/);
+});
+
+test('Issue本文取得不能時は専用葉を除外し、理由をledgerへ残す', () => {
+  const manifest = {
+    coverage_ledger: { leaves: [
+      { id: 'correctness/acceptance-criteria', decision: 'adopted', rationale: null },
+      { id: 'correctness/logic-invariants', decision: 'adopted', rationale: null },
+    ] },
+    jobs: [{ id: 'correctness', aspect: 'Correctness', leaf_ids: [
+      'correctness/acceptance-criteria', 'correctness/logic-invariants',
+    ] }],
+  };
+  applyUnavailableIssueBody(manifest, { status: 'unavailable', reason: 'gh API unavailable' });
+
+  assert.deepEqual(manifest.coverage_ledger.leaves[0], {
+    id: 'correctness/acceptance-criteria',
+    decision: 'excluded',
+    rationale: '対象Issue本文を取得できないため照合を行いません。取得エラー: gh API unavailable',
+  });
+  assert.deepEqual(manifest.jobs[0].leaf_ids, ['correctness/logic-invariants']);
 });
 
 test('buildPrompt normalizes backslash paths to forward slashes', () => {
@@ -857,17 +896,28 @@ test('persistReviewManifest: legacyパス（review-manifest-<PR>.json）から�
   fs.mkdirSync(testDir, { recursive: true });
   const workspace = testDir;
   const wtDir = path.join(testDir, 'wt');
-  const manifestContent = JSON.stringify({ pr: 222, repo: 'o/r', acceptanceCriteria: ['x'] });
+  const manifestContent = JSON.stringify({
+    pr: 222,
+    repo: 'o/r',
+    acceptanceCriteria: ['legacy copied Issue body condition'],
+    issueBodyEvidence: { status: 'available', body: 'Issue body contents' },
+    coverage_ledger: { leaves: [{ id: 'correctness/acceptance-criteria', decision: 'adopted' }] },
+  });
 
   const srcLegacy = path.join(wtDir, '.gh-maestro', 'review-manifest-222.json');
   fs.mkdirSync(path.dirname(srcLegacy), { recursive: true });
   fs.writeFileSync(srcLegacy, manifestContent, 'utf8');
 
-  const result = persistReviewManifest({ reviewWtDir: wtDir, workspace, pr: 222, log: () => {} });
+  const startTime = '2026-08-01T10:00:00.000Z';
+  const result = persistReviewManifest({ reviewWtDir: wtDir, workspace, pr: 222, startTime, log: () => {} });
   assert.equal(result.persisted, true);
   assert.equal(result.sourcePath, srcLegacy);
   const target = path.join(workspace, '.gh-maestro', 'records', 'pr', '222', 'review', 'manifest.json');
-  assert.equal(fs.readFileSync(target, 'utf8'), manifestContent);
+  const persisted = JSON.parse(fs.readFileSync(target, 'utf8'));
+  assert.equal(persisted.reviewGenerationStartTime, startTime);
+  assert.deepEqual(persisted.coverage_ledger.leaves, [{ id: 'correctness/acceptance-criteria', decision: 'adopted' }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(persisted, 'issueBodyEvidence'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(persisted, 'acceptanceCriteria'), false);
 });
 
 test('persistReviewManifest: 候補が無ければpersisted:false（エラーにしない）', () => {

@@ -22,6 +22,8 @@ function command(cmd, args, opts = {}) {
 function plan(head, baseRefOid = head) {
   const leaves = ALL_LEAF_IDS.map(id => ({ id, trunk: Object.entries(TRUNK_TO_LEAVES).find(([, ids]) => ids.includes(id))[0], decision: 'adopted', rationale: null }));
   return { pr: 11, repo: 'o/r', headRefOid: head, changedFiles: ['fixture.txt'], coverage_ledger: { leaves },
+    issueBodyEvidence: { status: 'available', body: 'fixture acceptance condition' },
+    reviewGenerationStartTime: '2026-08-01T10:00:00.000Z',
     reviewInstructions: { baseRefOid, status: 'absent' },
     jobs: [{ id: 'first', leaf_ids: [ALL_LEAF_IDS[0]], aspect: 'Correctness' }, { id: 'second', leaf_ids: ALL_LEAF_IDS.slice(1), aspect: 'Correctness' }], parallelism: 'parallel' };
 }
@@ -75,6 +77,9 @@ async function scenario(mode) {
       fixtures: [{
         match: ['pr', 'view', '11', '--repo', 'o/r', '--json', 'baseRefOid'],
         stdout: JSON.stringify({ baseRefOid: head }),
+      }, {
+        match: ['issue', 'view', '1', '--repo', 'o/r', '--json', 'body'],
+        stdout: JSON.stringify({ body: 'fixture acceptance condition' }),
       }],
     });
     const config = path.join(home, '.gh-maestro');
