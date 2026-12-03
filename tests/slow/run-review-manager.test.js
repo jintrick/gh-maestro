@@ -30,7 +30,7 @@ const {
 const SKILL_MD = 'C:\\canonical\\skills\\gh-maestro-reviewer\\SKILL.md';
 const { reviewArtifactPath } = require('../../scripts/shared/review-manager-paths');
 const reviewCheckpoint = require('../../scripts/shared/review-checkpoint');
-const { readReviewManagerGeneration } = require('../../scripts/shared/review-manager-generation');
+const { readReviewManagerGeneration, recordReviewManagerResult } = require('../../scripts/shared/review-manager-generation');
 const { reviewManagerStartingPath } = require('../../scripts/shared/running-review-managers');
 const { spawnSync } = require('child_process');
 const { cleanSpawnEnv } = require('../_spawn-env');
@@ -309,13 +309,14 @@ function gitInitRepoWithCommit(dir) {
   return git;
 }
 
-test('superviseReviewManager: phase1 manifest validation failure stops the live agent before removing its worktree', async () => {
+test('superviseReviewManager: a phase1 manifest validation failure is recorded and reaches the next phase1 prompt', async () => {
   const testDir = path.join(tmpBase, 'phase1-manifest-cleanup');
   const workspace = path.join(testDir, 'workspace');
   const home = path.join(testDir, 'home');
   const runtimeRoot = path.join(testDir, 'runtime');
   const agentScript = path.join(testDir, 'fake-reviewer.js');
   const agentPidFile = path.join(testDir, 'fake-reviewer.pid');
+  const agentPromptFile = path.join(testDir, 'fake-reviewer-prompt.txt');
   const pr = '715';
   const worktreeDir = reviewWorktreeDir(workspace, pr);
   const git = gitInitRepoWithCommit(workspace);
@@ -329,6 +330,21 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
   assert.equal(spawnSync('git', ['init', '--bare', origin], { encoding: 'utf8' }).status, 0);
   assert.equal(git(['remote', 'add', 'origin', origin]).status, 0);
   assert.equal(git(['push', 'origin', `HEAD:refs/pull/${pr}/head`]).status, 0);
+  const invalidManifest = {
+    pr: Number(pr),
+    repo: 'owner/repo',
+    headRefOid: git(['rev-parse', 'HEAD']).stdout.trim(),
+    changedFiles: [],
+    coverage_ledger: {
+      leaves: [{
+        id: 'unregistered/leaf',
+        trunk: 'Correctness',
+        decision: 'excluded',
+        rationale: 'not a registered review leaf',
+      }],
+    },
+    jobs: [],
+  };
 
   fs.mkdirSync(path.join(home, '.gh-maestro'), { recursive: true });
   fs.writeFileSync(path.join(home, '.gh-maestro', 'config.json'), JSON.stringify({
@@ -349,10 +365,11 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
     "if (!instruction) throw new Error('prompt file instruction missing');",
     "const promptPath = instruction.slice('Read '.length, -' and execute it.'.length);",
     "const prompt = fs.readFileSync(promptPath, 'utf8');",
+    `fs.writeFileSync(${JSON.stringify(agentPromptFile)}, prompt, 'utf8');`,
     "const match = prompt.match(/^MANIFEST=(.+)$/m);",
     "if (!match) throw new Error('manifest path missing');",
     "fs.mkdirSync(path.dirname(match[1]), { recursive: true });",
-    "fs.writeFileSync(match[1], JSON.stringify({ jobs: [] }), 'utf8');",
+    `fs.writeFileSync(match[1], JSON.stringify(${JSON.stringify(invalidManifest)}), 'utf8');`,
     `fs.writeFileSync(${JSON.stringify(agentPidFile)}, String(process.pid), 'utf8');`,
     'setInterval(() => {}, 1000);',
   ].join('\n'), 'utf8');
@@ -371,6 +388,8 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
 
   let phaseResult;
   let cleanupResult;
+  let resumePhaseResult;
+  let resumeCleanupResult;
   let lockOwner;
   const lockFile = reviewArtifactPath(workspace, pr, '.running');
   try {
@@ -398,6 +417,7 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
 
     assert.equal(phaseResult.outcome, 'setup-failed');
     assert.match(phaseResult.reason, /manifest 不正/);
+    assert.match(phaseResult.manifestValidationError, /unknown leaf id: "unregistered\/leaf"/);
     assert.ok(Number.isInteger(phaseResult.agentPid));
     assert.equal(typeof phaseResult.agentRef, 'string');
     assert.ok(fs.existsSync(agentPidFile), 'fake phase1 agent wrote the invalid manifest before staying alive');
@@ -430,7 +450,60 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
     assert.equal(worktreePresentWhenStopWasConfirmed, true, 'boundedCleanup confirms the agent stopped before removing its worktree');
     assert.equal(cleanupResult.worktreeCleaned, true);
     assert.equal(fs.existsSync(worktreeDir), false);
+
+    const firstStartTime = '2026-11-19T00:00:00.000Z';
+    recordReviewManagerResult(workspace, pr, firstStartTime, 'failed', phaseResult.manifestValidationError);
+    assert.equal(reviewCheckpoint.failPending(workspace, pr), true);
+
+    lockOwner = processLiveness.captureSelf({ workspace, kind: 'review-manager', name: `test-${pr}` });
+    resumePhaseResult = await superviseReviewManager({
+      pr,
+      repo: 'owner/repo',
+      workspace,
+      ghDir: path.join(workspace, '.gh-maestro'),
+      lockFile,
+      lockOwner,
+      logFile: reviewArtifactPath(workspace, pr, '.log'),
+      outputFile: reviewArtifactPath(workspace, pr, '.json'),
+      deadlineMs: 10000,
+      issue: 796,
+      startedAt: '2026-11-19T00:01:00.000Z',
+      resume: true,
+      log: () => {},
+      signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: true, baseSha: git(['rev-parse', 'HEAD']).stdout.trim() }),
+    });
+
+    assert.equal(resumePhaseResult.outcome, 'setup-failed');
+    assert.match(fs.readFileSync(agentPromptFile, 'utf8'), /unknown leaf id: "unregistered\/leaf"/);
+    assert.match(fs.readFileSync(agentPromptFile, 'utf8'), /<data>[\s\S]*<\/data>/);
+    resumeCleanupResult = await boundedCleanup({
+      pid: resumePhaseResult.agentPid,
+      processRef: resumePhaseResult.agentRef,
+      worktreeDir: resumePhaseResult.reviewWtDir,
+      workspace,
+      pr,
+      lockFile,
+      lockOwner,
+      gracefulShutdownMs: 0,
+      log: () => {},
+    });
+    assert.equal(resumeCleanupResult.processStopped, true);
+    assert.equal(resumeCleanupResult.worktreeCleaned, true);
   } finally {
+    if (resumePhaseResult?.agentPid && !resumeCleanupResult?.processStopped) {
+      await boundedCleanup({
+        pid: resumePhaseResult.agentPid,
+        processRef: resumePhaseResult.agentRef,
+        worktreeDir: resumePhaseResult.reviewWtDir,
+        workspace,
+        pr,
+        lockFile,
+        lockOwner,
+        gracefulShutdownMs: 0,
+        log: () => {},
+      });
+    }
     if (phaseResult?.agentPid && !cleanupResult?.processStopped) {
       await boundedCleanup({
         pid: phaseResult.agentPid,
