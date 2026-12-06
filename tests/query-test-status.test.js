@@ -153,7 +153,7 @@ test('共有ルール: typecheck失敗は明示されてもGREEN/REDをテスト
   assert.deepEqual(evaluation.typecheck, { status: 'complete', outcome: 'fail', exitCode: 2 });
 });
 
-test('共有ルール: aggregate は層別結果と全層充足性を抽出する', () => {
+test('共有ルール: aggregate は層別結果を抽出し、層の fail から RED にする', () => {
   const declaration = extractTestDeclaration(aggregateDeclarationBody());
   assert.deepEqual(declaration, {
     version: 2,
@@ -171,8 +171,6 @@ test('共有ルール: aggregate は層別結果と全層充足性を抽出す�
         executor: 'poll-pr', scope: 'partial', executionLogPath: 'C:/runtime/slow.log',
       },
     },
-    allLayersPresent: true,
-    allLayersComplete: true,
     lint: { status: 'complete', outcome: 'pass', findingCount: 0 },
   });
   // 結果行は pass でも slow 層が fail なので、全層から RED になる（Issue #664）。
@@ -183,8 +181,6 @@ test('共有ルール: aggregate は層別結果と全層充足性を抽出す�
     provenance: 'test-runner',
     scope: 'aggregate',
     layers: declaration.layers,
-    allLayersPresent: true,
-    allLayersComplete: true,
     lint: { status: 'complete', outcome: 'pass', findingCount: 0 },
   });
 });
@@ -209,9 +205,10 @@ test('queryTestStatus: aggregateのslow層から動的並列数・入力・取�
 });
 
 test('queryTestStatus: aggregate はfull/slowの層別結果と不足層を返す', () => {
+  const declaredLayersFn = () => ['full', 'slow'];
   const complete = queryTestStatus(
     { pr: '42', repo: 'owner/repo' },
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]) },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), declaredLayersFn },
   );
   // 結果行は pass でも slow 層が fail なので RED（Issue #664）。
   assert.equal(complete.status, 'RED');
@@ -223,7 +220,7 @@ test('queryTestStatus: aggregate はfull/slowの層別結果と不足層を返�
 
   const partial = queryTestStatus(
     { pr: '42', repo: 'owner/repo' },
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]) },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]), declaredLayersFn },
   );
   assert.equal(partial.status, 'GREEN');
   assert.deepEqual(partial.layers, {
@@ -234,6 +231,32 @@ test('queryTestStatus: aggregate はfull/slowの層別結果と不足層を返�
   });
   assert.equal(partial.allLayersPresent, false);
   assert.equal(partial.allLayersComplete, false);
+});
+
+test('queryTestStatus: full だけを宣言したプロジェクトでは、full の結果だけで全層がそろったと判定する', () => {
+  const fullOnly = queryTestStatus(
+    { pr: '42', repo: 'owner/repo' },
+    {
+      ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]),
+      declaredLayersFn: () => ['full'],
+    },
+  );
+  assert.equal(fullOnly.status, 'GREEN');
+  assert.equal(fullOnly.allLayersPresent, true);
+  assert.equal(fullOnly.allLayersComplete, true);
+});
+
+test('queryTestStatus: テスト層の宣言を解決できないときは、全層充足性を推測で返さない', () => {
+  const unresolved = queryTestStatus(
+    { pr: '42', repo: 'owner/repo' },
+    {
+      ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]),
+      declaredLayersFn: () => null,
+    },
+  );
+  assert.equal(unresolved.status, 'GREEN');
+  assert.equal(Object.prototype.hasOwnProperty.call(unresolved, 'allLayersPresent'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(unresolved, 'allLayersComplete'), false);
 });
 
 test('queryTestStatus: lintの4状態を既存の照会JSONへ含める', () => {
@@ -502,7 +525,7 @@ test('main: 成功時JSONに provenance/scope を含め、1行で返す', () => 
 test('main: aggregate申告の層別結果と充足性をJSONへ含める', () => {
   const result = main(
     ['--pr', '42', '--repo', 'owner/repo'],
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]) },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), declaredLayersFn: () => ['full', 'slow'] },
   );
   assert.equal(result.exitCode, 0);
   const parsed = JSON.parse(result.stdout);

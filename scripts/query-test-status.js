@@ -7,7 +7,8 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
-const { parseFlags } = require('./shared/workspace');
+const { parseFlags, resolveWorkspace } = require('./shared/workspace');
+const { declaredTestLayerNames } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { parsePrViewResponse } = require('./shared/pr-view');
 const {
@@ -35,6 +36,7 @@ Output (stdout):
   lint: complete/pass, complete/findings (with findingCount), unavailable, or missing
   typecheck: complete/pass, complete/fail (with exitCode), unavailable, undefined, or missing
   aggregate scope includes layers (with failedTests and otherFailedCount on failures), allLayersPresent, and allLayersComplete
+  allLayersPresent / allLayersComplete はworkspaceのテスト層宣言（test.layers）と照らす。宣言を解決できないときは出力しない
   aggregate scope: status は全層から決まる（層に fail が1つでもあれば、申告の結果行が pass でも RED）。申告コメントは同一コミットで層別に合成される
   exit 0 = 成功、exit 1 = 引数・GitHubアクセス・応答解釈のエラー`;
 
@@ -88,6 +90,7 @@ function queryTestStatus({ pr, repo, workspace }, deps = {}) {
   const {
     ghRepoViewFn,
     ghPrViewFn = _ghPrView,
+    declaredLayersFn = defaultDeclaredLayers,
   } = deps;
 
   const prNumber = normalizePrNumber(pr);
@@ -111,8 +114,24 @@ function queryTestStatus({ pr, repo, workspace }, deps = {}) {
   if (!parsed.ok) return parsed;
 
   const declaration = findLatestTrustedTestDeclaration(parsed.comments, parsed.prAuthor);
-  const evaluation = evaluateTestDeclaration(declaration, parsed.headSha);
+  const evaluation = evaluateTestDeclaration(declaration, parsed.headSha, {
+    expectedLayers: declaredLayersFn(workspace) || undefined,
+  });
   return { ok: true, ...evaluation };
+}
+
+/**
+ * workspace のテスト層宣言から層名を返す。解決できなければ null。
+ * @param {string|undefined} workspace
+ * @returns {string[]|null}
+ */
+function defaultDeclaredLayers(workspace) {
+  try {
+    const resolved = resolveWorkspace(workspace);
+    return resolved ? declaredTestLayerNames({ workspace: resolved }) : null;
+  } catch {
+    return null;
+  }
 }
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────

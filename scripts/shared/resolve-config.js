@@ -436,6 +436,17 @@ function resolveTestConfig(opts = {}) {
 }
 
 /**
+ * プロジェクトのテスト層名を、resolveTestConfig() のカスケード結果から返す。
+ * 宣言を解決できないときは null を返す（空配列と区別する）。
+ * @param {object} [opts] resolveTestConfig() と同じ
+ * @returns {string[]|null}
+ */
+function declaredTestLayerNames(opts = {}) {
+  const resolved = resolveTestConfig(opts);
+  return resolved ? Object.keys(resolved.layers) : null;
+}
+
+/**
  * テスト層宣言の有無を、resolveTestConfig() のカスケード結果から判定する。
  *
  * `missing` は組み込み既定値だけが使われている状態であり、対象プロジェクトが
@@ -1029,6 +1040,7 @@ function loadHumanNotificationConfigFile(configPath) {
 module.exports = {
   resolveAgentConfig,
   resolveTestConfig,
+  declaredTestLayerNames,
   getTestLayerDeclarationStatus,
   createBuiltinTestConfig,
   validateTestLayerOverride,

@@ -63,14 +63,16 @@ function declare(store, artifact, headSha = SHA, extraDeps = {}) {
       gitHeadFn: () => headSha,
       readTestResultFn: () => ({ ok: true, result: artifact }),
       commitContentHashFn: () => HASH,
+      declaredLayersFn: () => ['full', 'slow'],
       ...store.deps,
       ...extraDeps,
     },
   );
 }
 
-function status(store, headSha = SHA) {
+function status(store, headSha = SHA, declaredLayers = ['full', 'slow']) {
   return queryTestStatus({ pr: '7', repo: 'owner/repo' }, {
+    declaredLayersFn: () => declaredLayers,
     ghPrViewFn: () => ({
       status: 0,
       stdout: JSON.stringify({
@@ -82,6 +84,31 @@ function status(store, headSha = SHA) {
     }),
   });
 }
+
+// ── 宣言から外れた層は合成で持ち越さない ──────────────────────────────────
+
+test('slow を宣言しないプロジェクトでは、既存申告に残った slow の unavailable 行を捨て、full の結果で GREEN になる', () => {
+  const store = ghStore();
+  const unavailableSlow = slowLayer({ status: 'unavailable', outcome: undefined, reason: 'runner-abnormal-exit' });
+  assert.equal(declare(store, aggregate({ slow: unavailableSlow })).ok, true);
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { declaredLayersFn: () => ['full'] }).ok, true);
+
+  const q = status(store, SHA, ['full']);
+  assert.equal(q.status, 'GREEN');
+  assert.deepEqual(Object.keys(q.layers), ['full']);
+  assert.equal(q.allLayersComplete, true);
+});
+
+test('テスト層の宣言を解決できないときは、既存申告の層を捨てない', () => {
+  const store = ghStore();
+  const unavailableSlow = slowLayer({ status: 'unavailable', outcome: undefined, reason: 'runner-abnormal-exit' });
+  assert.equal(declare(store, aggregate({ slow: unavailableSlow })).ok, true);
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { declaredLayersFn: () => null }).ok, true);
+
+  const q = status(store);
+  assert.deepEqual(Object.keys(q.layers), ['full', 'slow']);
+  assert.equal(q.status, 'NONE');
+});
 
 // ── AC1: full 申告のあとに slow を申告しても full と lint が残る ──────────────
 

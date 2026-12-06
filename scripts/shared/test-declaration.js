@@ -15,7 +15,6 @@ const KNOWN_PROVENANCE = 'test-runner';
 const FULL_SCOPE = 'full';
 const PARTIAL_SCOPE = 'partial';
 const AGGREGATE_SCOPE = 'aggregate';
-const EXPECTED_AGGREGATE_LAYERS = Object.freeze(['full', 'slow']);
 
 function missingLintResult(reason = 'lint-result-missing') {
   return {
@@ -194,13 +193,25 @@ function parseAggregateLayers(body, provenance) {
     if (!parsed || Object.prototype.hasOwnProperty.call(layers, parsed.layer)) continue;
     layers[parsed.layer] = parsed;
   }
-  const layerNames = Object.keys(layers);
-  const allLayersPresent = EXPECTED_AGGREGATE_LAYERS.every(name => layerNames.includes(name));
-  const allLayersComplete = allLayersPresent && EXPECTED_AGGREGATE_LAYERS.every((name) => {
+  return { layers };
+}
+
+/**
+ * aggregate 申告の層が、プロジェクトが宣言した層をすべて含み、すべて結果を持つかを返す。
+ * そろうべき層はプロジェクトごとに違う（full だけの宣言もある）ため、申告本文からは決めず、
+ * 呼び出し元がテスト層の宣言から渡す。
+ * @param {object} layers
+ * @param {string[]} expectedLayers
+ * @returns {{allLayersPresent:boolean, allLayersComplete:boolean}}
+ */
+function layerCompleteness(layers, expectedLayers) {
+  const has = name => Object.prototype.hasOwnProperty.call(layers, name);
+  const allLayersPresent = expectedLayers.every(has);
+  const allLayersComplete = allLayersPresent && expectedLayers.every((name) => {
     const layer = layers[name];
     return layer && (layer.outcome === 'pass' || layer.outcome === 'fail');
   });
-  return { layers, allLayersPresent, allLayersComplete };
+  return { allLayersPresent, allLayersComplete };
 }
 
 /**
@@ -296,7 +307,7 @@ function extractV1Declaration(body) {
  * v1 は値を読めても実行記録を持たないため provenance/scope を unknown とする。
  *
  * @param {string} body コメント本文
- * @returns {{version:number, commit:string, outcome?:'pass'|'fail', fail?:number, pass?:number, tests?:number, provenance:string, scope:string, lint?:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}|null}
+ * @returns {{version:number, commit:string, outcome?:'pass'|'fail', fail?:number, pass?:number, tests?:number, provenance:string, scope:string, lint?:object, layers?:object}|null}
  */
 function extractTestDeclaration(body) {
   if (!hasTestDeclarationMarker(body)) return null;
@@ -324,12 +335,12 @@ function declarationCounts(declaration) {
   return counts;
 }
 
-function declarationLayers(declaration) {
+function declarationLayers(declaration, expectedLayers) {
   if (!declaration || declaration.scope !== AGGREGATE_SCOPE || !declaration.layers) return {};
   return {
     layers: declaration.layers,
-    allLayersPresent: declaration.allLayersPresent === true,
-    allLayersComplete: declaration.allLayersComplete === true,
+    ...(Array.isArray(expectedLayers) && expectedLayers.length > 0
+      ? layerCompleteness(declaration.layers, expectedLayers) : {}),
   };
 }
 
@@ -351,9 +362,11 @@ function declarationTypecheck(declaration) {
  *
  * @param {{commit:string, outcome?:'pass'|'fail', fail?:number, pass?:number, provenance?:string, scope?:string, lint?:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}|null} declaration
  * @param {string} headSha PRの現在のHEADコミットSHA
+ * @param {{expectedLayers?:string[]}} [options] expectedLayers はプロジェクトが宣言したテスト層名。
+ *   渡したときだけ aggregate の allLayersPresent / allLayersComplete を返す。
  * @returns {{status:'GREEN'|'RED'|'STALE'|'NONE', declaredSha?:string, headSha?:string, fail?:number, pass?:number, provenance:string, scope:string, lint:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}}
  */
-function evaluateTestDeclaration(declaration, headSha) {
+function evaluateTestDeclaration(declaration, headSha, options = {}) {
   const cleanHead = cleanHeadSha(headSha);
   if (!declaration) {
     return {
@@ -374,7 +387,7 @@ function evaluateTestDeclaration(declaration, headSha) {
     ...metadata,
     ...declarationLint(declaration),
     ...declarationTypecheck(declaration),
-    ...declarationLayers(declaration),
+    ...declarationLayers(declaration, options.expectedLayers),
   };
 
   // headSha が空の場合は照合不能のため STALE ではなく NONE として扱う。
@@ -447,11 +460,15 @@ function staticCheckLineOf(body, name) {
  * - 結果行は合成後の全層から再計算する（fail があれば fail、全 pass なら pass、他は unknown）。
  * 合成できない組み合わせ（別コミット、v1、unknown、aggregate でない）は newBody をそのまま返す。
  *
+ * - declaredLayers を渡したとき、既存コメントにだけある層のうち宣言に無いものは捨てる
+ *   （宣言から外れた層の古い unavailable 行が残り、結果行を unknown にし続けないように）。
+ *
  * @param {string} existingBody
  * @param {string} newBody
+ * @param {{declaredLayers?:string[]}} [options]
  * @returns {string}
  */
-function mergeAggregateDeclarationBodies(existingBody, newBody) {
+function mergeAggregateDeclarationBodies(existingBody, newBody, options = {}) {
   if (typeof existingBody !== 'string' || typeof newBody !== 'string') return newBody;
   // 結果行が unknown の申告（slow が unavailable など）も合成の対象にするため、
   // extractTestDeclaration の known 判定ではなく、v2・aggregate・層行の有無を見る。
@@ -460,7 +477,11 @@ function mergeAggregateDeclarationBodies(existingBody, newBody) {
   if (!existingCommit || !incomingCommit || !sameCommit(existingCommit, incomingCommit)) {
     return newBody;
   }
-  const merged = new Map([...layerLinesOf(existingBody), ...layerLinesOf(newBody)]);
+  const declaredLayers = Array.isArray(options.declaredLayers) && options.declaredLayers.length > 0
+    ? options.declaredLayers : null;
+  const existingLayers = [...layerLinesOf(existingBody)]
+    .filter(([name]) => !declaredLayers || declaredLayers.includes(name));
+  const merged = new Map([...existingLayers, ...layerLinesOf(newBody)]);
   const ordered = [
     ...AGGREGATE_LAYER_ORDER.filter(name => merged.has(name)),
     ...[...merged.keys()].filter(name => !AGGREGATE_LAYER_ORDER.includes(name)),
@@ -527,6 +548,7 @@ module.exports = {
   hasTestDeclarationMarker,
   extractTestDeclaration,
   evaluateTestDeclaration,
+  layerCompleteness,
   mergeAggregateDeclarationBodies,
   findLatestTrustedTestDeclaration,
 };

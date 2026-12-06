@@ -214,8 +214,6 @@ test('poll-reviews: aggregate通知と共有評価は層別結果を保持する
   assert.equal(evaluation.scope, 'aggregate');
   assert.equal(evaluation.layers.full.pass, 1826);
   assert.equal(evaluation.layers.slow.executor, 'poll-pr');
-  assert.equal(evaluation.allLayersPresent, true);
-  assert.equal(evaluation.allLayersComplete, true);
 });
 
 test('poll-reviews: テスト名に fail: 0 等の文字列が含まれていても、RED判定と層別件数を狂わせない', () => {

@@ -12,7 +12,8 @@
 
 'use strict';
 
-const { parseFlags } = require('./shared/workspace');
+const { parseFlags, resolveWorkspace } = require('./shared/workspace');
+const { declaredTestLayerNames } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { resolveGitHead } = require('./shared/git-head');
 const { listComments, createComment, updateComment, ghErrorDetail, parseCommentsResponse } = require('./shared/gh-comments');
@@ -471,6 +472,7 @@ function declareTestResult(params = {}, deps = {}) {
     gitHeadFn = resolveGitHead,
     readTestResultFn = readTestResultArtifact,
     commitContentHashFn = calculateCommitContentHash,
+    declaredLayersFn = defaultDeclaredLayers,
   } = deps;
 
   // API利用者が旧形式の数字やSHAを渡しても、それを申告へ流さない。CLIでは parseFlags
@@ -583,7 +585,11 @@ function declareTestResult(params = {}, deps = {}) {
     // coder（full+lint）と poll-pr 配下の slow は別 worktree の成果物しか持たないため、
     // 同一コミットの aggregate 申告は既存コメントの他の層・lint を残して合成する。
     // 合成できない既存コメント（別コミット・v1・壊れた本文）は従来どおり置換する。
-    const fullBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody);
+    // 宣言から外れた層（例: slow を宣言しないプロジェクトに残った slow の unavailable 行）は
+    // 合成で持ち越さない。宣言を解決できないときは既存の層をすべて残す。
+    const fullBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody, {
+      declaredLayers: declaredLayersFn(workspace) || undefined,
+    });
     const updateRes = ghUpdateCommentFn(existingComment.id, targetRepo, fullBody);
     if (!updateRes || updateRes.status !== 0) {
       return { ok: false, error: `申告コメントの更新に失敗しました: ${ghErrorDetail(updateRes)}` };
@@ -619,6 +625,20 @@ function declareTestResult(params = {}, deps = {}) {
     // 投稿成功後にURL JSONだけが壊れていても、投稿自体を失敗へ戻さない。
   }
   return { ok: true, url, action: 'created', provenance: testResult.provenance, scope: testResult.scope };
+}
+
+/**
+ * workspace のテスト層宣言から層名を返す。解決できなければ null。
+ * @param {string|undefined} workspace
+ * @returns {string[]|null}
+ */
+function defaultDeclaredLayers(workspace) {
+  try {
+    const resolved = resolveWorkspace(workspace);
+    return resolved ? declaredTestLayerNames({ workspace: resolved }) : null;
+  } catch {
+    return null;
+  }
 }
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────
