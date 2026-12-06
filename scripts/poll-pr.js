@@ -9,7 +9,7 @@
 //   REVIEW_MANAGER_STARTED:<number> | REVIEW_MANAGER_ALREADY_RUNNING:<number> |
 //   REVIEW_MANAGER_ALREADY_CLAIMED:<number>
 //   ...poll-reviews.js の出力がそのまま続く（REVIEW_COMMENT / PR_COMMENT / PR_REVIEW / PR_PUSH / PR_MERGED / PR_CLOSED / POLL_ERROR / POLL_RECOVERED）。
-//   軽量PR以外では、PR_PUSHを受け取るたびそのSHAのslow層を非同期で予約する。
+//   軽量PR以外では、PR_PUSHを受け取るたびそのSHAのslow層を非同期で予約する（テスト層にslowが宣言されている場合だけ）。
 //   GitHub checksは軽量PR以外で現在HEADを定期確認し、CI_CHECK_*通知を出す。
 //   Review Managerの起動後のクラッシュ（エージェントCLI起動失敗等）は、本スクリプトの
 //   出力ではなく、通常ワーカーと同じ終了フック経由でIssueコメントとして非同期に通知される
@@ -44,6 +44,7 @@ const {
 const { declareTestResult } = require('./declare-test-result');
 const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
+const { resolveTestConfig } = require('./shared/resolve-config');
 const { postCycleSnapshot } = require('./shared/cycle-snapshot');
 const { ARTIFACTS, recordPath } = require('./shared/record-paths');
 const {
@@ -85,7 +86,8 @@ Output (stdout):
   CI_CHECKS_UNAVAILABLE:<json>          GitHub checkの取得に失敗した
   以降、poll-reviews.js を子プロセスとして起動し、その標準出力（REVIEW_COMMENT/PR_COMMENT/
   PR_REVIEW/PR_PUSH/PR_MERGED/PR_CLOSED）をそのまま中継する。PR_PUSHを受け取ったHEADごとに
-  slow層を非同期で予約し、同じPR/HEAD/layerはstate予約で二重実行しない。poll-reviews.js が正常終了
+  slow層を非同期で予約し、同じPR/HEAD/layerはstate予約で二重実行しない。テスト層の宣言（.gh-maestro/config.json
+  の test.layers）にslowが無いプロジェクトでは、slow層を予約しない。poll-reviews.js が正常終了
   （exit 0）かつ PR_CLOSED で終了したときは、新 PR の検出（findPR ループ）へ復帰して監視を
   継続する。子が非ゼロ終了・シグナル終了（SIGKILL等）した場合は PR 状態に関わらず、
   その終了コードでこのプロセスも終了して監視停止を通知する（子自身の exit 通知が実行できなくても
@@ -1209,6 +1211,22 @@ function createPrChecksMonitor({ pr, repo, intervalMs }, deps = {}) {
  * @param {object} [deps]
  * @returns {Promise<{exitCode:number}>}
  */
+/**
+ * workspace のテスト層宣言に slow 層があるかを返す。
+ * 宣言を解決できない（config が壊れている等）ときは true を返す。slow を起動して
+ * unavailable として結果に残し、宣言の不備を人間に見える形で表に出すため。
+ * @param {string} workspace
+ * @param {{resolveTestConfigFn?:Function}} [deps]
+ * @returns {boolean}
+ */
+function isSlowLayerDeclared(workspace, deps = {}) {
+  const resolveTestConfigFn = deps.resolveTestConfigFn || resolveTestConfig;
+  let config;
+  try { config = resolveTestConfigFn({ workspace }); } catch { return true; }
+  if (!config || !config.layers) return true;
+  return Object.prototype.hasOwnProperty.call(config.layers, 'slow');
+}
+
 async function runPollPr(params, deps = {}) {
   const {
     issue,
@@ -1239,6 +1257,10 @@ async function runPollPr(params, deps = {}) {
   const sleepFn = deps.sleepFn || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
   const slowTestDeps = deps.slowTestDeps || {};
   const lightweightPr = noReviewManager && noReviewEvents;
+  const isSlowLayerDeclaredFn = deps.isSlowLayerDeclaredFn || (() => isSlowLayerDeclared(workspace));
+  // slow を宣言していないプロジェクトで起動すると run-tests.js が未知の層として失敗し、
+  // その unavailable がテスト申告に混ざって full だけで GREEN の PR を NONE に見せる。
+  const runsSlowLayer = !lightweightPr && isSlowLayerDeclaredFn();
 
   // 前回の poll-pr が監視の途中で失われた場合、slow worker の PIDが既に無い
   // running レコードを開始直後に確定する。軽量経路ではslow結果を生成・通知しない。
@@ -1311,7 +1333,7 @@ async function runPollPr(params, deps = {}) {
     }
 
     writeStdoutFn(`PR_DETECTED:${pr}\n`);
-    if (!lightweightPr) launchSlowTest(pr);
+    if (runsSlowLayer) launchSlowTest(pr);
     const checksMonitor = enablePrChecksMonitoring && !lightweightPr
       ? createPrChecksMonitor({ pr, repo, intervalMs }, {
         queryPrChecksFn,
@@ -1342,7 +1364,7 @@ async function runPollPr(params, deps = {}) {
         (line) => {
           const pushedHead = parsePrPushLine(line);
           if (pushedHead && !lightweightPr) {
-            launchSlowTest(pr, pushedHead);
+            if (runsSlowLayer) launchSlowTest(pr, pushedHead);
             void checksMonitor.request(pushedHead);
           }
         },
@@ -1378,6 +1400,7 @@ module.exports = {
   spawnPollReviews,
   parsePrPushLine,
   slowStatePath,
+  isSlowLayerDeclared,
   reserveSlowRun,
   resolveSlowWorktree,
   recoverOrphanedSlowRuns,

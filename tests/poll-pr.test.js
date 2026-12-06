@@ -1422,3 +1422,62 @@ test('runPollPr routes cycle-metrics read/write failure warnings to stderr witho
 
 // ── CLI起動時の即時エラー終了パス（ループに入る前にexitするため実プロセスspawn可） ──
 
+
+test('runPollPr does not start slow when the project declares only the full layer, but keeps CI checks', async () => {
+  const { resolveTestConfig } = require('../scripts/shared/resolve-config');
+  const headA = 'a'.repeat(40);
+  const headB = 'b'.repeat(40);
+  const { mod } = loadModule();
+  const workspace = temporaryWorkspace('gh-maestro-poll-pr-full-only-');
+  const home = temporaryWorkspace('gh-maestro-poll-pr-full-only-home-');
+  fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, '.gh-maestro', 'config.json'), JSON.stringify({
+    test: { layers: { full: { scope: 'full', command: ['node', '--test'], displayCommand: 'npm test' } } },
+  }));
+  const resolveWithHome = opts => resolveTestConfig({ ...opts, homedir: home });
+  const output = [];
+  const slowHeads = [];
+  let checkQueries = 0;
+
+  const result = await mod.runPollPr({
+    issue: 601, repo: 'fixture/repo', workspace, intervalMs: 0, intervalArg: '0',
+  }, {
+    isSlowLayerDeclaredFn: () => mod.isSlowLayerDeclared(workspace, { resolveTestConfigFn: resolveWithHome }),
+    checkParentFn: () => true,
+    findPrFn: () => '42',
+    getPrHeadFn: () => headA,
+    queryPrChecksFn: () => {
+      checkQueries += 1;
+      return { ok: true, headSha: headA, checks: [], hasChecks: false, hasRunning: false, allCompleted: true };
+    },
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    spawnPollReviewsFn: async (pr, reviewWorkspace, interval, onOutputLine) => {
+      await new Promise(resolve => setImmediate(resolve));
+      onOutputLine(`PR_PUSH:${headB}`);
+      return 0;
+    },
+    getPrStateFn: () => 'OPEN',
+    recordMergeAndSnapshotFn: () => {},
+    runSlowTestFn: async ({ headSha }) => { slowHeads.push(headSha); },
+    recordHeadUnavailableFn: async () => { slowHeads.push('head-unavailable'); },
+    startReviewManagerFn: () => 'REVIEW_MANAGER_STARTED',
+    cleanupFn: () => {},
+    writeStdoutFn: text => output.push(text),
+  });
+
+  assert.deepEqual(result, { exitCode: 0 });
+  assert.deepEqual(slowHeads, []);
+  assert.equal(output.some(line => line.startsWith('SLOW_TEST_')), false);
+  assert.ok(checkQueries > 0, 'CI checks are still monitored');
+});
+
+test('isSlowLayerDeclared reports true when the project declares slow, and when the declaration cannot be resolved', () => {
+  const { mod } = loadModule();
+  const declared = mod.isSlowLayerDeclared('/unused', {
+    resolveTestConfigFn: () => ({ source: 'declared', layers: { full: {}, slow: {} } }),
+  });
+  const unresolved = mod.isSlowLayerDeclared('/unused', { resolveTestConfigFn: () => null });
+  assert.equal(declared, true);
+  assert.equal(unresolved, true);
+});
