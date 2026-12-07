@@ -889,6 +889,36 @@ test('orchestrator モード: 計画URL報告はPLAN_REPORTEDだけを出力しc
   });
 });
 
+test('orchestrator モード: 計画修正の依頼は通知せず、同じ走査の通常の報告は通知する', () => {
+  withTempDir(workspace => {
+    initOrchestratorState(workspace);
+    writeWorkers(workspace, { 'issue-10-coder': { issue: 10 } });
+    msgPoll._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+    msgPoll._setGhApiComments(() => ({
+      status: 0,
+      stdout: JSON.stringify([
+        {
+          id: 790,
+          author_association: 'MEMBER',
+          body: '<!-- gh-maestro {"v":1,"to":"orchestrator","from":"issue-10-coder","kind":"plan-revision"} -->\n> 計画の前提が違った',
+          created_at: '2026-07-07T12:00:00Z',
+        },
+        {
+          id: 791,
+          author_association: 'MEMBER',
+          body: '<!-- gh-maestro {"v":1,"to":"orchestrator","from":"issue-10-coder"} -->\n> 通常の報告',
+          created_at: '2026-07-07T12:00:01Z',
+        },
+      ]),
+    }));
+
+    const r = runMain(['orchestrator', '--workspace', workspace, '--once']);
+    assert.equal(r.code, 0);
+    r.scanOnce();
+    assert.deepEqual(r.lines, ['NEW_MESSAGE:10:791']);
+  });
+});
+
 test('orchestrator モード: 通知後は readByIssue に既読記録される', () => {
   withTempDir(workspace => {
     initOrchestratorState(workspace);

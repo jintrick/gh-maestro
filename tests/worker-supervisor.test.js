@@ -1994,6 +1994,37 @@ describe('runOnce scan and deliver cycle', () => {
     });
   });
 
+  test('計画修正の依頼は送ったワーカー自身にだけ配送し、通常の報告は送り主へ返さない', () => {
+    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
+    supervisor._setGhApiComments(mockGhApiComments([
+      {
+        id: 110,
+        created_at: '2024-06-01T12:00:00Z',
+        body: '<!-- gh-maestro {"v":1,"to":"orchestrator","from":"issue-5-fix","kind":"plan-revision"} -->\n> 計画の前提が違った',
+      },
+      {
+        id: 111,
+        created_at: '2024-06-01T12:00:01Z',
+        body: '<!-- gh-maestro {"v":1,"to":"orchestrator","from":"issue-5-fix"} -->\n> 通常の報告',
+      },
+    ]));
+
+    withTempDir((dir) => {
+      setupWorkspace(dir, {
+        workers: {
+          'issue-5-fix': { pid: 456, startTime: 'old', agentId: 'agy', issue: 5 },
+          'issue-5-other': { pid: 457, startTime: 'old', agentId: 'agy', issue: 5 },
+        },
+      });
+      const r = runMain(['--workspace', dir]);
+      assert.equal(r.code, 0);
+      r.runOnce();
+
+      const delivered = r.lines.filter(l => l.startsWith('DELIVERED:'));
+      assert.deepEqual(delivered, ['DELIVERED:issue-5-fix:110'], `Lines: ${r.lines.join('\n')}`);
+    });
+  });
+
   test('writeCursor が失敗し続けてもメモリキャッシュで重複配送しない', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([

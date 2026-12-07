@@ -681,6 +681,13 @@ function main(argsOverride, opts = {}) {
         continue;
       }
 
+      if (isOrchestrator && meta.kind === 'plan-revision' && meta.from !== 'orchestrator') {
+        // 計画修正の依頼は worker-supervisor が送ったワーカー自身へ配送する。
+        // orchestrator の出番は修正後の PLAN_REPORTED からなので、ここでは通知しない。
+        addRecord(recordReadByIssue, issueKey, cid);
+        continue;
+      }
+
       const planCommentId = isOrchestrator
         && meta.from !== 'orchestrator'
         && meta.kind === 'plan-report'

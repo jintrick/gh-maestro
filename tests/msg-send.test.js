@@ -239,6 +239,46 @@ test('--plan-comment-idはorchestrator・raw投稿では拒否される', () => 
   });
 });
 
+test('--plan-revision は実装承認記録を消せなければ投稿しない', () => {
+  withTempDir(workspace => {
+    const { implementationApprovalPath } = require('../scripts/shared/implementation-approval');
+    const workerName = 'issue-9-coder';
+    // 記録の位置をディレクトリにして、削除を必ず失敗させる
+    fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
+    let posted = false;
+    msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+    msgSend._setGhIssueComment(() => {
+      posted = true;
+      return { status: 0, stdout: 'https://github.com/test/repo/issues/9#issuecomment-60\n' };
+    });
+    try {
+      const r = msgSend.main(
+        ['--plan-revision', '--stdin', '--workspace', workspace],
+        { GH_MAESTRO_WORKER: workerName }, stdinIO('計画の前提が違った'),
+      );
+      assert.equal(r.code, 1);
+      assert.equal(posted, false, '記録が残ったまま依頼を投稿すると、計画の修正が実装用のモデルで動く');
+    } finally {
+      msgSend._resetGhIssueComment();
+    }
+  });
+});
+
+test('--plan-revision はCLIから orchestrator として呼ぶと投稿前に非ゼロ終了する', () => {
+  withTempDir(workspace => {
+    const { spawnSync } = require('child_process');
+    const env = { ...process.env };
+    delete env.GH_MAESTRO_WORKER;
+    delete env.GH_MAESTRO_WORKSPACE;
+    const r = spawnSync(process.execPath, [
+      path.join(__dirname, '..', 'scripts', 'msg-send.js'),
+      '--plan-revision', '--body-file', path.join(workspace, 'missing.md'), '--issue', '9', '--workspace', workspace,
+    ], { encoding: 'utf8', env });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--plan-revision/);
+  });
+});
+
 test('コメント投稿成功時は送信先を問わず監視ペイン保証を呼び、保証失敗を送信失敗に変換しない', () => {
   withTempDir(workspace => {
     const warnings = [];

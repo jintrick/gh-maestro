@@ -35,6 +35,7 @@ const { normalizeWorkerEntry } = require('./shared/worker-entry');
 const { isWorkerAlive } = require('./shared/worker-liveness');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { getReportStatusSinceStart } = require('./shared/worker-report-check');
+const { removeImplementationApproval } = require('./shared/implementation-approval');
 const { main: writeDraftMain } = require('./write-draft');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { isWorkerIdentity } = require('./shared/resident-force-guard');
@@ -99,6 +100,9 @@ Options:
   --raw                 メッセージ用のマーカー・引用ヘッダーを付けず、本文をそのまま Issue コメントに投稿する。
   --execution-id <id>  実行記録と紐付けるID。投稿成功時だけ completed として記録する。
   --plan-comment-id <id> 計画URL報告用（ワーカー専用）。msg-pollは通常のNEW_MESSAGEではなくPLAN_REPORTEDとして通知する。
+  --plan-revision      計画修正の依頼用（coder / senior-coder 専用）。実装承認記録を消してから投稿する。
+                        投稿は送ったワーカー自身へ配送され、計画用のモデルで再開する。orchestratorへは通知しない。
+                        承認記録を消せなければ投稿しない。--raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
   --abnormal-exit      worker-exit-hook専用。非ゼロ終了通知をkind付きマーカーで識別できるようにする。
   --abnormal-exit-generation <ISO> Review Manager異常終了通知に起動世代を記録する（worker-exit-hook専用）。
 
@@ -304,7 +308,7 @@ function main(argsOverride, envOverride, ioOverride) {
   try {
     ({ values, rest } = parseFlags(parsedArgs, {
       flags: { '--workspace': {}, '--issue': {}, '--from': {}, '--body-file': {}, '--execution-id': {}, '--skill': {}, '--plan-comment-id': {}, '--abnormal-exit-generation': {} },
-      booleans: ['--stdin', '--abnormal-exit', '--help', '-h'],
+      booleans: ['--stdin', '--abnormal-exit', '--plan-revision', '--help', '-h'],
       // 宛先（recipient）は位置引数で受け取る。個数の妥当性は下の extraPositionals 判定で
       // 専用メッセージ（--stdin / --body-file 案内）と共に検証するため、パーサ側では上限を設けない。
       positionals: { min: 0, max: Infinity },
@@ -344,6 +348,15 @@ function main(argsOverride, envOverride, ioOverride) {
   const abnormalExit = values['--abnormal-exit'] === true;
   const abnormalExitGeneration = values['--abnormal-exit-generation'];
   const hasPlanCommentId = planCommentId !== undefined;
+  const planRevision = values['--plan-revision'] === true;
+  if (planRevision && !isWorker) {
+    writeErr('msg-send: --plan-revision はワーカー（coder / senior-coder）専用です。');
+    return { code: 1, lines: out, errLines: err };
+  }
+  if (planRevision && (raw || hasPlanCommentId || abnormalExit)) {
+    writeErr('msg-send: --plan-revision は --raw / --plan-comment-id / --abnormal-exit と同時に指定できません。');
+    return { code: 1, lines: out, errLines: err };
+  }
   if (abnormalExitGeneration !== undefined && !abnormalExit) {
     writeErr('msg-send: --abnormal-exit-generation は --abnormal-exit と同時に指定してください。');
     return { code: 1, lines: out, errLines: err };
@@ -562,6 +575,8 @@ function main(argsOverride, envOverride, ioOverride) {
   if (planCommentId) {
     markerData.kind = 'plan-report';
     markerData.planCommentId = Number(planCommentId);
+  } else if (planRevision) {
+    markerData.kind = 'plan-revision';
   } else if (abnormalExit) {
     markerData.kind = 'abnormal-exit';
     if (abnormalExitGeneration !== undefined) markerData.generation = abnormalExitGeneration;
@@ -580,6 +595,18 @@ function main(argsOverride, envOverride, ioOverride) {
       }
     } catch (e) {
       writeErr(`msg-send: 実行記録を読み込めません: ${e.message}`);
+      return { code: 1, lines: out, errLines: err };
+    }
+  }
+
+  // ── 計画修正の依頼: 承認記録を先に消す ────────────────────────────────────
+  // 投稿だけが残って記録が消えないと、計画の修正を実装用のモデルで行ってしまう。
+  // 消せなければ投稿しない（フェイルクローズ）。
+  if (planRevision) {
+    try {
+      removeImplementationApproval(workspace, workerIdentity);
+    } catch (e) {
+      writeErr(`msg-send: 計画修正の依頼を送れません。${e.message}`);
       return { code: 1, lines: out, errLines: err };
     }
   }

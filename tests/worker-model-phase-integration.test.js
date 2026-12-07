@@ -114,6 +114,49 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
         'both launches continue the same CLI session rather than starting a new conversation',
       );
       assert.ok(readImplementationApproval(workspace, workerName), 'approval remains after contract cleanup and resume');
+
+      // 実装中に計画に無い判断が要ると分かったら、実装担当が計画修正の依頼を送る。
+      // 依頼のあとの再開は計画用のモデルに戻り、もう一度承認されると実装用のモデルに戻る。
+      const msgSend = require('../scripts/msg-send');
+      const postedBodies = [];
+      msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+      msgSend._setGhIssueComment((issue, body) => {
+        postedBodies.push(body);
+        return { status: 0, stdout: 'https://github.com/test/repo/issues/725#issuecomment-1\n' };
+      });
+      msgSend._setEnsureStatusPane(() => ({ ok: false, stage: 'launch', error: 'not in test' }));
+      try {
+        const revision = msgSend.main(
+          ['--plan-revision', '--stdin', '--workspace', workspace],
+          { GH_MAESTRO_WORKER: workerName },
+          { readStdinFn: () => '計画にある関数 foo が実物には無い', isStdinTTY: () => false },
+        );
+        assert.equal(revision.code, 0, revision.errLines.join('\n'));
+        assert.equal(postedBodies.length, 1);
+      } finally {
+        msgSend._resetGhIssueComment();
+      }
+      assert.equal(readImplementationApproval(workspace, workerName), null);
+
+      const afterRevisionRequest = deliver('revise plan');
+      assert.equal(afterRevisionRequest.success, true, afterRevisionRequest.error);
+      assert.ok(launchArgs[2].argv.includes('model=planning-model'));
+      assert.equal(launchArgs[2].argv.includes('model=implementation-model'), false);
+      assert.ok(launchArgs[2].argv.includes('resume'), 'the plan is revised in the same conversation');
+
+      const reapproval = setResponseContract([
+        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
+        '--workspace', workspace,
+      ], {
+        prepareScriptGuidanceFn: () => '',
+        recordCycleEventFn: () => ({ ok: true }),
+      });
+      assert.equal(reapproval.code, 0, reapproval.errLines.join('\n'));
+      clearContract(workspace, workerName);
+      const afterReapproval = deliver('implement revised plan');
+      assert.equal(afterReapproval.success, true, afterReapproval.error);
+      assert.ok(launchArgs[3].argv.includes('model=implementation-model'));
+      assert.equal(launchArgs[3].argv.includes('model=planning-model'), false);
     } finally {
       headlessLaunch.launchAgentHeadless = originalLaunch;
       closedPrGuard._resetListFn();

@@ -5,7 +5,9 @@
 // set-response-contract.js が implementation-approved.json へ書き込み、
 // worker-supervisor.js は再開時に読み取る。contract.json と別ファイルにすることで、
 // supervisor が応答契約を消費した後も承認状態を保つ。
+// 実装中に計画の修正が要ると分かったときは、msg-send.js --plan-revision が記録を消す。
 
+const fs = require('fs');
 const { atomicWriteJson } = require('./atomic-write');
 const { JsonFileError, readJsonFile } = require('./json-file');
 const { _validateAgainstSchema } = require('./json-schema');
@@ -80,9 +82,27 @@ function readImplementationApproval(workspace, workerName) {
   return validateImplementationApproval(value, filePath, workerName, owner);
 }
 
+/**
+ * 実装承認記録を消し、次の再開から計画用のモデルに戻す。
+ * 記録が無ければ何もしない。消せなかったときは例外を投げる。
+ *
+ * @returns {boolean} 記録を消したら true、元から無ければ false
+ */
+function removeImplementationApproval(workspace, workerName) {
+  const filePath = implementationApprovalPath(workspace, workerName);
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return false;
+    throw new Error(`implementation approval record を削除できません: ${filePath}: ${error.message}`, { cause: error });
+  }
+}
+
 module.exports = {
   IMPLEMENTATION_APPROVAL_SCHEMA,
   implementationApprovalPath,
   writeImplementationApproval,
   readImplementationApproval,
+  removeImplementationApproval,
 };
