@@ -124,6 +124,82 @@ test('workspace list matches manager.json raw bytes and finding order exactly', 
   });
 });
 
+test('workspace list returns a PR-level comment for a finding posted outside any review thread', () => {
+  withTempDir('gh-maestro-review-threads-', (workspace) => {
+    fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
+    const base = {
+      aspect: 'Correctness', line_anchor: 'save()', severity: 'BLOCKER',
+      severity_rationale: 'data may be lost', body: 'await the save operation',
+    };
+    const payload = {
+      pr: 7, repo: 'acme/repo', headRefOid: '0123456789abcdef0123456789abcdef01234567',
+      findings: [
+        { ...base, path: 'src/file.js', summary: 'in thread', verified_references: ['src/file.js'] },
+        { ...base, path: 'app/unchanged.py', summary: 'outside pr', verified_references: ['app/unchanged.py'] },
+      ],
+    };
+    const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`);
+    const artifact = reviewArtifactPath(workspace, 7, '.json');
+    fs.mkdirSync(path.dirname(artifact), { recursive: true });
+    fs.writeFileSync(artifact, bytes);
+    const marker1 = reviewFindingMarker(7, bytes, 1);
+    const marker2 = reviewFindingMarker(7, bytes, 2);
+    const listCalls = [];
+    const result = threads.currentReviewManagerThreads(7, 'acme/repo', workspace, {
+      graphqlExec: () => graphqlResult({ repository: { pullRequest: { reviewThreads: {
+        nodes: [threadNode({ marker: marker1 })],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      } } } }),
+      listComments: (repo, issue) => {
+        listCalls.push({ repo, issue });
+        // gh api --paginate --slurp と同じ、ページの配列で返す
+        return { status: 0, stderr: '', stdout: JSON.stringify([[
+          { id: 900, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-900', body: 'human comment' },
+          { id: 901, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-901', body: `[Correctness] 🔴 **BLOCKER**: outside pr\n\n${marker2}` },
+        ]]) };
+      },
+    });
+
+    assert.deepEqual(listCalls, [{ repo: 'acme/repo', issue: 7 }]);
+    assert.equal(result.length, 2);
+    assert.equal(result[0].threadId, 'PRRT_thread1');
+    assert.equal(result[1].marker, marker2);
+    assert.equal(result[1].threadId, null);
+    assert.equal(result[1].subjectType, 'PR');
+    assert.equal(result[1].commentId, 901);
+    assert.equal(result[1].url, 'https://github.com/acme/repo/pull/7#issuecomment-901');
+    assert.equal(result[1].path, 'app/unchanged.py');
+  });
+});
+
+test('workspace list still fails when a finding has neither a thread nor a PR-level comment', () => {
+  withTempDir('gh-maestro-review-threads-', (workspace) => {
+    fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
+    const payload = {
+      pr: 7, repo: 'acme/repo', headRefOid: '0123456789abcdef0123456789abcdef01234567',
+      findings: [{
+        aspect: 'Correctness', path: 'src/file.js', line_anchor: 'save()', summary: 's', severity: 'BLOCKER',
+        severity_rationale: 'r', body: 'b', verified_references: ['src/file.js'],
+      }],
+    };
+    const artifact = reviewArtifactPath(workspace, 7, '.json');
+    fs.mkdirSync(path.dirname(artifact), { recursive: true });
+    fs.writeFileSync(artifact, Buffer.from(JSON.stringify(payload)));
+    assert.throws(() => threads.currentReviewManagerThreads(7, 'acme/repo', workspace, {
+      graphqlExec: () => graphqlResult({ repository: { pullRequest: { reviewThreads: {
+        nodes: [], pageInfo: { hasNextPage: false, endCursor: null },
+      } } } }),
+      listComments: () => ({ status: 0, stderr: '', stdout: '[]' }),
+    }), /finding 1 に対応するスレッドもPR全体へのコメントもありません/);
+    assert.throws(() => threads.currentReviewManagerThreads(7, 'acme/repo', workspace, {
+      graphqlExec: () => graphqlResult({ repository: { pullRequest: { reviewThreads: {
+        nodes: [], pageInfo: { hasNextPage: false, endCursor: null },
+      } } } }),
+      listComments: () => ({ status: 1, stderr: 'HTTP 502', stdout: '' }),
+    }), /コメントを取得できません/);
+  });
+});
+
 test('status counts all unresolved PR threads and separately reports Review Manager thread state', () => {
   const marker1 = reviewFindingMarker(7, Buffer.from('one'), 1);
   const marker2 = reviewFindingMarker(7, Buffer.from('two'), 1);

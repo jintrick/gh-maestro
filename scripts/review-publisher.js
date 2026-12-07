@@ -18,14 +18,19 @@ Arguments:
   <findings-json>  gh-maestro-reviewer RM が出力したJSON
 
 Options:
-  --dry-run        GitHubへ投稿せず、行／ファイル単位に分類した結果JSONをstdoutへ出力する
-  --help, -h       このヘルプを表示する`;
+  --dry-run        GitHubへ投稿せず、行／ファイル／PR全体に分類した結果JSONをstdoutへ出力する
+  --help, -h       このヘルプを表示する
+
+PRで変更していないファイルへの指摘は、PR全体へのコメントとして投稿する（status: outside_pr）。`;
 
 const {
   VALID_ASPECTS,
   VALID_SEVERITIES,
   FINDING_REQUIRED_FIELDS: REQUIRED_FINDING_FIELDS,
 } = require('./shared/review-aspects');
+
+// PRで変更していないファイルへの指摘の分類。行・ファイル単位のレビューコメントは付けられない。
+const OUTSIDE_PR_STATUS = 'outside_pr';
 
 const SEVERITY_LABELS = {
   BLOCKER: '\u{1F534} **BLOCKER**',
@@ -269,10 +274,13 @@ function formatFindingBody(finding, marker) {
 }
 
 function formatFileFinding({ finding, status, resolved_line }, marker) {
+  const reason = status === OUTSIDE_PR_STATUS
+    ? `このPRで変更していないファイル（${finding.path}）への指摘のため、PR全体へのコメントとして投稿しました（${status}）。`
+    : `位置に結び付けられなかったため、ファイル単位で投稿しました（${status}）。`;
   const lines = [
     formatFindingBody(finding),
     '',
-    `位置に結び付けられなかったため、ファイル単位で投稿しました（${status}）。`,
+    reason,
   ];
   if (resolved_line !== undefined) lines.push(`アンカー解決行: ${resolved_line}`);
   if (marker) lines.push('', marker);
@@ -280,12 +288,14 @@ function formatFileFinding({ finding, status, resolved_line }, marker) {
 }
 
 function formatFinalReviewBody({ posted, unresolved, rejected }) {
+  const prLevel = unresolved.filter((item) => item.status === OUTSIDE_PR_STATUS).length;
   const lines = [
     `Review Manager completed.`,
     `Posted inline findings: ${posted.length}`,
-    `Posted file-level findings: ${unresolved.length}`,
+    `Posted file-level findings: ${unresolved.length - prLevel}`,
     `Rejected malformed findings: ${rejected.length}`,
   ];
+  if (prLevel > 0) lines.splice(3, 0, `Posted PR-level findings: ${prLevel}`);
   if (posted.length === 0 && unresolved.length === 0 && rejected.length === 0) {
     lines.push('');
     lines.push('3観点とも機械的な指摘なし。');
@@ -358,6 +368,17 @@ function postFileComment(payload, item, spawnFn = spawnSync) {
   );
 }
 
+// PRで変更していないファイルには、行にもファイルにもレビューコメントを付けられない（GitHub が 422 で拒否する）。
+// その指摘は PR 全体へのコメント（Issue コメント API）として投稿する。
+function postPrLevelComment(payload, item, spawnFn = spawnSync) {
+  postGhApiWithBody(
+    `repos/${payload.repo}/issues/${payload.pr}/comments`,
+    formatFileFinding(item, item.finding.review_finding_marker),
+    [],
+    spawnFn
+  );
+}
+
 function postFinalReview(payload, body, spawnFn = spawnSync) {
   postGhApiWithBody(
     `repos/${payload.repo}/pulls/${payload.pr}/reviews`,
@@ -418,6 +439,10 @@ function processFindings(payload, options = {}) {
 
   const fileCache = new Map();
   for (const { finding, finding_number } of candidates) {
+    if (!rightLinesByPath.has(finding.path) && !omittedPatchPaths.has(finding.path)) {
+      unresolved.push({ finding, status: OUTSIDE_PR_STATUS, finding_number });
+      continue;
+    }
     try {
       if (!fileCache.has(finding.path)) {
         fileCache.set(finding.path, options.files?.[finding.path] ?? loadFileAtCommit(payload.headRefOid, finding.path, cwd, spawnFn));
@@ -460,13 +485,15 @@ function publish(payload, options = {}) {
   if (!options.dryRun) {
     const postInline = options.postInlineReviewFn || postInlineComment;
     const postFile = options.postFileReviewFn || postFileComment;
+    const postPrLevel = options.postPrLevelReviewFn || postPrLevelComment;
     const postFinal = options.postFinalReviewFn || postFinalReview;
     const withMarker = (finding, findingNumber = finding.finding_number) => options.artifactBytes
       ? { ...finding, review_finding_marker: reviewFindingMarker(payload.pr, options.artifactBytes, findingNumber) }
       : finding;
     for (const finding of result.posted) postInline(payload, withMarker(finding));
     for (const item of result.unresolved) {
-      postFile(payload, { ...item, finding: withMarker(item.finding, item.finding_number) });
+      const post = item.status === OUTSIDE_PR_STATUS ? postPrLevel : postFile;
+      post(payload, { ...item, finding: withMarker(item.finding, item.finding_number) });
     }
     postFinal(payload, buildFinalReviewBody(result, options.resultMarker));
   }
@@ -525,6 +552,8 @@ module.exports = {
   publishArtifactFile,
   postInlineComment,
   postFileComment,
+  postPrLevelComment,
+  OUTSIDE_PR_STATUS,
   postFinalReview,
   assertZeroExit,
   parseArgs,

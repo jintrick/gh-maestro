@@ -14,7 +14,7 @@ node "{{SCRIPTS_PATH}}/review-threads.js" list \
   --pr <PR> --repo $REPO --workspace $WORKSPACE
 ```
 
-出力の `url` を返信先、`commentId` を返信先コメント、`threadId` を Resolve 対象として使う。`isResolved` が true の指摘を未処理として実行しない。修正後の確認では `list --pr <PR> --repo $REPO` を使い、過去世代を含むスレッドを取得する。
+出力の `url` を返信先、`commentId` を返信先コメント、`threadId` を Resolve 対象として使う。`threadId` が null（`subjectType` が `PR`）の行は、PRで変更していないファイルへの指摘で、レビュースレッドではなくPR全体へのコメントとして投稿されている。この指摘への返信は `comment-issue.js --issue <PR>` でPRへ書き、本文の先頭にその `url` を置く。Resolve するスレッドは無い。`isResolved` が true の指摘を未処理として実行しない。修正後の確認では `list --pr <PR> --repo $REPO` を使い、過去世代を含むスレッドを取得する。
 
 指摘を人間の決定なしに実行してはならないという不変条件はSKILL.md側にある。このファイルは評価・提示・実行の手順だけを持つ。人間への提示・質問はSKILL.md「人間への発言の規範」に従う。
 
@@ -62,7 +62,7 @@ SUGGESTION には「その提案を採用しなかった場合に何が起きる
 
 ## 人間の回答に従った実行
 
-決定が定まった指摘には、必ず返信と必要な Resolve を行う。返信本文には `決定`、`理由`、`対応先` を書く。推奨どおりなら、理由に表の実害度・対応コストの一言理由を記録する。人間が推奨と違う対応を指定した場合は推奨も併記し、人間が述べた理由をそのまま記録する。理由が述べられていなければ `人間の指定` と書く。場面に当たった指摘では、理由に答えのコメントへのリンクも含め、答えそのものはスレッドに書かない。返信は `review-threads.js reply`、Resolve は `review-threads.js resolve` を使う。返信が失敗した指摘はResolveしない。返信またはResolveに失敗したら、指摘、操作、エラーを分けて人間に示す。
+決定が定まった指摘には、必ず返信と必要な Resolve を行う。返信本文には `決定`、`理由`、`対応先` を書く。推奨どおりなら、理由に表の実害度・対応コストの一言理由を記録する。人間が推奨と違う対応を指定した場合は推奨も併記し、人間が述べた理由をそのまま記録する。理由が述べられていなければ `人間の指定` と書く。場面に当たった指摘では、理由に答えのコメントへのリンクも含め、答えそのものはスレッドに書かない。返信は `review-threads.js reply`（`threadId` が null の指摘は `comment-issue.js --issue <PR>`）、Resolve は `review-threads.js resolve` を使う。返信が失敗した指摘はResolveしない。返信またはResolveに失敗したら、指摘、操作、エラーを分けて人間に示す。
 
 ```sh
 node "{{SCRIPTS_PATH}}/write-draft.js" /tmp/review-thread-<N>.md --stdin <<'EOF'
@@ -83,7 +83,7 @@ node "{{SCRIPTS_PATH}}/review-threads.js" reply \
 
 ## 修正push後の返信
 
-工程7-[4/6]で修正を確認したら、過去世代を含む一覧からトリアージ時のURL・findingマーカーに一致する元スレッドを1件に特定し、修正コミットSHAを返信する。返信の成功を確認してから `resolve` を実行する。複数の指摘を1つのコミットで直した場合は、該当する各スレッドへ同じSHAを返信する。
+工程7-[4/6]で修正を確認したら、過去世代を含む一覧からトリアージ時のURL・findingマーカーに一致する元スレッドを1件に特定し、修正コミットSHAを返信する。返信の成功を確認してから `resolve` を実行する。`threadId` が null の指摘は、元コメントの `url` と修正コミットSHAを `comment-issue.js --issue <PR>` でPRへ書き、Resolve はしない。複数の指摘を1つのコミットで直した場合は、該当する各スレッドへ同じSHAを返信する。
 
 ```sh
 node "{{SCRIPTS_PATH}}/review-threads.js" list --pr <PR> --repo $REPO

@@ -21,6 +21,7 @@ const {
   publish,
   postInlineComment,
   postFileComment,
+  postPrLevelComment,
   postFinalReview,
   assertZeroExit,
 } = require('../scripts/review-publisher');
@@ -667,4 +668,56 @@ test('decodePrFilesBase64Lines fails closed on each corrupt response kind', () =
     () => decodePrFilesBase64Lines(Buffer.from(JSON.stringify({ filename: 'src/a.ts', patch: 42 }), 'utf8').toString('base64')),
     /invalid patch type/
   );
+});
+
+test('publish posts a finding on a file the PR did not change as a PR-level comment, never as a review comment', () => {
+  // GitHub は PR で変更していないファイルへのレビューコメントを 422 で拒否する（esona PR #77）。
+  const payload = {
+    pr: 77,
+    repo: 'acme/repo',
+    headRefOid: 'abc123',
+    findings: [
+      finding({ path: 'app/forms/population.py', line_anchor: 'def load():', summary: 'Unchanged file finding' }),
+      finding({ path: 'src/small.ts', line_anchor: 'const y = 2;', summary: 'Small inline finding' }),
+    ],
+  };
+  const encode = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+  const posted = [];
+  const result = publish(payload, {
+    files: { 'src/small.ts': 'const y = 2;\n' },
+    spawnFn: (cmd, args) => {
+      if (cmd === 'git') throw new Error('unchanged file must not be loaded');
+      // pulls/<N>/files は PR で変更したファイルだけを返す
+      return { status: 0, stdout: `${encode({ filename: 'src/small.ts', patch: '@@ -1,0 +1,1 @@\n+const y = 2;\n' })}\n`, stderr: '' };
+    },
+    postInlineReviewFn: (_p, item) => posted.push({ kind: 'inline', path: item.path }),
+    postFileReviewFn: (_p, item) => posted.push({ kind: 'file', path: item.finding.path }),
+    postPrLevelReviewFn: (_p, item) => posted.push({ kind: 'pr', path: item.finding.path, status: item.status }),
+    postFinalReviewFn: (_p, body) => posted.push({ kind: 'final', body }),
+  });
+
+  assert.deepEqual(posted.slice(0, 2), [
+    { kind: 'inline', path: 'src/small.ts' },
+    { kind: 'pr', path: 'app/forms/population.py', status: 'outside_pr' },
+  ]);
+  assert.equal(result.unresolved[0].status, 'outside_pr');
+  assert.match(posted[2].body, /Posted file-level findings: 0/);
+  assert.match(posted[2].body, /Posted PR-level findings: 1/);
+});
+
+test('postPrLevelComment posts to the PR conversation endpoint with the finding marker and no file or line fields', () => {
+  const calls = [];
+  const spawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { status: 0, stdout: '{}', stderr: '' };
+  };
+  const marker = '<!-- gh-maestro:review-manager-finding:v1:pr=77:sha256=abc:finding=1 -->';
+  postPrLevelComment(
+    { repo: 'acme/repo', pr: 77, headRefOid: 'deadbeef' },
+    { finding: finding({ path: 'app/forms/population.py', review_finding_marker: marker }), status: 'outside_pr' },
+    spawn
+  );
+  assert.deepEqual(calls[0].args, ['api', 'repos/acme/repo/issues/77/comments', '-X', 'POST', '-F', 'body=@-']);
+  assert.ok(calls[0].options.input.includes(marker));
+  assert.ok(calls[0].options.input.includes('app/forms/population.py'));
 });

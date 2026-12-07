@@ -13,6 +13,7 @@ const { reviewArtifactPath } = require('./shared/review-manager-paths');
 const { loadReviewFindings } = require('./read-review-findings');
 const { reviewFindingMarker, parseReviewFindingMarker } = require('./shared/review-finding-marker');
 const { toWinPath } = require('./shared/win-path');
+const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 
 const USAGE = `review-threads.js — Review Manager のスレッドを照会・返信・Resolve する
 
@@ -32,6 +33,8 @@ Options:
   --help, -h             このヘルプを表示する
 
 list は Review Manager finding マーカー付きスレッドと返信先を JSON で出力する。
+--workspace 付きの list は、PRで変更していないファイルへの指摘（PR全体へのコメントとして投稿されたもの）も
+threadId: null、subjectType: "PR" の行として出す。これには reply / resolve を使えない。
 status は PR 全体と Review Manager 指摘の未解決数を JSON で出力する。
 返信・Resolve が失敗した場合は非0終了し、後続処理を成功扱いしない。`;
 
@@ -161,16 +164,65 @@ function reviewThreadStatus(pr, repo, deps = {}) {
   };
 }
 
+// PRで変更していないファイルへの指摘は、review-publisher.js がスレッドではなく PR 全体へのコメントとして投稿する。
+// そのコメントを finding マーカーで探す。スレッドが無いため threadId は null、返信は comment-issue.js で PR へ書く。
+function prLevelReviewManagerComments(pr, repo, listCommentsFn = listComments) {
+  const number = assertPr(pr);
+  const { owner, name } = splitRepo(repo);
+  const result = listCommentsFn(`${owner}/${name}`, number, { per_page: 100 });
+  if (!result || result.error || result.status !== 0) {
+    throw new Error(`PR #${number} のコメントを取得できません: ${(result?.stderr || result?.error?.message || '').trim()}`);
+  }
+  let fetched;
+  try {
+    fetched = parseCommentsResponse(result.stdout);
+  } catch (error) {
+    throw new Error(`PR #${number} のコメント応答を読めません: ${error.message}`);
+  }
+  if (!fetched) throw new Error(`PR #${number} のコメント応答が配列ではありません`);
+  const comments = [];
+  for (const comment of fetched) {
+    if (!comment || !Number.isSafeInteger(comment.id) || typeof comment.html_url !== 'string'
+      || typeof comment.body !== 'string') {
+      throw new Error(`PR #${number} のコメント応答に必須フィールドが欠けています`);
+    }
+    const identity = parseReviewFindingMarker(comment.body);
+    if (!identity || identity.pr !== String(number)) continue;
+    const firstLine = comment.body.split(/\r?\n/, 1)[0];
+    const separator = firstLine.indexOf(': ');
+    comments.push({
+      reviewManager: true,
+      finding: identity.finding,
+      generation: identity.sha256,
+      marker: identity.marker,
+      threadId: null,
+      subjectType: 'PR',
+      commentId: comment.id,
+      url: comment.html_url,
+      summary: separator >= 0 ? firstLine.slice(separator + 2) : firstLine,
+      isResolved: null,
+    });
+  }
+  return comments;
+}
+
 function currentReviewManagerThreads(pr, repo, workspace, deps = {}) {
   const { payload } = loadReviewFindings(workspace, pr);
   const artifactPath = reviewArtifactPath(workspace, pr, '.json');
   const bytes = fs.readFileSync(artifactPath);
   const allThreads = reviewManagerThreads(pr, repo, deps);
   const byMarker = new Map(allThreads.map((thread) => [thread.marker, thread]));
+  const markers = payload.findings.map((_finding, index) => reviewFindingMarker(pr, bytes, index + 1));
+  if (markers.some((marker) => !byMarker.has(marker))) {
+    for (const comment of prLevelReviewManagerComments(pr, repo, deps.listComments || listComments)) {
+      if (byMarker.has(comment.marker)) throw new Error(`finding マーカーに対応するスレッドまたはコメントが複数あります: ${comment.marker}`);
+      byMarker.set(comment.marker, comment);
+    }
+  }
   return payload.findings.map((finding, index) => {
-    const marker = reviewFindingMarker(pr, bytes, index + 1);
+    const marker = markers[index];
     const thread = byMarker.get(marker);
-    if (!thread) throw new Error(`manager.json の finding ${index + 1} に対応するスレッドがありません`);
+    if (!thread) throw new Error(`manager.json の finding ${index + 1} に対応するスレッドもPR全体へのコメントもありません`);
     return {
       ...thread,
       finding: index + 1,
@@ -302,6 +354,7 @@ module.exports = {
   reviewManagerThreads,
   allReviewThreads,
   currentReviewManagerThreads,
+  prLevelReviewManagerComments,
   reviewThreadStatus,
   postReply,
   resolveReviewThread,
