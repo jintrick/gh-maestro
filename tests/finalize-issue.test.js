@@ -111,7 +111,7 @@ test('collectWorkersForIssue: JSONとして妥当でも配列はオブジェク�
   });
 });
 
-test('finalizeIssue: 決定事項本文が欠落または空なら後始末を開始しない', () => {
+test('finalizeIssue: 決定事項本文が空なら後始末を開始しない', () => {
   withTempWorkspace({ 'issue-5-coder': { issue: 5 } }, (dir) => {
     let postCalls = 0;
     let closeCalls = 0;
@@ -119,10 +119,30 @@ test('finalizeIssue: 決定事項本文が欠落または空なら後始末を�
       postDecisionFn: () => { postCalls += 1; return { ok: true }; },
       closeIssueFn: () => { closeCalls += 1; return { ok: true }; },
     };
-    assert.throws(() => finalizeIssueCore({ workspace: dir, issue: 5 }, deps), /決定事項本文/);
     assert.throws(() => finalizeIssueCore({ workspace: dir, issue: 5, decisionBody: '  ' }, deps), /決定事項本文/);
     assert.equal(postCalls, 0);
     assert.equal(closeCalls, 0);
+  });
+});
+
+test('finalizeIssue: 決定事項が無ければコメントを照合も投稿もせず後始末する', () => {
+  withTempWorkspace({ 'issue-5-coder': { issue: 5 } }, (dir) => {
+    let commentCalls = 0;
+    const result = finalizeIssueCore(
+      { workspace: dir, issue: 5 },
+      {
+        findDecisionPostedFn: () => { commentCalls += 1; return { posted: false }; },
+        postDecisionFn: () => { commentCalls += 1; return { ok: true }; },
+        removeWorkerFn: () => ({ ok: true }),
+        closeIssueFn: () => ({ ok: true }),
+        closeStatusPaneFn: () => ({ ok: true }),
+        findReviewPrsFn: () => [],
+      },
+    );
+    assert.equal(commentCalls, 0);
+    assert.equal(result.removedCount, 1);
+    assert.equal(result.closed, true);
+    assert.equal(result.decisionPosted, false);
   });
 });
 
@@ -495,13 +515,9 @@ test('finalize-issue CLI: worktree runtimeのclose-pane失敗を非0で報告し
   });
 });
 
-test('finalize-issue CLI: --decision-fileは必須で空ファイルも拒否する', () => {
+test('finalize-issue CLI: 指定された決定事項ファイルが空なら拒否する', () => {
   withTempWorkspace({}, (dir) => {
     const script = path.join(__dirname, '..', 'scripts', 'finalize-issue.js');
-    const missing = spawnNodeSync(process.execPath, [script, '--issue', '5', '--workspace', dir], { encoding: 'utf8' });
-    assert.equal(missing.status, 1);
-    assert.match(missing.stderr, /--decision-file/);
-
     const emptyFile = path.join(dir, 'empty-decision.md');
     fs.writeFileSync(emptyFile, '  \n', 'utf8');
     const empty = spawnNodeSync(process.execPath, [script, '--issue', '5', '--decision-file', emptyFile, '--workspace', dir], { encoding: 'utf8' });

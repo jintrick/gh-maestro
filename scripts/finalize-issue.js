@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 // finalize-issue.js
-// 反省会が完了した後に呼ぶ、決定的な最終後始末。
-//   1. 決定事項をIssueへ投稿する
+// 反省会が完了した後（または反省会を実施しないと決まった後）に呼ぶ、決定的な最終後始末。
+//   1. 決定事項が渡されていればIssueへ投稿する
 //   2. 指定 Issue に紐づく全ワーカーを remove-worker.js 経由で削除する（取りこぼし防止）
 //   3. Issue をクローズする
 // 判断（反省会・コーダー意見聴取・ルール提案・承認反映）は orchestrator 側の責務であり、
 // このスクリプトは機械的な投稿と後始末だけを担う。反省会が済む前に呼んではならない。
 //
 // Usage:
-//   node finalize-issue.js --issue <N> --decision-file <path> [--repo <owner/repo>] [--workspace <path>]
+//   node finalize-issue.js --issue <N> [--decision-file <path>] [--repo <owner/repo>] [--workspace <path>]
 
 const path = require('path');
 const crypto = require('crypto');
@@ -29,17 +29,18 @@ const { commentIssueBody } = require('./comment-issue');
 
 const USAGE = `finalize-issue.js — Issue をクローズし、そのIssueの全ワーカーを削除する
 
-Usage: node finalize-issue.js --issue <N> --decision-file <path> [--repo <owner/repo>] [--workspace <path>]
+Usage: node finalize-issue.js --issue <N> [--decision-file <path>] [--repo <owner/repo>] [--workspace <path>]
 
 Options:
   --issue <N>          クローズ対象の Issue 番号（正の整数）
-  --decision-file <path> Issueへ先に投稿する決定事項本文ファイル（UTF-8、必須、空は禁止）
+  --decision-file <path> Issueへ先に投稿する決定事項本文ファイル（UTF-8、空は禁止）。
+                       反省会を実施しなかった場合は省略し、コメントを投稿しない
   --repo <owner/repo>  対象リポジトリ（省略時は workspace の git remote から解決）
   --workspace <path>   ワークスペース（省略時は GH_MAESTRO_WORKSPACE env または CWD から上方探索で解決）
 
-反省会が完了した後にだけ呼ぶこと。決定事項をIssueへ投稿した後、Issueに紐づく全ワーカーを
+反省会が完了した後、または反省会を実施しないと決まった後にだけ呼ぶこと。決定事項があればIssueへ投稿した後、Issueに紐づく全ワーカーを
 remove-worker.js 経由で削除し、そのあと Issue をクローズする。コメント投稿失敗時は後始末しない。
-実行前に既存コメントを照合し、照合に失敗した場合は投稿も後始末もせず停止する。同じ決定事項の
+決定事項がある場合は実行前に既存コメントを照合し、照合に失敗した場合は投稿も後始末もせず停止する。同じ決定事項の
 再実行ではコメントを重複投稿せず、後始末から再開する。投稿済みと認めるのは、ghの認証ユーザーが
 マーカーを含む決定事項の全文を投稿した場合だけである。
 ワーカー削除は best-effort（一部失敗しても続行し、Issueは閉じる）。
@@ -464,13 +465,15 @@ function cleanupIssueArtifacts(workspace, issue, {
  * Issue に紐づく全ワーカーの worktree 監視ペインを終了してからワーカーを削除し、Issue をクローズする。
  * あわせて、情報価値のない内部状態（assistant-watch/<issue>.json・対象PRの .incomplete・
  * executions.json の当該issueレコード）を後始末する（Issue #248 項目2/4/7）。
- * @param {{workspace: string, issue: string|number, repo?: string|null, decisionBody: string}} params
+ * @param {{workspace: string, issue: string|number, repo?: string|null, decisionBody?: string|null}} params
+ *   decisionBody が null（省略）ならコメントの照合も投稿もしない
  * @param {{removeWorkerFn?: Function, closeIssueFn?: Function, closeStatusPaneFn?: Function, findReviewPrsFn?: Function}} [deps] テスト用に処理を注入する
  * @returns {{workers: {name: string, ok: boolean}[], removedCount: number, closed: boolean, statusPaneClosed: boolean, workerStatusPaneFailures: {name:string, reason:string}[], artifacts: object|null, decisionPosted: boolean, decisionAlreadyPosted: boolean, decisionUrl: string|null}}
  *   artifacts: cleanupIssueArtifacts() の結果（worker pane終了失敗時は後続cleanupを行わないため null）
  */
-function finalizeIssue({ workspace, issue, repo = null, decisionBody }, deps = {}) {
-  if (typeof decisionBody !== 'string' || decisionBody.trim() === '') {
+function finalizeIssue({ workspace, issue, repo = null, decisionBody = null }, deps = {}) {
+  const hasDecision = decisionBody !== null;
+  if (hasDecision && (typeof decisionBody !== 'string' || decisionBody.trim() === '')) {
     throw new Error('決定事項本文は空でない文字列が必要です');
   }
   const postDecisionFn = deps.postDecisionFn || ((body) => commentIssueBody({
@@ -483,8 +486,8 @@ function finalizeIssue({ workspace, issue, repo = null, decisionBody }, deps = {
     readIssueCommentsFn: deps.readIssueCommentsFn,
     readIssueCommentsDeps: deps.readIssueCommentsDeps,
   }));
-  let existingDecision;
-  try {
+  let existingDecision = { posted: false };
+  if (hasDecision) try {
     existingDecision = findDecisionPostedFn({ issue, repo, workspace, decisionBody });
     if (!existingDecision || typeof existingDecision.posted !== 'boolean') {
       throw new Error('照合関数がpostedの真偽値を返しませんでした');
@@ -499,7 +502,9 @@ function finalizeIssue({ workspace, issue, repo = null, decisionBody }, deps = {
   }
 
   let decision;
-  if (existingDecision.posted) {
+  if (!hasDecision) {
+    decision = { ok: true, url: null };
+  } else if (existingDecision.posted) {
     decision = { ok: true, alreadyPosted: true, url: existingDecision.url || null };
   } else {
     try {
@@ -574,7 +579,7 @@ function finalizeIssue({ workspace, issue, repo = null, decisionBody }, deps = {
       monitorTarget,
       workerStatusPaneFailures,
       artifacts: null,
-      decisionPosted: true,
+      decisionPosted: hasDecision,
       decisionAlreadyPosted: decision.alreadyPosted === true,
       decisionUrl: decision.url || null,
     };
@@ -611,7 +616,7 @@ function finalizeIssue({ workspace, issue, repo = null, decisionBody }, deps = {
     monitorTarget,
     workerStatusPaneFailures,
     artifacts,
-    decisionPosted: true,
+    decisionPosted: hasDecision,
     decisionAlreadyPosted: decision.alreadyPosted === true,
     decisionUrl: decision.url || null,
   };
@@ -650,7 +655,7 @@ if (require.main === module) {
   let values, rest;
   try {
     ({ values, rest } = parseFlags(argv, {
-      flags: { '--issue': { required: true }, '--decision-file': { required: true }, '--repo': {}, '--workspace': {} },
+      flags: { '--issue': { required: true }, '--decision-file': {}, '--repo': {}, '--workspace': {} },
       booleans: ['--help', '-h'],
       positionals: { min: 0, max: 0 },
     }));
@@ -688,17 +693,19 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  const decisionFile = path.resolve(toWinPath(decisionFileArg));
-  let decisionBody;
-  try {
-    decisionBody = readFileSync(decisionFile, 'utf8');
-  } catch (error) {
-    console.error(`finalize-issue: 決定事項ファイルを読めません: ${decisionFile}: ${error.message}`);
-    process.exit(1);
-  }
-  if (decisionBody.trim() === '') {
-    console.error(`finalize-issue: 決定事項ファイルが空です: ${decisionFile}`);
-    process.exit(1);
+  let decisionBody = null;
+  if (decisionFileArg !== undefined) {
+    const decisionFile = path.resolve(toWinPath(decisionFileArg));
+    try {
+      decisionBody = readFileSync(decisionFile, 'utf8');
+    } catch (error) {
+      console.error(`finalize-issue: 決定事項ファイルを読めません: ${decisionFile}: ${error.message}`);
+      process.exit(1);
+    }
+    if (decisionBody.trim() === '') {
+      console.error(`finalize-issue: 決定事項ファイルが空です: ${decisionFile}`);
+      process.exit(1);
+    }
   }
 
   const result = finalizeIssue({ workspace, issue, repo, decisionBody });

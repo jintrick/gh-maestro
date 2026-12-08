@@ -113,12 +113,8 @@ slow層またはGitHub CI checksの通知が出た場合は、該当する監視
 
 マージを検出したらベースブランチを最新化する。`scripts/` または `skills/agents.yaml` に触れた変更のinstallはdevへマージ後に行う。
 
-軽量PRには反省会が無いため、次の決定事項本文を作ってからfinalizeする。これにより必須のIssueコメントを残してアンカーIssueを閉じる。
+反省会が無いので記録は残さず、後始末だけを行ってアンカーIssueを閉じる。
 
 ```sh
-node "{{SCRIPTS_PATH}}/write-draft.js" /tmp/decision-<N>.md --stdin <<'EOF'
-反省会なし（軽量PR）
-PR #<PR> をマージ。反省会は軽量PR経路のため実施しない。
-EOF
-node "{{SCRIPTS_PATH}}/finalize-issue.js" --issue <N> --repo $REPO --workspace $WORKSPACE --decision-file /tmp/decision-<N>.md
+node "{{SCRIPTS_PATH}}/finalize-issue.js" --issue <N> --repo $REPO --workspace $WORKSPACE
 ```

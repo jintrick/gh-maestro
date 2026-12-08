@@ -78,7 +78,7 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 
 ### 不変条件
 
-- **反省会が完了するまで、いかなる手段でもワーカーを削除しない。** 軽量PR経路では「反省会なし（軽量PR）」の決定事項を記録した後に限り、finalize-issue.jsで削除する。
+- **反省会が完了するまで、いかなる手段でもワーカーを削除しない。** 反省会を実施しない場合（分析対象が0件、軽量PR経路）は、そのままfinalize-issue.jsで後始末する。
 - **Issueをクローズする唯一の手段はfinalize-issue.jsである。** 人間からIssueのクローズを指示された場合も、反省会が未完了なら先に反省会を完了させる。
 - BASE_BRANCHは保護ブランチ（main/master）でもworktreeブランチ（issue-N-description形式）でもない。セッション中に変更しない。起動時に保護ブランチ上にいた場合のみ、最初のIssue確定時に開発ブランチを切って設定する。
 - main/masterへの直接pushは禁止。BASE_BRANCHへの直接commit・pushも禁止し、前述の3例外だけを許可する。
@@ -222,7 +222,7 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 ### 9. 反省会と後始末【必須】
 <!-- gh-maestro-structure: middle-items=3 -->
 
-入口: 工程8の確認後。読む: `stage-9-retrospective.md`、反省会を実施するときは続けて`retrospective.md`。反省会では素案をIssueへ投稿する前に影響範囲と弊害の事前調査を完了する。待つもの: 反省会（分析対象が0件なら待たずにスキップ）、決定事項本文。次: finalize後に終了。
+入口: 工程8の確認後。読む: `stage-9-retrospective.md`、反省会を実施するときは続けて`retrospective.md`。反省会では素案をIssueへ投稿する前に影響範囲と弊害の事前調査を完了する。待つもの: 反省会（分析対象が0件なら待たずにスキップ）。次: finalize後に終了。
 
 - **9-[1/3] 分析対象を確認【必須】**
 - **9-[2/3] 実施または人間が判断【必須】**

@@ -59,7 +59,7 @@ Review Managerを起動しない軽量経路では、上のコマンドへ `--no
 
 ## Issue終了時
 
-反省会後、決定事項本文を `/tmp/decision-<N>.md` に作り、`finalize-issue.js --issue <N> --workspace $WORKSPACE --decision-file /tmp/decision-<N>.md` を1回実行する。出力に `REVIEW_ARTIFACT_KEPT:pr=<PR> reason=<理由>` が出たら、manager.json は掲載を確かめられず残っている。理由を人間に示し、自動で消し直さない。finalize-issue.jsは決定事項コメントをIssueへ投稿してからtarget等を後始末するため、投稿失敗時はクローズしない。`finalize-issue.js` は一致するtargetだけを削除し、plugin monitorが次の周回でpoll-prを停止できる状態にする。`reset-session.js` はセッション全体を初期化するためtargetを無条件に削除する。
+後始末は工程9の手順で `finalize-issue.js` を1回実行する。出力に `REVIEW_ARTIFACT_KEPT:pr=<PR> reason=<理由>` が出たら、manager.json は掲載を確かめられず残っている。理由を人間に示し、自動で消し直さない。`finalize-issue.js` は一致するtargetだけを削除し、plugin monitorが次の周回でpoll-prを停止できる状態にする。`reset-session.js` はセッション全体を初期化するためtargetを無条件に削除する。
 
 ## ワーカー状態監視と異常対応
 
