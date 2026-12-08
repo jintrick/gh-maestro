@@ -17,12 +17,11 @@ git -C "$WORKSPACE" pull --ff-only
 gh run list --repo $REPO --branch $BASE_BRANCH --limit 1
 ```
 
-`queued` / `in_progress` なら `gh run watch <run-id> --repo $REPO` で完了まで待つ。該当runがない場合は未設定と確認する。
+`queued` / `in_progress` なら `gh run watch <run-id> --repo $REPO` で完了まで待つ。
 
 ## 8-[2/2] 結果と対応【必須】
 
-- `success`: 工程9へ進む。
 - `failure` / `cancelled` / `timed_out`: `gh run view <run-id> --repo $REPO --log-failed` で失敗概要を取得し、その判断材料を示して人間に次の対応を尋ねてから工程9へ進む。
-- runなし: 工程9へ進む。
+- `success`、またはrunなし: 人間に伝えず工程9へ進む。
 
 このスキル断片は工程8で実行する内容の正本である。人間への発言はSKILL.md「人間への発言の規範」に従う。
