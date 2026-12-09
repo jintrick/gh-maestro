@@ -5,7 +5,8 @@
 // set-response-contract.js が implementation-approved.json へ書き込み、
 // worker-supervisor.js は再開時に読み取る。contract.json と別ファイルにすることで、
 // supervisor が応答契約を消費した後も承認状態を保つ。
-// 実装中に計画の修正が要ると分かったときは、msg-send.js --plan-revision が記録を消す。
+// 計画修正の依頼（msg-send.js --plan-revision。実装担当自身または orchestrator が送る）を
+// worker-supervisor.js が配送するとき、記録を消して計画用のモデルで再開する。
 
 const fs = require('fs');
 const { atomicWriteJson } = require('./atomic-write');

@@ -35,7 +35,6 @@ const { normalizeWorkerEntry } = require('./shared/worker-entry');
 const { isWorkerAlive } = require('./shared/worker-liveness');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { getReportStatusSinceStart } = require('./shared/worker-report-check');
-const { removeImplementationApproval } = require('./shared/implementation-approval');
 const { main: writeDraftMain } = require('./write-draft');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { isWorkerIdentity } = require('./shared/resident-force-guard');
@@ -79,6 +78,10 @@ Usage (orchestrator からワーカーへ送信):
   <本文>
   EOF
   node msg-send.js <recipient> --body-file <path> [--from <name>] [--issue <N>] [--workspace <path>] [--raw] [--execution-id <id>]
+Usage (orchestrator から承認済みの coder / senior-coder へ計画の立て直しを依頼):
+  node msg-send.js --issue <N> --skill <gh-maestro-coder|gh-maestro-senior-coder> --plan-revision [--workspace <path>] --stdin <<'EOF'
+  <立て直す理由と、計画で決め直すこと>
+  EOF
 
 Arguments:
   <recipient>           送信先（worker 名、または "orchestrator"）。--skill 使用時は指定しない。
@@ -100,9 +103,17 @@ Options:
   --raw                 メッセージ用のマーカー・引用ヘッダーを付けず、本文をそのまま Issue コメントに投稿する。
   --execution-id <id>  実行記録と紐付けるID。投稿成功時だけ completed として記録する。
   --plan-comment-id <id> 計画URL報告用（ワーカー専用）。msg-pollは通常のNEW_MESSAGEではなくPLAN_REPORTEDとして通知する。
-  --plan-revision      計画修正の依頼用（coder / senior-coder 専用）。実装承認記録を消してから投稿する。
-                        投稿は送ったワーカー自身へ配送され、計画用のモデルで再開する。orchestratorへは通知しない。
-                        承認記録を消せなければ投稿しない。--raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
+  --plan-revision      計画修正の依頼用。マーカーに kind: plan-revision を付けて投稿する（実装承認記録には触らない）。
+                        worker-supervisor がこの依頼を配送するとき、起動の前に受け取ったワーカーの承認記録を消し、
+                        計画用の引数（agents.<id>.planExtraArgs。未設定なら extraArgs）で再開する。
+                        記録を消せなければ起動せず、配送失敗として再試行に乗せる。起動または起動後の生存確認に
+                        失敗したときは記録を元の内容で書き戻して再試行に乗せ、書き戻せなければ orchestrator に知らせる。
+                        起動後に workers.json の更新だけが失敗したときは、ワーカーは計画用の引数で動いているので書き戻さない。
+                        --raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
+                        ・ワーカー（coder / senior-coder）が使うと、依頼は自分自身へ配送される。orchestratorへは通知しない。
+                        ・orchestrator が使うと、宛先へ配送される。宛先は workers.json に登録された coder / senior-coder
+                          に限る（それ以外・未登録・workers.json が無い／読めない／壊れているときは投稿しない）。
+                          投稿先の Issue が宛先ワーカーの workers.json の Issue と一致しないとき、確かめられないときも投稿しない。
   --abnormal-exit      worker-exit-hook専用。非ゼロ終了通知をkind付きマーカーで識別できるようにする。
   --abnormal-exit-generation <ISO> Review Manager異常終了通知に起動世代を記録する（worker-exit-hook専用）。
 
@@ -281,6 +292,55 @@ function checkWorkerBusyRejection({ workspace, workerName, repo, issue, ghOpts, 
   return buildBusyRejectionMessage({ workerName, entry, issue, draftPath: draft.ok ? draft.path : null });
 }
 
+// ── 計画の立て直しの依頼の宛先 ─────────────────────────────────────────────
+
+const PLAN_REVISION_TARGET_SKILLS = new Set(['gh-maestro-coder', 'gh-maestro-senior-coder']);
+
+/**
+ * orchestrator が計画の立て直しを依頼できる宛先かを確かめる。
+ * @returns {{ error: string|null, entry: object|null }} error は依頼できない理由（依頼できるときは null）。
+ *   entry は依頼できるときの宛先の正規化済み workers.json エントリ。
+ */
+function checkPlanRevisionRecipient(workspace, recipient) {
+  const fail = (error) => ({ error, entry: null });
+  if (!recipient || recipient === 'orchestrator') {
+    return fail('宛先に coder / senior-coder のワーカーを指定してください。');
+  }
+  let workers;
+  let entry;
+  try {
+    workers = readWorkersRaw(workspace);
+    if (workers === null) {
+      return fail('workers.json がありません。宛先が coder / senior-coder か確かめられません。');
+    }
+    if (!Object.prototype.hasOwnProperty.call(workers, recipient)) {
+      return fail(`workers.json に "${recipient}" が登録されていません。`);
+    }
+    entry = normalizeWorkerEntry(workers[recipient]);
+  } catch (e) {
+    return fail(`workers.json から宛先を確かめられません: ${e.message}`);
+  }
+  if (!PLAN_REVISION_TARGET_SKILLS.has(entry.skill)) {
+    return fail(`"${recipient}" の役割（${entry.skill ?? '未記録'}）は coder / senior-coder ではありません。`);
+  }
+  return { error: null, entry };
+}
+
+/**
+ * 計画の立て直しの依頼を投稿する Issue が、宛先ワーカーの Issue と一致するかを確かめる。
+ * worker-supervisor はワーカーの Issue だけを走査するため、別の Issue への依頼は届かない。
+ * @returns {string|null} 投稿できない理由。投稿できるときは null
+ */
+function checkPlanRevisionIssue(recipient, entry, issue) {
+  if (!Number.isSafeInteger(entry.issue) || entry.issue <= 0) {
+    return `"${recipient}" の Issue が workers.json に登録されていないため、投稿先の Issue と一致するか確かめられません。`;
+  }
+  if (Number(issue) !== entry.issue) {
+    return `投稿先の Issue #${issue} は、"${recipient}" が workers.json に登録された Issue #${entry.issue} と一致しません。`;
+  }
+  return null;
+}
+
 // ── メインロジック ──────────────────────────────────────────────────────
 
 /**
@@ -349,10 +409,6 @@ function main(argsOverride, envOverride, ioOverride) {
   const abnormalExitGeneration = values['--abnormal-exit-generation'];
   const hasPlanCommentId = planCommentId !== undefined;
   const planRevision = values['--plan-revision'] === true;
-  if (planRevision && !isWorker) {
-    writeErr('msg-send: --plan-revision はワーカー（coder / senior-coder）専用です。');
-    return { code: 1, lines: out, errLines: err };
-  }
   if (planRevision && (raw || hasPlanCommentId || abnormalExit)) {
     writeErr('msg-send: --plan-revision は --raw / --plan-comment-id / --abnormal-exit と同時に指定できません。');
     return { code: 1, lines: out, errLines: err };
@@ -434,6 +490,20 @@ function main(argsOverride, envOverride, ioOverride) {
   } else {
     recipient = rest[0];
     extraPositionals = rest.slice(1);
+  }
+
+  // ── orchestrator からの計画の立て直しの依頼: 宛先を確かめる ─────────────────
+  // 承認記録を消して計画用のモデルへ戻す仕組みは coder / senior-coder にしか無い。
+  // 他の役割や未登録の宛先へ送ると、効果が無いのに依頼できたように見えるため止める。
+  // workers.json が無い・読めないときも宛先を確かめられないので止める（フェイルクローズ）。
+  let planRevisionEntry = null;
+  if (planRevision && !isWorker) {
+    const target = checkPlanRevisionRecipient(workspace, recipient);
+    if (target.error) {
+      writeErr(`msg-send: 計画の立て直しを依頼できません。${target.error}`);
+      return { code: 1, lines: out, errLines: err };
+    }
+    planRevisionEntry = target.entry;
   }
 
   if (extraPositionals.length > 0) {
@@ -528,6 +598,14 @@ function main(argsOverride, envOverride, ioOverride) {
     return { code: 1, lines: out, errLines: err };
   }
 
+  if (planRevisionEntry) {
+    const issueError = checkPlanRevisionIssue(recipient, planRevisionEntry, issue);
+    if (issueError) {
+      writeErr(`msg-send: 計画の立て直しを依頼できません。${issueError}`);
+      return { code: 1, lines: out, errLines: err };
+    }
+  }
+
   // ── リポジトリ解決 ──────────────────────────────────────────────────────
 
   const ghOpts = { cwd: workspace };
@@ -595,18 +673,6 @@ function main(argsOverride, envOverride, ioOverride) {
       }
     } catch (e) {
       writeErr(`msg-send: 実行記録を読み込めません: ${e.message}`);
-      return { code: 1, lines: out, errLines: err };
-    }
-  }
-
-  // ── 計画修正の依頼: 承認記録を先に消す ────────────────────────────────────
-  // 投稿だけが残って記録が消えないと、計画の修正を実装用のモデルで行ってしまう。
-  // 消せなければ投稿しない（フェイルクローズ）。
-  if (planRevision) {
-    try {
-      removeImplementationApproval(workspace, workerIdentity);
-    } catch (e) {
-      writeErr(`msg-send: 計画修正の依頼を送れません。${e.message}`);
       return { code: 1, lines: out, errLines: err };
     }
   }

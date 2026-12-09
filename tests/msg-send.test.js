@@ -239,43 +239,78 @@ test('--plan-comment-idはorchestrator・raw投稿では拒否される', () => 
   });
 });
 
-test('--plan-revision は実装承認記録を消せなければ投稿しない', () => {
+function writeWorkersJson(workspace, workers) {
+  fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, '.gh-maestro', 'workers.json'), JSON.stringify(workers), 'utf8');
+}
+
+function sendPlanRevisionAsOrchestrator(workspace, recipient, { issue = '9', postStatus = 0 } = {}) {
+  let posted = false;
+  msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+  msgSend._setGhIssueComment(() => {
+    posted = true;
+    return postStatus === 0
+      ? { status: 0, stdout: `https://github.com/test/repo/issues/${issue}#issuecomment-61\n` }
+      : { status: postStatus, stdout: '', stderr: 'HTTP 502' };
+  });
+  try {
+    const r = msgSend.main(
+      [recipient, '--plan-revision', '--stdin', '--issue', issue, '--workspace', workspace],
+      { GH_MAESTRO_WORKER: 'orchestrator' }, stdinIO('レビューの指摘で設計を見直す'),
+    );
+    return { ...r, posted };
+  } finally {
+    msgSend._resetGhIssueComment();
+  }
+}
+
+// 記録を消すのは配送時（worker-supervisor）。送信側で消すと、依頼が宛先に届かない場合
+// （投稿の失敗・別 Issue への投稿）に記録だけが消え、承認済みの実装が計画中の扱いになる。
+test('--plan-revision は投稿に失敗しても宛先の実装承認記録を残す', () => {
   withTempDir(workspace => {
-    const { implementationApprovalPath } = require('../scripts/shared/implementation-approval');
+    const { writeImplementationApproval, readImplementationApproval } = require('../scripts/shared/implementation-approval');
     const workerName = 'issue-9-coder';
-    // 記録の位置をディレクトリにして、削除を必ず失敗させる
-    fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
-    let posted = false;
-    msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
-    msgSend._setGhIssueComment(() => {
-      posted = true;
-      return { status: 0, stdout: 'https://github.com/test/repo/issues/9#issuecomment-60\n' };
-    });
-    try {
-      const r = msgSend.main(
-        ['--plan-revision', '--stdin', '--workspace', workspace],
-        { GH_MAESTRO_WORKER: workerName }, stdinIO('計画の前提が違った'),
-      );
-      assert.equal(r.code, 1);
-      assert.equal(posted, false, '記録が残ったまま依頼を投稿すると、計画の修正が実装用のモデルで動く');
-    } finally {
-      msgSend._resetGhIssueComment();
-    }
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
+    writeImplementationApproval(workspace, workerName);
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { postStatus: 1 });
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, true);
+    assert.ok(readImplementationApproval(workspace, workerName), '届いていない依頼で承認記録を消してはならない');
   });
 });
 
-test('--plan-revision はCLIから orchestrator として呼ぶと投稿前に非ゼロ終了する', () => {
+test('orchestrator の --plan-revision は宛先ワーカーの Issue と違う Issue へは投稿しない', () => {
   withTempDir(workspace => {
-    const { spawnSync } = require('child_process');
-    const env = { ...process.env };
-    delete env.GH_MAESTRO_WORKER;
-    delete env.GH_MAESTRO_WORKSPACE;
-    const r = spawnSync(process.execPath, [
-      path.join(__dirname, '..', 'scripts', 'msg-send.js'),
-      '--plan-revision', '--body-file', path.join(workspace, 'missing.md'), '--issue', '9', '--workspace', workspace,
-    ], { encoding: 'utf8', env });
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /--plan-revision/);
+    const { writeImplementationApproval, readImplementationApproval } = require('../scripts/shared/implementation-approval');
+    const workerName = 'issue-9-coder';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
+    writeImplementationApproval(workspace, workerName);
+    // worker-supervisor はワーカーの Issue だけを走査するため、Issue 999 への依頼は届かない
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { issue: '999' });
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '届かない Issue へ依頼を投稿してはならない');
+    assert.match(r.errLines.join('\n'), /#999/);
+    assert.ok(readImplementationApproval(workspace, workerName));
+  });
+});
+
+test('orchestrator の --plan-revision は宛先ワーカーの Issue が未登録なら投稿しない', () => {
+  withTempDir(workspace => {
+    const workerName = 'issue-9-coder';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', skill: 'gh-maestro-coder' } });
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { issue: '9' });
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '届くか確かめられない依頼を投稿してはならない');
+  });
+});
+
+test('orchestrator の --plan-revision は coder / senior-coder 以外を宛先にすると投稿しない', () => {
+  withTempDir(workspace => {
+    const workerName = 'issue-9-explorer';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-explorer' } });
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName);
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '計画用のモデルへ戻す仕組みの無い宛先へ、依頼できたように見せてはならない');
   });
 });
 
