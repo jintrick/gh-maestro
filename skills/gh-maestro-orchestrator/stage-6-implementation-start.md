@@ -51,3 +51,12 @@ signals:
   ```
 
   コーダーは計画を更新して再報告し、待機する。
+
+  承認前の差し戻しは、上のとおり通常の `msg-send.js` で送る。承認の記録がまだ無いため、コーダーは計画用のモデルで再開する。承認した後で、要件の変更などにより承認済みの計画が使えなくなったときは、`--plan-revision` を付けて計画の立て直しを依頼する（SKILL.md「ワーカーの役割・モデル配分と起動」）。付けずに送ると、コーダーは実装用のモデルで再開して計画を書いてしまう。
+
+  ```sh
+  node "{{SCRIPTS_PATH}}/msg-send.js" --issue <N> --skill <gh-maestro-coder または gh-maestro-senior-coder> --plan-revision --workspace $WORKSPACE --stdin <<'EOF'
+  計画の立て直しを依頼します: <立て直す理由と、計画で決め直すこと>
+  計画を修正し、publish-plan.js で同じ計画コメントを更新して報告してください。
+  EOF
+  ```

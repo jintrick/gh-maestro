@@ -1759,9 +1759,10 @@ function main(argsOverride, opts = {}) {
         // 未処理のコメントか
         if (cursor.seenIds.includes(cid)) continue;
 
-        // このワーカー宛てか。計画修正の依頼（msg-send.js --plan-revision）は
-        // orchestrator 宛ての報告として投稿されるが、送ったワーカー自身へ配送する。
-        // 承認記録は送信時に消えているため、計画用のモデルで再開する。
+        // このワーカー宛てか。計画修正の依頼（msg-send.js --plan-revision）は2通りある。
+        // ワーカー自身が送ったものは orchestrator 宛ての報告として投稿されるが、送ったワーカー
+        // 自身へ配送する。orchestrator が送ったものは宛先がこのワーカーなので通常の判定で配送する。
+        // どちらも承認記録は送信時に消えているため、計画用のモデルで再開する。
         const meta = parseMarker(c.body);
         if (!meta) continue;
         const isOwnPlanRevision = meta.kind === 'plan-revision' && meta.from === workerName;

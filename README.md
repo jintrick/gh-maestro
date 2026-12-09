@@ -264,6 +264,7 @@ gh-maestroが実際に細かい起動設定を必要とするのは claude / cod
 - 計画中は、その定義の `extraArgs` の代わりに `planExtraArgs` を使う。置き換わるのはその定義自身が書いた分だけで、`extends` で受け継いだ引数（上の例なら `agy` の権限指定やタイムアウト）は残る。
 - 承認後は、同じ会話を `extraArgs` で再開する。モデルだけが替わり、会話は引き継がれる。
 - 実装中に計画の前提が崩れたり、計画に無い判断が要ったりしたら、実装担当は `msg-send.js --plan-revision` で計画修正の依頼を送る。依頼を送ると承認の記録が消え、同じ会話を `planExtraArgs` で再開して計画を直す。直した計画がもう一度承認されると、`extraArgs` に戻る。
+- orchestrator も、承認済みの coder / senior-coder に `msg-send.js --plan-revision` で計画の立て直しを依頼できる（人間の依頼やレビューの指摘で設計を見直すときなど）。依頼の送信時に宛先の承認の記録が消え、宛先は同じ会話を `planExtraArgs` で再開して計画を直す。記録を消せなければ依頼は送られない。通常のメッセージ（レビュー修正の依頼など）は `extraArgs` のまま再開する。
 - 上位と下位は同じ定義の中に書くので、必ず同じ CLI になる（会話の記録は CLI ごとのもので、CLI をまたいで引き継げないため）。
 - `planExtraArgs` が無い定義は、今までどおり計画も実装も `extraArgs` で動く。
 - `planExtraArgs` が文字列の配列でないときは、警告を出して `extraArgs` で動く。`config.json` は書き換えない。

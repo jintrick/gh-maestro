@@ -157,6 +157,38 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
       assert.equal(afterReapproval.success, true, afterReapproval.error);
       assert.ok(launchArgs[3].argv.includes('model=implementation-model'));
       assert.equal(launchArgs[3].argv.includes('model=planning-model'), false);
+
+      // 承認後に orchestrator が計画の立て直しを依頼する（人間の依頼・レビューの指摘など）。
+      // 依頼は宛先の承認記録を消してから宛先へ送られ、宛先は計画用のモデルで再開する。
+      const { parseMarker } = require('../scripts/msg-poll');
+      const orchestratorBodies = [];
+      // 宛先は稼働中として登録されているため、送信拒否ガードが報告状況を GitHub へ照会する。
+      // 実際の gh を呼ばず、照会できなかったとき（拒否しない）の応答に固定する。
+      msgSend._setGhListComments(() => ({ status: 1, stdout: '', stderr: 'not in test' }));
+      msgSend._setGhIssueComment((issue, body) => {
+        orchestratorBodies.push(body);
+        return { status: 0, stdout: 'https://github.com/test/repo/issues/725#issuecomment-2\n' };
+      });
+      try {
+        const replan = msgSend.main(
+          ['--issue', '725', '--skill', skill, '--plan-revision', '--stdin', '--workspace', workspace],
+          { GH_MAESTRO_WORKER: 'orchestrator' },
+          { readStdinFn: () => 'レビューの指摘で設計を見直す', isStdinTTY: () => false },
+        );
+        assert.equal(replan.code, 0, replan.errLines.join('\n'));
+      } finally {
+        msgSend._resetGhIssueComment();
+      }
+      assert.equal(orchestratorBodies.length, 1);
+      assert.equal(readImplementationApproval(workspace, workerName), null);
+      const replanMarker = parseMarker(orchestratorBodies[0]);
+      assert.equal(replanMarker.to, workerName, 'worker-supervisor は宛先がこのワーカーのコメントを配送する');
+
+      const afterReplanRequest = deliver('replan requested by orchestrator');
+      assert.equal(afterReplanRequest.success, true, afterReplanRequest.error);
+      assert.ok(launchArgs[4].argv.includes('model=planning-model'));
+      assert.equal(launchArgs[4].argv.includes('model=implementation-model'), false);
+      assert.ok(launchArgs[4].argv.includes('resume'), 'the plan is rebuilt in the same conversation');
     } finally {
       headlessLaunch.launchAgentHeadless = originalLaunch;
       closedPrGuard._resetListFn();

@@ -264,18 +264,49 @@ test('--plan-revision は実装承認記録を消せなければ投稿しない'
   });
 });
 
-test('--plan-revision はCLIから orchestrator として呼ぶと投稿前に非ゼロ終了する', () => {
+function writeWorkersJson(workspace, workers) {
+  fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, '.gh-maestro', 'workers.json'), JSON.stringify(workers), 'utf8');
+}
+
+function sendPlanRevisionAsOrchestrator(workspace, recipient) {
+  let posted = false;
+  msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+  msgSend._setGhIssueComment(() => {
+    posted = true;
+    return { status: 0, stdout: 'https://github.com/test/repo/issues/9#issuecomment-61\n' };
+  });
+  try {
+    const r = msgSend.main(
+      [recipient, '--plan-revision', '--stdin', '--issue', '9', '--workspace', workspace],
+      { GH_MAESTRO_WORKER: 'orchestrator' }, stdinIO('レビューの指摘で設計を見直す'),
+    );
+    return { ...r, posted };
+  } finally {
+    msgSend._resetGhIssueComment();
+  }
+}
+
+test('orchestrator の --plan-revision は宛先の実装承認記録を消せなければ投稿しない', () => {
   withTempDir(workspace => {
-    const { spawnSync } = require('child_process');
-    const env = { ...process.env };
-    delete env.GH_MAESTRO_WORKER;
-    delete env.GH_MAESTRO_WORKSPACE;
-    const r = spawnSync(process.execPath, [
-      path.join(__dirname, '..', 'scripts', 'msg-send.js'),
-      '--plan-revision', '--body-file', path.join(workspace, 'missing.md'), '--issue', '9', '--workspace', workspace,
-    ], { encoding: 'utf8', env });
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /--plan-revision/);
+    const { implementationApprovalPath } = require('../scripts/shared/implementation-approval');
+    const workerName = 'issue-9-coder';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
+    // 記録の位置をディレクトリにして、削除を必ず失敗させる
+    fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName);
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '記録が残ったまま依頼を投稿すると、計画の立て直しが実装用のモデルで動く');
+  });
+});
+
+test('orchestrator の --plan-revision は coder / senior-coder 以外を宛先にすると投稿しない', () => {
+  withTempDir(workspace => {
+    const workerName = 'issue-9-explorer';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-explorer' } });
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName);
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '計画用のモデルへ戻す仕組みの無い宛先へ、依頼できたように見せてはならない');
   });
 });
 

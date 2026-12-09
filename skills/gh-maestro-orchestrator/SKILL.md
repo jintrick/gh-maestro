@@ -306,6 +306,13 @@ coder・senior-coder・explorer・diagnosticianは起動可否を人間に尋ね
 coder / senior-coder には計画中と実装中で異なるモデルを割り当てられる。`agents.<id>.planExtraArgs` が設定されていれば、計画報告までの初回起動と差し戻し再開に限り、その定義自身の `extraArgs` 部分を置き換える。`extends` で受け継いだ引数は残る。未設定ならその定義の `extraArgs` を使う。設定値が文字列配列でない場合は警告して `extraArgs` に戻し、config.json は変更しない。workspace config からこの起動引数を上書きできない。書き方は `config.js --help` を参照する。
 
 工程6で計画を承認すると、`set-response-contract.js` が応答契約とは別の per-worker 記録へ承認状態を保存する。保存が失敗したときは承認指示を送らない。worker-supervisor.js はその記録を読み、承認後の実装・レビュー修正の再開には `extraArgs` を使う。契約ファイルが消費された後も承認状態は残る。実装担当が計画修正の依頼（`msg-send.js --plan-revision`）を送ると記録が消え、計画用の引数で再開して計画を直す。修正版の計画は工程5で評価する。初回起動時に計画状態の記録が無い旧ワーカーは `extraArgs` を使う。工程6の操作は `stage-6-implementation-start.md` に従う。
+
+承認後に orchestrator が計画を立て直させるときも、通常の `msg-send.js` ではなく `msg-send.js --plan-revision` で依頼する。通常のメッセージで送ると、コーダーは実装用の引数で再開し、実装用のモデルが計画を書いてしまう。`--plan-revision` を付けると、宛先の承認記録を消してから宛先へ送り、宛先は計画用の引数で再開する。宛先が coder / senior-coder でないとき、記録を消せないときは送らずに失敗する。失敗したら依頼は届いていない。通常のメッセージで代わりに送らず、エラーを人間に示す。使う場面は次のとおり。
+- 人間が計画の立て直しや修正計画を求めたとき
+- 工程7のトリアージで、指摘への対応が承認済みの計画の前提の誤りを正すこと、または計画に無い外から見える動き・ファイル・関数の引数や戻り値を決めることを伴うとき（実装担当が自分で計画修正の依頼を送る基準と同じ。triage.md「コーダーに計画の立て直しを依頼」）
+- 承認後・PR作成前に、要件の変更などで承認済みの計画が使えなくなったとき（stage-6-implementation-start.md）
+
+計画の範囲内の修正依頼（レビュー指摘の局所的な修正など）は、これまでどおり通常の `msg-send.js` で送り、実装用の引数で再開する。立て直した計画は `PLAN_REPORTED` で届き、工程5で評価し、工程6で `set-response-contract.js` により承認し直す。
 理由と経緯: docs/adr/0069-plan-revision-returns-to-planning-model.md
 
 #### アンカーIssueと起動
