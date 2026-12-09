@@ -77,7 +77,12 @@ const {
 } = require('./shared/worker-report-check');
 const { atomicWriteJson } = require('./shared/atomic-write');
 const { readContract, clearContract } = require('./shared/response-contract');
-const { readImplementationApproval, removeImplementationApproval } = require('./shared/implementation-approval');
+const {
+  readImplementationApproval,
+  removeImplementationApproval,
+  writeImplementationApproval,
+  implementationApprovalPath,
+} = require('./shared/implementation-approval');
 const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { ARTIFACTS, legacyWorkerOwner, recordPath, recordRoot } = require('./shared/record-paths');
@@ -427,6 +432,26 @@ function loadWorkers(workspace) {
 // 休止するのを待って次のスキャンサイクルでresumeする。
 
 /**
+ * 計画修正の依頼を届けられなかったとき、配送の前に消した承認記録を元の内容で書き戻す。
+ * 書き戻せなければ orchestrator に1回知らせる。通知の失敗は配送の結果を変えない。
+ */
+function restoreApprovalAfterFailedPlanRevision({ workspace, workerName, issue, approval }) {
+  try {
+    writeImplementationApproval(workspace, workerName, { approvedAt: approval.approvedAt });
+    return;
+  } catch (error) {
+    const recordPath = implementationApprovalPath(workspace, workerName);
+    const body = `⚠️ ワーカー "${workerName}" へ計画修正の依頼を届けられず、配送の前に消した実装承認記録も書き戻せませんでした（記録ファイル: ${recordPath}、エラー: ${error.message}）。依頼は再試行されますが、記録が失われたため、このワーカーの次の再開は承認前と同じ計画用の引数になります。承認済みのまま実装を続けさせるなら、工程6の set-response-contract.js で承認を記録し直してください。`;
+    const notifyIssue = issue || (/^issue-(\d+)-/.exec(workerName)?.[1] || null);
+    try {
+      _notifyOrchestrator({ workspace, issue: notifyIssue, body });
+    } catch {
+      // 通知の失敗は配送の結果を変えない（配送は resume-failed として再試行される）
+    }
+  }
+}
+
+/**
  * 休止中（プロセス非生存）のセッション再開系ワーカーを resume() で復帰させ、メッセージを配送する。
  *
  * 全エージェントがセッション再開方式のため、configが解決できれば必ず resume を試みる。
@@ -563,8 +588,12 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
 
   // 承認記録を消せないまま計画用の引数で再開すると、次の再開（承認前の追加指示など）が
   // 実装用の引数に戻ってしまう。消せなければ起動せず、配送失敗として再試行に乗せる。
+  // 消す前に内容を読んでおき、起動・生存確認・workers.json 更新のどれかに失敗したら
+  // 書き戻す（届かなかった依頼で承認記録だけが失われないようにする）。
+  let approvalBeforePlanRevision = null;
   if (isPlanRevisionDelivery) {
     try {
+      approvalBeforePlanRevision = readImplementationApproval(workspace, workerName);
       removeImplementationApproval(workspace, workerName);
     } catch (error) {
       return {
@@ -574,6 +603,14 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       };
     }
   }
+  const failDelivery = (error) => {
+    if (approvalBeforePlanRevision) {
+      restoreApprovalAfterFailedPlanRevision({
+        workspace, workerName, issue, approval: approvalBeforePlanRevision,
+      });
+    }
+    return { success: false, method: 'resume-failed', error };
+  };
 
   let launched;
   try {
@@ -602,7 +639,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       },
     });
   } catch (e) {
-    return { success: false, method: 'resume-failed', error: `プロセス起動失敗: ${e.message}` };
+    return failDelivery(`プロセス起動失敗: ${e.message}`);
   }
 
   // spawn が pid を返したことは、起動先プロセスが生存し続けていることを保証しない
@@ -610,11 +647,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   // 放置された）。短い猶予を置いてから生存確認する。
   _sleep(RESUME_LIVENESS_GRACE_MS);
   if (_parentLiveness.observe(launched.processRef) !== 'alive') {
-    return {
-      success: false,
-      method: 'resume-failed',
-      error: `resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`,
-    };
+    return failDelivery(`resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`);
   }
 
   // 登録（workers.json）と開始の記録に同じ時刻を使う。別々に採ると数ミリ秒ずれ、
@@ -624,13 +657,13 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
     const updated = updateWorkerProcess(workspace, workerName, { ...launched, startedAt: resumedAt });
     if (!updated) {
       // updateWorkerProcess の false はエントリ不在のみ（破損は throw でここに来ない）。
-      return { success: false, method: 'resume-failed', error: `workers.json に worker "${workerName}" のエントリがありません` };
+      return failDelivery(`workers.json に worker "${workerName}" のエントリがありません`);
     }
   } catch (e) {
     // レジストリ破損・読み取り不能（readWorkersRaw の throw）。「エントリ不在」とは区別して
     // 報告しないと、破損が「ワーカーが見つからない」に化けて診断を誤誘導する（Issue #275
     // 項目1）。resume-failed としてバックオフに乗せる。
-    return { success: false, method: 'resume-failed', error: `workers.json の読み取り・解析に失敗しました: ${e.message}` };
+    return failDelivery(`workers.json の読み取り・解析に失敗しました: ${e.message}`);
   }
 
   // 配送試行が生存確認まで成功した確定的な終着点 → 契約を消費する。

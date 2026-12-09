@@ -279,17 +279,28 @@ test('--plan-revision は投稿に失敗しても宛先の実装承認記録を�
   });
 });
 
-test('--plan-revision を別 Issue へ投稿しても宛先の実装承認記録を残す', () => {
+test('orchestrator の --plan-revision は宛先ワーカーの Issue と違う Issue へは投稿しない', () => {
   withTempDir(workspace => {
     const { writeImplementationApproval, readImplementationApproval } = require('../scripts/shared/implementation-approval');
     const workerName = 'issue-9-coder';
     writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
     writeImplementationApproval(workspace, workerName);
-    // worker-supervisor はワーカーの Issue だけを走査するため、Issue 999 への投稿は配送されない
+    // worker-supervisor はワーカーの Issue だけを走査するため、Issue 999 への依頼は届かない
     const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { issue: '999' });
-    assert.equal(r.code, 0, r.errLines.join('\n'));
-    assert.equal(r.posted, true);
-    assert.ok(readImplementationApproval(workspace, workerName), '配送されない依頼で承認記録を消してはならない');
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '届かない Issue へ依頼を投稿してはならない');
+    assert.match(r.errLines.join('\n'), /#999/);
+    assert.ok(readImplementationApproval(workspace, workerName));
+  });
+});
+
+test('orchestrator の --plan-revision は宛先ワーカーの Issue が未登録なら投稿しない', () => {
+  withTempDir(workspace => {
+    const workerName = 'issue-9-coder';
+    writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', skill: 'gh-maestro-coder' } });
+    const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { issue: '9' });
+    assert.equal(r.code, 1);
+    assert.equal(r.posted, false, '届くか確かめられない依頼を投稿してはならない');
   });
 });
 

@@ -54,8 +54,16 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
     fs.writeFileSync(path.join(meta, 'workers.json'), JSON.stringify(originalWorkers, null, 2), 'utf8');
 
     const launchArgs = [];
+    // 起動の失敗を差し込むための口。worker-supervisor は読み込み時に起動関数を取り込むため、
+    // 差し替えた関数そのものは入れ替えず、この口で失敗させる。
+    let failNextLaunch = null;
     const originalLaunch = headlessLaunch.launchAgentHeadless;
     headlessLaunch.launchAgentHeadless = ({ argv, cwd, logPath }) => {
+      if (failNextLaunch) {
+        const fail = failNextLaunch;
+        failNextLaunch = null;
+        fail();
+      }
       launchArgs.push({ argv: [...argv], cwd, logPath });
       const processRef = processLiveness.captureSelf({ workspace, kind: 'worker', name: workerName });
       return { pid: process.pid, processRef, logPath };
@@ -208,8 +216,55 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
       assert.ok(launchArgs[5].argv.includes('model=planning-model'));
       assert.equal(launchArgs[5].argv.includes('model=implementation-model'), false);
 
-      // 承認記録を消せないときは起動しない（配送失敗として再試行に乗る）。
+      // 起動に失敗したら、配送の前に消した承認記録を元の内容で書き戻す（依頼は再試行される）。
       const { implementationApprovalPath } = require('../scripts/shared/implementation-approval');
+      const approvalForFailures = setResponseContract([
+        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
+        '--workspace', workspace,
+      ], {
+        prepareScriptGuidanceFn: () => '',
+        recordCycleEventFn: () => ({ ok: true }),
+      });
+      assert.equal(approvalForFailures.code, 0, approvalForFailures.errLines.join('\n'));
+      clearContract(workspace, workerName);
+      const approvalBeforeFailedLaunch = readImplementationApproval(workspace, workerName);
+      assert.ok(approvalBeforeFailedLaunch);
+      const launchesBeforeFailedLaunch = launchArgs.length;
+      failNextLaunch = () => { throw new Error('spawn failed in test'); };
+      const failedLaunch = deliver(orchestratorBodies[0]);
+      assert.equal(launchArgs.length, launchesBeforeFailedLaunch);
+      assert.equal(failedLaunch.success, false);
+      assert.equal(failedLaunch.method, 'resume-failed');
+      assert.deepEqual(
+        readImplementationApproval(workspace, workerName),
+        approvalBeforeFailedLaunch,
+        '届かなかった依頼で承認記録を失ってはならない',
+      );
+
+      // 書き戻しにも失敗したら、resume-failed のまま orchestrator に1回知らせる。
+      const notifications = [];
+      supervisor._setNotifyOrchestrator((params) => {
+        notifications.push(params);
+        return { status: 0, stdout: '', stderr: '' };
+      });
+      failNextLaunch = () => {
+        // 記録の位置をディレクトリにして、書き戻しを必ず失敗させる
+        fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
+        throw new Error('spawn failed in test');
+      };
+      let failedRestore;
+      try {
+        failedRestore = deliver(orchestratorBodies[0]);
+      } finally {
+        supervisor._setNotifyOrchestrator(supervisor._notifyOrchestrator);
+      }
+      assert.equal(failedRestore.success, false);
+      assert.equal(failedRestore.method, 'resume-failed');
+      assert.equal(notifications.length, 1, '承認記録を失ったことを orchestrator に知らせる');
+      assert.ok(notifications[0].body.includes(workerName));
+      assert.ok(notifications[0].body.includes(implementationApprovalPath(workspace, workerName)));
+
+      // 承認記録を消せないときは起動しない（配送失敗として再試行に乗る）。
       fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
       const launchesBeforeFailure = launchArgs.length;
       const removalFailure = deliver(orchestratorBodies[0]);

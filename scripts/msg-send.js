@@ -104,13 +104,15 @@ Options:
   --execution-id <id>  実行記録と紐付けるID。投稿成功時だけ completed として記録する。
   --plan-comment-id <id> 計画URL報告用（ワーカー専用）。msg-pollは通常のNEW_MESSAGEではなくPLAN_REPORTEDとして通知する。
   --plan-revision      計画修正の依頼用。マーカーに kind: plan-revision を付けて投稿する（実装承認記録には触らない）。
-                        worker-supervisor がこの依頼を配送するとき、受け取ったワーカーの承認記録を消し、
+                        worker-supervisor がこの依頼を配送するとき、起動の前に受け取ったワーカーの承認記録を消し、
                         計画用の引数（agents.<id>.planExtraArgs。未設定なら extraArgs）で再開する。
-                        記録を消せなければ配送せず、配送失敗として再試行に乗せる。
+                        記録を消せなければ起動せず、配送失敗として再試行に乗せる。起動・生存確認・workers.json
+                        更新に失敗したときは記録を元の内容で書き戻して再試行に乗せ、書き戻せなければ orchestrator に知らせる。
                         --raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
                         ・ワーカー（coder / senior-coder）が使うと、依頼は自分自身へ配送される。orchestratorへは通知しない。
                         ・orchestrator が使うと、宛先へ配送される。宛先は workers.json に登録された coder / senior-coder
                           に限る（それ以外・未登録・workers.json が無い／読めない／壊れているときは投稿しない）。
+                          投稿先の Issue が宛先ワーカーの workers.json の Issue と一致しないとき、確かめられないときも投稿しない。
   --abnormal-exit      worker-exit-hook専用。非ゼロ終了通知をkind付きマーカーで識別できるようにする。
   --abnormal-exit-generation <ISO> Review Manager異常終了通知に起動世代を記録する（worker-exit-hook専用）。
 
@@ -295,28 +297,45 @@ const PLAN_REVISION_TARGET_SKILLS = new Set(['gh-maestro-coder', 'gh-maestro-sen
 
 /**
  * orchestrator が計画の立て直しを依頼できる宛先かを確かめる。
- * @returns {string|null} 依頼できない理由。依頼できるときは null
+ * @returns {{ error: string|null, entry: object|null }} error は依頼できない理由（依頼できるときは null）。
+ *   entry は依頼できるときの宛先の正規化済み workers.json エントリ。
  */
 function checkPlanRevisionRecipient(workspace, recipient) {
+  const fail = (error) => ({ error, entry: null });
   if (!recipient || recipient === 'orchestrator') {
-    return '宛先に coder / senior-coder のワーカーを指定してください。';
+    return fail('宛先に coder / senior-coder のワーカーを指定してください。');
   }
   let workers;
   let entry;
   try {
     workers = readWorkersRaw(workspace);
     if (workers === null) {
-      return 'workers.json がありません。宛先が coder / senior-coder か確かめられません。';
+      return fail('workers.json がありません。宛先が coder / senior-coder か確かめられません。');
     }
     if (!Object.prototype.hasOwnProperty.call(workers, recipient)) {
-      return `workers.json に "${recipient}" が登録されていません。`;
+      return fail(`workers.json に "${recipient}" が登録されていません。`);
     }
     entry = normalizeWorkerEntry(workers[recipient]);
   } catch (e) {
-    return `workers.json から宛先を確かめられません: ${e.message}`;
+    return fail(`workers.json から宛先を確かめられません: ${e.message}`);
   }
   if (!PLAN_REVISION_TARGET_SKILLS.has(entry.skill)) {
-    return `"${recipient}" の役割（${entry.skill ?? '未記録'}）は coder / senior-coder ではありません。`;
+    return fail(`"${recipient}" の役割（${entry.skill ?? '未記録'}）は coder / senior-coder ではありません。`);
+  }
+  return { error: null, entry };
+}
+
+/**
+ * 計画の立て直しの依頼を投稿する Issue が、宛先ワーカーの Issue と一致するかを確かめる。
+ * worker-supervisor はワーカーの Issue だけを走査するため、別の Issue への依頼は届かない。
+ * @returns {string|null} 投稿できない理由。投稿できるときは null
+ */
+function checkPlanRevisionIssue(recipient, entry, issue) {
+  if (!Number.isSafeInteger(entry.issue) || entry.issue <= 0) {
+    return `"${recipient}" の Issue が workers.json に登録されていないため、投稿先の Issue と一致するか確かめられません。`;
+  }
+  if (Number(issue) !== entry.issue) {
+    return `投稿先の Issue #${issue} は、"${recipient}" が workers.json に登録された Issue #${entry.issue} と一致しません。`;
   }
   return null;
 }
@@ -476,12 +495,14 @@ function main(argsOverride, envOverride, ioOverride) {
   // 承認記録を消して計画用のモデルへ戻す仕組みは coder / senior-coder にしか無い。
   // 他の役割や未登録の宛先へ送ると、効果が無いのに依頼できたように見えるため止める。
   // workers.json が無い・読めないときも宛先を確かめられないので止める（フェイルクローズ）。
+  let planRevisionEntry = null;
   if (planRevision && !isWorker) {
-    const targetError = checkPlanRevisionRecipient(workspace, recipient);
-    if (targetError) {
-      writeErr(`msg-send: 計画の立て直しを依頼できません。${targetError}`);
+    const target = checkPlanRevisionRecipient(workspace, recipient);
+    if (target.error) {
+      writeErr(`msg-send: 計画の立て直しを依頼できません。${target.error}`);
       return { code: 1, lines: out, errLines: err };
     }
+    planRevisionEntry = target.entry;
   }
 
   if (extraPositionals.length > 0) {
@@ -574,6 +595,14 @@ function main(argsOverride, envOverride, ioOverride) {
   if (!issue) {
     writeErr('msg-send: Issue番号を解決できません。--issue で指定するか、ISSUE 環境変数を設定してください。');
     return { code: 1, lines: out, errLines: err };
+  }
+
+  if (planRevisionEntry) {
+    const issueError = checkPlanRevisionIssue(recipient, planRevisionEntry, issue);
+    if (issueError) {
+      writeErr(`msg-send: 計画の立て直しを依頼できません。${issueError}`);
+      return { code: 1, lines: out, errLines: err };
+    }
   }
 
   // ── リポジトリ解決 ──────────────────────────────────────────────────────
