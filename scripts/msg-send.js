@@ -35,7 +35,6 @@ const { normalizeWorkerEntry } = require('./shared/worker-entry');
 const { isWorkerAlive } = require('./shared/worker-liveness');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { getReportStatusSinceStart } = require('./shared/worker-report-check');
-const { removeImplementationApproval } = require('./shared/implementation-approval');
 const { main: writeDraftMain } = require('./write-draft');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { isWorkerIdentity } = require('./shared/resident-force-guard');
@@ -104,14 +103,14 @@ Options:
   --raw                 メッセージ用のマーカー・引用ヘッダーを付けず、本文をそのまま Issue コメントに投稿する。
   --execution-id <id>  実行記録と紐付けるID。投稿成功時だけ completed として記録する。
   --plan-comment-id <id> 計画URL報告用（ワーカー専用）。msg-pollは通常のNEW_MESSAGEではなくPLAN_REPORTEDとして通知する。
-  --plan-revision      計画修正の依頼用。実装承認記録を消してから投稿し、受け取ったワーカーは計画用のモデル
-                        （agents.<id>.planExtraArgs）で再開する。承認記録を消せなければ投稿しない。
+  --plan-revision      計画修正の依頼用。マーカーに kind: plan-revision を付けて投稿する（実装承認記録には触らない）。
+                        worker-supervisor がこの依頼を配送するとき、受け取ったワーカーの承認記録を消し、
+                        計画用の引数（agents.<id>.planExtraArgs。未設定なら extraArgs）で再開する。
+                        記録を消せなければ配送せず、配送失敗として再試行に乗せる。
                         --raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
-                        ・ワーカー（coder / senior-coder）が使うと、自分の承認記録を消し、依頼は自分自身へ配送される。
-                          orchestratorへは通知しない。
-                        ・orchestrator が使うと、宛先ワーカーの承認記録を消してから宛先へ送る。宛先は workers.json に
-                          登録された coder / senior-coder に限る（それ以外・未登録・workers.json が無い／読めない
-                          ／壊れているときは投稿しない）。
+                        ・ワーカー（coder / senior-coder）が使うと、依頼は自分自身へ配送される。orchestratorへは通知しない。
+                        ・orchestrator が使うと、宛先へ配送される。宛先は workers.json に登録された coder / senior-coder
+                          に限る（それ以外・未登録・workers.json が無い／読めない／壊れているときは投稿しない）。
   --abnormal-exit      worker-exit-hook専用。非ゼロ終了通知をkind付きマーカーで識別できるようにする。
   --abnormal-exit-generation <ISO> Review Manager異常終了通知に起動世代を記録する（worker-exit-hook専用）。
 
@@ -644,19 +643,6 @@ function main(argsOverride, envOverride, ioOverride) {
       }
     } catch (e) {
       writeErr(`msg-send: 実行記録を読み込めません: ${e.message}`);
-      return { code: 1, lines: out, errLines: err };
-    }
-  }
-
-  // ── 計画修正の依頼: 承認記録を先に消す ────────────────────────────────────
-  // 投稿だけが残って記録が消えないと、計画の修正を実装用のモデルで行ってしまう。
-  // 消せなければ投稿しない（フェイルクローズ）。消す対象は、ワーカーが送るときは自分、
-  // orchestrator が送るときは宛先のワーカーである。
-  if (planRevision) {
-    try {
-      removeImplementationApproval(workspace, isWorker ? workerIdentity : recipient);
-    } catch (e) {
-      writeErr(`msg-send: 計画修正の依頼を送れません。${e.message}`);
       return { code: 1, lines: out, errLines: err };
     }
   }

@@ -77,7 +77,7 @@ const {
 } = require('./shared/worker-report-check');
 const { atomicWriteJson } = require('./shared/atomic-write');
 const { readContract, clearContract } = require('./shared/response-contract');
-const { readImplementationApproval } = require('./shared/implementation-approval');
+const { readImplementationApproval, removeImplementationApproval } = require('./shared/implementation-approval');
 const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { ARTIFACTS, legacyWorkerOwner, recordPath, recordRoot } = require('./shared/record-paths');
@@ -437,6 +437,7 @@ function loadWorkers(workspace) {
  * @param {string} params.workerName
  * @param {string|null} params.agentId
  * @param {'planning'|null} [params.modelPhase] - workers.json に初回起動時に記録された計画状態。
+ *   計画修正の依頼（kind: plan-revision）の配送はこの値に依存せず計画用の引数で再開する。
  * @param {object} params.message    - { from, body }
  * @param {string} params.workspace
  * @param {string} params.homedir
@@ -461,7 +462,14 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
 
   let launchAgentConfig = agentConfig;
   const isCoderRole = skill === 'gh-maestro-coder' || skill === 'gh-maestro-senior-coder';
-  if (isCoderRole && modelPhase === 'planning') {
+  // 計画修正の依頼（msg-send.js --plan-revision。ワーカー自身または orchestrator が送る）を
+  // 配送するときは、承認記録の有無や modelPhase によらず計画用の引数で再開し、起動の直前に
+  // 承認記録を消す。記録を消すのを送信側でなく配送側にしているのは、投稿の失敗や別 Issue への
+  // 投稿で、依頼が届かないまま記録だけが消えることを防ぐため。
+  const isPlanRevisionDelivery = isCoderRole && parseMarker(message.body || '')?.kind === 'plan-revision';
+  if (isPlanRevisionDelivery) {
+    launchAgentConfig = selectAgentConfigForModelPhase(agentConfig, 'planning');
+  } else if (isCoderRole && modelPhase === 'planning') {
     let approval;
     try {
       approval = readImplementationApproval(workspace, workerName);
@@ -551,6 +559,20 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   let contractArg = '';
   if (contract && contract.type === 'artifact-or-message') {
     contractArg = JSON.stringify({ ...contract, sinceTimestamp });
+  }
+
+  // 承認記録を消せないまま計画用の引数で再開すると、次の再開（承認前の追加指示など）が
+  // 実装用の引数に戻ってしまう。消せなければ起動せず、配送失敗として再試行に乗せる。
+  if (isPlanRevisionDelivery) {
+    try {
+      removeImplementationApproval(workspace, workerName);
+    } catch (error) {
+      return {
+        success: false,
+        method: 'resume-failed',
+        error: `計画修正の依頼を配送できません。${error.message}`,
+      };
+    }
   }
 
   let launched;
@@ -1762,7 +1784,7 @@ function main(argsOverride, opts = {}) {
         // このワーカー宛てか。計画修正の依頼（msg-send.js --plan-revision）は2通りある。
         // ワーカー自身が送ったものは orchestrator 宛ての報告として投稿されるが、送ったワーカー
         // 自身へ配送する。orchestrator が送ったものは宛先がこのワーカーなので通常の判定で配送する。
-        // どちらも承認記録は送信時に消えているため、計画用のモデルで再開する。
+        // どちらも配送時（tryResumeAndDeliver）に承認記録を消し、計画用のモデルで再開する。
         const meta = parseMarker(c.body);
         if (!meta) continue;
         const isOwnPlanRevision = meta.kind === 'plan-revision' && meta.from === workerName;
