@@ -241,6 +241,44 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
         '届かなかった依頼で承認記録を失ってはならない',
       );
 
+      // 起動後に workers.json の更新だけが失敗したときは、ワーカーは計画用のモデルで動いているので
+      // 承認記録を書き戻さない（書き戻すと、その後の差し戻しが実装用のモデルで届く）。
+      const workersJsonPath = path.join(meta, 'workers.json');
+      const workersJsonBeforeUpdateFailure = fs.readFileSync(workersJsonPath, 'utf8');
+      const launchesBeforeUpdateFailure = launchArgs.length;
+      failNextLaunch = () => {
+        // 起動は成功させ、その後の workers.json 更新でエントリが見つからないようにする
+        const workers = JSON.parse(workersJsonBeforeUpdateFailure);
+        delete workers[workerName];
+        fs.writeFileSync(workersJsonPath, JSON.stringify(workers, null, 2), 'utf8');
+      };
+      let updateFailure;
+      try {
+        updateFailure = deliver(orchestratorBodies[0]);
+      } finally {
+        fs.writeFileSync(workersJsonPath, workersJsonBeforeUpdateFailure, 'utf8');
+      }
+      assert.equal(updateFailure.success, false);
+      assert.equal(updateFailure.method, 'resume-failed');
+      assert.equal(launchArgs.length, launchesBeforeUpdateFailure + 1);
+      assert.ok(launchArgs[launchArgs.length - 1].argv.includes('model=planning-model'));
+      assert.equal(
+        readImplementationApproval(workspace, workerName),
+        null,
+        '計画用のモデルで動いているワーカーの承認記録を書き戻してはならない',
+      );
+
+      // 書き戻しの失敗を確かめるため、承認記録を作り直す。
+      const approvalForRestoreFailure = setResponseContract([
+        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
+        '--workspace', workspace,
+      ], {
+        prepareScriptGuidanceFn: () => '',
+        recordCycleEventFn: () => ({ ok: true }),
+      });
+      assert.equal(approvalForRestoreFailure.code, 0, approvalForRestoreFailure.errLines.join('\n'));
+      clearContract(workspace, workerName);
+
       // 書き戻しにも失敗したら、resume-failed のまま orchestrator に1回知らせる。
       const notifications = [];
       supervisor._setNotifyOrchestrator((params) => {

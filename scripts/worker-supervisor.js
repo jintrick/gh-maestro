@@ -603,7 +603,10 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       };
     }
   }
-  const failDelivery = (error) => {
+  // 書き戻すのは、ワーカーが計画用の引数で動いていない（起動の例外・起動後の生存確認の失敗）
+  // ときに限る。起動後に workers.json の更新だけが失敗したときは、ワーカーは既に計画用の
+  // モデルで動いているので書き戻さない（書き戻すと、その後の差し戻しが実装用のモデルで届く）。
+  const failDeliveryBeforeWorkerRuns = (error) => {
     if (approvalBeforePlanRevision) {
       restoreApprovalAfterFailedPlanRevision({
         workspace, workerName, issue, approval: approvalBeforePlanRevision,
@@ -639,7 +642,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       },
     });
   } catch (e) {
-    return failDelivery(`プロセス起動失敗: ${e.message}`);
+    return failDeliveryBeforeWorkerRuns(`プロセス起動失敗: ${e.message}`);
   }
 
   // spawn が pid を返したことは、起動先プロセスが生存し続けていることを保証しない
@@ -647,7 +650,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   // 放置された）。短い猶予を置いてから生存確認する。
   _sleep(RESUME_LIVENESS_GRACE_MS);
   if (_parentLiveness.observe(launched.processRef) !== 'alive') {
-    return failDelivery(`resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`);
+    return failDeliveryBeforeWorkerRuns(`resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`);
   }
 
   // 登録（workers.json）と開始の記録に同じ時刻を使う。別々に採ると数ミリ秒ずれ、
@@ -657,13 +660,13 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
     const updated = updateWorkerProcess(workspace, workerName, { ...launched, startedAt: resumedAt });
     if (!updated) {
       // updateWorkerProcess の false はエントリ不在のみ（破損は throw でここに来ない）。
-      return failDelivery(`workers.json に worker "${workerName}" のエントリがありません`);
+      return { success: false, method: 'resume-failed', error: `workers.json に worker "${workerName}" のエントリがありません` };
     }
   } catch (e) {
     // レジストリ破損・読み取り不能（readWorkersRaw の throw）。「エントリ不在」とは区別して
     // 報告しないと、破損が「ワーカーが見つからない」に化けて診断を誤誘導する（Issue #275
     // 項目1）。resume-failed としてバックオフに乗せる。
-    return failDelivery(`workers.json の読み取り・解析に失敗しました: ${e.message}`);
+    return { success: false, method: 'resume-failed', error: `workers.json の読み取り・解析に失敗しました: ${e.message}` };
   }
 
   // 配送試行が生存確認まで成功した確定的な終着点 → 契約を消費する。

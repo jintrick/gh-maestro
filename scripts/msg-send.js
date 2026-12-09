@@ -106,8 +106,9 @@ Options:
   --plan-revision      計画修正の依頼用。マーカーに kind: plan-revision を付けて投稿する（実装承認記録には触らない）。
                         worker-supervisor がこの依頼を配送するとき、起動の前に受け取ったワーカーの承認記録を消し、
                         計画用の引数（agents.<id>.planExtraArgs。未設定なら extraArgs）で再開する。
-                        記録を消せなければ起動せず、配送失敗として再試行に乗せる。起動・生存確認・workers.json
-                        更新に失敗したときは記録を元の内容で書き戻して再試行に乗せ、書き戻せなければ orchestrator に知らせる。
+                        記録を消せなければ起動せず、配送失敗として再試行に乗せる。起動または起動後の生存確認に
+                        失敗したときは記録を元の内容で書き戻して再試行に乗せ、書き戻せなければ orchestrator に知らせる。
+                        起動後に workers.json の更新だけが失敗したときは、ワーカーは計画用の引数で動いているので書き戻さない。
                         --raw / --plan-comment-id / --abnormal-exit と同時に指定できない。
                         ・ワーカー（coder / senior-coder）が使うと、依頼は自分自身へ配送される。orchestratorへは通知しない。
                         ・orchestrator が使うと、宛先へ配送される。宛先は workers.json に登録された coder / senior-coder
