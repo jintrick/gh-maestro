@@ -3,14 +3,13 @@
 const { installLivenessTestAdapter } = require('./helpers/process-liveness-test-double');
 installLivenessTestAdapter();
 
-const { test, describe } = require('node:test');
+const { test, describe, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
 const watch = require('../scripts/assistant-watch');
-const { spawnSync } = require('../scripts/shared/child-process');
 const { reviewArtifactPath } = require('../scripts/shared/review-manager-paths');
 
 function withTempDir(fn) {
@@ -56,6 +55,15 @@ function stubOk(overrides = {}) {
     if (k === 'ghPrView') watch._setGhPrView(v);
   });
 }
+
+// 各テストを同じ基準状態から始める。先行テストの writeState 失敗注入や通知の差し替えを
+// 持ち越さない（Issue #844）。通知の実プロセス（msg-send.js）は起動しない。
+function resetWatchMocks() {
+  stubOk();
+  watch._setNotifyOrchestrator(watch._notifyOrchestrator);
+  watch._setNotifySpawn(() => ({ status: 0, stdout: '', stderr: '' }));
+}
+beforeEach(resetWatchMocks);
 
 function commentEntry({ id, from, to = 'orchestrator', body }) {
   const marker = JSON.stringify({ v: 1, to, from });
@@ -264,10 +272,8 @@ describe('main: writeState失敗耐性', () => {
   test('_notifyOrchestrator が msg-send.js に宛先(orchestrator)を含む実引数を渡す（連続失敗警告）', async () => {
     await withTempDir(async (workspace) => {
       stubOk();
-      // 先行テスト（writeState失敗耐性）が _setNotifyOrchestrator を丸ごと差し替えたまま
-      // 残すと、実関数経由の引数検証が素通しするため、実装を復元してから spawn だけを
-      // 記録モックに差し替える。
-      watch._setNotifyOrchestrator(watch._notifyOrchestrator);
+      // 各テストの前に実装の _notifyOrchestrator へ戻っている（resetWatchMocks）ため、
+      // spawn だけを記録モックに差し替える。
       const spawnCalls = [];
       watch._setNotifySpawn((cmd, args, opts) => {
         spawnCalls.push({ cmd, args, opts });
@@ -287,9 +293,6 @@ describe('main: writeState失敗耐性', () => {
       assert.equal(args[args.indexOf('--issue') + 1], '5');
       assert.equal(args[args.indexOf('--workspace') + 1], workspace);
       assert.ok(opts.input.includes('連続で失敗しています'), `stdin 本文に警告が含まれること`);
-      // 先行テストが残していた状態（高レベルで実spawnしないモック）に戻す
-      watch._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
-      watch._setNotifySpawn(spawnSync);
     });
   });
 });

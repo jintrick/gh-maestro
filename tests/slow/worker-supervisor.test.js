@@ -228,6 +228,7 @@ function resetAllMocks() {
 }
 
 resetAllMocks();
+beforeEach(() => resetAllMocks());
 
 // ═══════════════════════════════════════════════════════════════════════════
 // --help / usage
@@ -284,7 +285,6 @@ describe('loadWorkers', () => {
 // 配送は常にresume（プロセスの起動/再開）のみを経路とする。
 
 describe('Delivery', () => {
-  beforeEach(() => resetAllMocks());
 
 
 
@@ -309,7 +309,6 @@ describe('resume配線（休止中のセッション再開系ワーカー）', (
   }
 
   beforeEach(() => {
-    resetAllMocks();
     // resume直後の生存確認は既定で「生きている」とする（個別テストで上書きする）
     setWorkerAlive(() => true);
   });
@@ -363,7 +362,6 @@ describe('shouldRetry', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('runOnce scan and deliver cycle', () => {
-  beforeEach(() => resetAllMocks());
 
 
   // ── 死のスイッチ配線（Issue #301） ─────────────────────────────────────
@@ -399,7 +397,6 @@ describe('runOnce scan and deliver cycle', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Hang detection', () => {
-  beforeEach(() => resetAllMocks());
 
 
 
@@ -431,7 +428,6 @@ describe('Hang detection', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Stale report detection（居座り検知）', () => {
-  beforeEach(() => resetAllMocks());
 
   const START_TIME = '2026-07-25T00:00:00.000Z';
 
@@ -476,7 +472,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     };
   }
 
-  beforeEach(() => resetAllMocks());
 
 
 
@@ -494,7 +489,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Reliability: restart continuity', () => {
-  beforeEach(() => resetAllMocks());
 
 
 });
@@ -504,7 +498,6 @@ describe('Reliability: restart continuity', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Duplicate delivery prevention', () => {
-  beforeEach(() => resetAllMocks());
 
 });
 
