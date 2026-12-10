@@ -31,6 +31,7 @@ const { linkNodeModules } = require('./shared/link-node-modules');
 const { normalizeWorkerEntry } = require('./shared/worker-entry');
 const { buildWorkerEnv } = require('./shared/worker-env');
 const { buildAgentCommandArgs, selectAgentConfigForModelPhase } = require('./shared/agent-launch');
+const { writeModelPhase, modelPhasePath } = require('./shared/model-phase');
 const { checkAgentExists } = require('./shared/agent-exec');
 const { launchAgentHeadless } = require('./shared/headless-launch');
 const { buildNormalWorkerLaunchSpec } = require('./shared/worker-factory');
@@ -1078,6 +1079,19 @@ try {
   fail(`エージェント "${agentConfig.id}" の起動引数を組み立てられません: ${e.message}`);
 }
 
+// --- 計画中の記録（coder / senior-coder のみ） ---
+// 再開時のモデル選択は scripts/shared/model-phase.js の記録だけで決まる。記録が無いまま
+// 起動すると、旧形式のワーカーとして実装用の引数で再開されてしまうため、起動より前に書き、
+// 書けなければ起動しない。同じ workerName の前回の記録が残っていても新しい会話なので上書きする。
+if (usesPlanModel) {
+  try {
+    writeModelPhase(workspace, workerName, 'planning');
+  } catch (e) {
+    rollbackWorktree();
+    fail(`計画中の記録を書き込めません: ${modelPhasePath(workspace, workerName)}: ${e.message}`);
+  }
+}
+
 // --- headless 起動（画面を使わず、標準出力は専用ログファイルへ直接リダイレクト） ---
 // 全エージェントをログインシェル経由にラップする（scripts/shared/headless-launch.js に集約）。
 // これにより PATH 実行ファイル・pwsh 関数・エイリアスのすべてが起動可能になる。
@@ -1146,7 +1160,6 @@ try {
     agentId: agentConfig.id,
     issue,
     skill,
-    ...(usesPlanModel ? { modelPhase: 'planning' } : {}),
     // resume配送（worker-supervisor.js）が GH_MAESTRO_BASE_BRANCH として再注入できるよう、
     // ベースブランチをワーカーレコードに永続化する（Issue #269）。
     baseBranch,

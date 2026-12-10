@@ -12,11 +12,11 @@ installLivenessTestAdapter();
 const processLiveness = require('../scripts/shared/process-liveness');
 const headlessLaunch = require('../scripts/shared/headless-launch');
 const closedPrGuard = require('../scripts/shared/closed-pr-guard');
-const { clearContract, contractPath } = require('../scripts/shared/response-contract');
-const { readImplementationApproval } = require('../scripts/shared/implementation-approval');
+const { clearContract } = require('../scripts/shared/response-contract');
+const { readModelPhase, writeModelPhase, modelPhasePath } = require('../scripts/shared/model-phase');
 const { main: setResponseContract } = require('../scripts/set-response-contract');
 
-test('model phase integration: 計画中の再開・工程6の承認記録・承認後の同一会話再開', () => {
+test('model phase integration: 計画中の再開・工程6の承認・計画修正の依頼の配送・失敗時の記録', () => {
   withTempDir('ghm-model-phase-integration-', workspace => {
     const workerName = 'issue-725-senior-coder-model-phase-integration';
     const skill = 'gh-maestro-senior-coder';
@@ -47,7 +47,6 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
         agentId,
         issue: 725,
         skill,
-        modelPhase: 'planning',
       },
     };
     fs.mkdirSync(meta, { recursive: true });
@@ -74,7 +73,7 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
       const supervisor = require('../scripts/worker-supervisor');
       supervisor._setSleep(() => {});
 
-      const deliver = (body, { modelPhase = 'planning' } = {}) => supervisor.tryResumeAndDeliver({
+      const deliver = (body, { modelPhase = null } = {}) => supervisor.tryResumeAndDeliver({
         workerName,
         agentId,
         skill,
@@ -85,46 +84,57 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
         homedir: home,
       });
 
-      const beforeApproval = deliver('plan revision');
+      const approve = () => {
+        const result = setResponseContract([
+          '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
+          '--workspace', workspace,
+        ], {
+          prepareScriptGuidanceFn: () => '',
+          recordCycleEventFn: () => ({ ok: true }),
+        });
+        assert.equal(result.code, 0, result.errLines.join('\n'));
+        // 契約は配送の確定で消費される。消費されても記録は変わらないことを毎回確かめる。
+        clearContract(workspace, workerName);
+      };
+      const lastArgv = () => launchArgs[launchArgs.length - 1].argv;
+      const assertLaunchedWith = (phase, label) => {
+        const other = phase === 'planning' ? 'implementation' : 'planning';
+        assert.ok(lastArgv().includes(`model=${phase}-model`), label);
+        assert.equal(lastArgv().includes(`model=${other}-model`), false, label);
+        assert.ok(lastArgv().includes('resume'), `${label}: 同じ会話を再開する`);
+      };
+
+      // spawn-worker.js は起動前に計画中を記録する（workers.json には modelPhase を書かない）。
+      writeModelPhase(workspace, workerName, 'planning');
+
+      // 承認前の追加指示は計画用のモデルで再開する。
+      const beforeApproval = deliver('計画に追記してください');
       assert.equal(beforeApproval.success, true, beforeApproval.error);
-      assert.ok(launchArgs[0].argv.includes('model=planning-model'));
-      assert.equal(launchArgs[0].argv.includes('model=implementation-model'), false);
+      assertLaunchedWith('planning', '承認前の再開');
       assert.deepEqual(launchArgs[0].argv.slice(1, 5), [
         'exec', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--config',
       ]);
-      assert.ok(launchArgs[0].argv.includes('resume'));
-      assert.ok(launchArgs[0].argv.includes('--last'));
 
+      // 工程6の承認で実装中になる。workers.json は書き換えない。
       const workersBeforeApproval = fs.readFileSync(path.join(meta, 'workers.json'), 'utf8');
-      const approvalResult = setResponseContract([
-        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
-        '--workspace', workspace,
-      ], {
-        prepareScriptGuidanceFn: () => '',
-        recordCycleEventFn: () => ({ ok: true }),
-      });
-      assert.equal(approvalResult.code, 0, approvalResult.errLines.join('\n'));
+      approve();
       assert.equal(fs.readFileSync(path.join(meta, 'workers.json'), 'utf8'), workersBeforeApproval);
-      assert.ok(fs.existsSync(contractPath(workspace, workerName)));
+      assert.equal(readModelPhase(workspace, workerName), 'implementation');
 
-      clearContract(workspace, workerName);
-      assert.ok(readImplementationApproval(workspace, workerName));
-
-      const afterApproval = deliver('implement approved plan');
-      assert.equal(afterApproval.success, true, afterApproval.error);
-      assert.ok(launchArgs[1].argv.includes('model=implementation-model'));
-      assert.equal(launchArgs[1].argv.includes('model=planning-model'), false);
-      assert.ok(launchArgs[1].argv.includes('resume'));
-      assert.ok(launchArgs[1].argv.includes('--last'));
+      // 承認後の普通の指示（実装・レビュー修正）は実装用のモデルで再開する。
+      for (const body of ['implement approved plan', 'fix review findings']) {
+        const result = deliver(body);
+        assert.equal(result.success, true, result.error);
+        assertLaunchedWith('implementation', body);
+      }
       assert.deepEqual(
         launchArgs.map(({ argv }) => argv.slice(argv.indexOf('resume'), argv.indexOf('resume') + 2)),
-        [['resume', '--last'], ['resume', '--last']],
-        'both launches continue the same CLI session rather than starting a new conversation',
+        [['resume', '--last'], ['resume', '--last'], ['resume', '--last']],
+        'every launch continues the same CLI session rather than starting a new conversation',
       );
-      assert.ok(readImplementationApproval(workspace, workerName), 'approval remains after contract cleanup and resume');
+      assert.equal(readModelPhase(workspace, workerName), 'implementation');
 
-      // 実装中に計画に無い判断が要ると分かったら、実装担当が計画修正の依頼を送る。
-      // 依頼を配送すると計画用のモデルで再開して承認記録が消え、もう一度承認されると実装用のモデルに戻る。
+      // 実装担当が計画修正の依頼を送る。記録を変えるのは送信時ではなく配送時。
       const msgSend = require('../scripts/msg-send');
       const postedBodies = [];
       msgSend._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
@@ -144,31 +154,21 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
       } finally {
         msgSend._resetGhIssueComment();
       }
-      assert.ok(readImplementationApproval(workspace, workerName), '記録を消すのは送信時ではなく配送時');
+      assert.equal(readModelPhase(workspace, workerName), 'implementation', '送信しただけでは記録を変えない');
 
       const afterRevisionRequest = deliver(postedBodies[0]);
       assert.equal(afterRevisionRequest.success, true, afterRevisionRequest.error);
-      assert.equal(readImplementationApproval(workspace, workerName), null);
-      assert.ok(launchArgs[2].argv.includes('model=planning-model'));
-      assert.equal(launchArgs[2].argv.includes('model=implementation-model'), false);
-      assert.ok(launchArgs[2].argv.includes('resume'), 'the plan is revised in the same conversation');
+      assertLaunchedWith('planning', '計画修正の依頼の配送');
+      assert.equal(readModelPhase(workspace, workerName), 'planning');
 
-      const reapproval = setResponseContract([
-        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
-        '--workspace', workspace,
-      ], {
-        prepareScriptGuidanceFn: () => '',
-        recordCycleEventFn: () => ({ ok: true }),
-      });
-      assert.equal(reapproval.code, 0, reapproval.errLines.join('\n'));
-      clearContract(workspace, workerName);
-      const afterReapproval = deliver('implement revised plan');
-      assert.equal(afterReapproval.success, true, afterReapproval.error);
-      assert.ok(launchArgs[3].argv.includes('model=implementation-model'));
-      assert.equal(launchArgs[3].argv.includes('model=planning-model'), false);
+      // 計画中に届く差し戻しも計画用のモデル。もう一度承認されると実装用のモデルに戻る。
+      assert.equal(deliver('差し戻し: ここを直して').success, true);
+      assertLaunchedWith('planning', '計画修正中の差し戻し');
+      approve();
+      assert.equal(deliver('implement revised plan').success, true);
+      assertLaunchedWith('implementation', '再承認後の再開');
 
       // 承認後に orchestrator が計画の立て直しを依頼する（人間の依頼・レビューの指摘など）。
-      // 依頼は宛先へ配送され、配送時に宛先の承認記録が消えて計画用のモデルで再開する。
       const { parseMarker } = require('../scripts/msg-poll');
       const orchestratorBodies = [];
       // 宛先は稼働中として登録されているため、送信拒否ガードが報告状況を GitHub へ照会する。
@@ -189,63 +189,45 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
         msgSend._resetGhIssueComment();
       }
       assert.equal(orchestratorBodies.length, 1);
-      assert.ok(readImplementationApproval(workspace, workerName), '記録を消すのは送信時ではなく配送時');
-      const replanMarker = parseMarker(orchestratorBodies[0]);
-      assert.equal(replanMarker.to, workerName, 'worker-supervisor は宛先がこのワーカーのコメントを配送する');
+      assert.equal(readModelPhase(workspace, workerName), 'implementation', '送信しただけでは記録を変えない');
+      assert.equal(parseMarker(orchestratorBodies[0]).to, workerName, 'worker-supervisor は宛先がこのワーカーのコメントを配送する');
+      const replanBody = orchestratorBodies[0];
 
-      const afterReplanRequest = deliver(orchestratorBodies[0]);
+      const afterReplanRequest = deliver(replanBody);
       assert.equal(afterReplanRequest.success, true, afterReplanRequest.error);
-      assert.equal(readImplementationApproval(workspace, workerName), null);
-      assert.ok(launchArgs[4].argv.includes('model=planning-model'));
-      assert.equal(launchArgs[4].argv.includes('model=implementation-model'), false);
-      assert.ok(launchArgs[4].argv.includes('resume'), 'the plan is rebuilt in the same conversation');
+      assertLaunchedWith('planning', 'orchestrator からの計画の立て直し');
+      assert.equal(readModelPhase(workspace, workerName), 'planning');
 
-      // 計画状態の記録（modelPhase）が無い旧形式のワーカーでも、計画修正の依頼は計画用のモデルで再開する。
-      const legacyApproval = setResponseContract([
-        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
-        '--workspace', workspace,
-      ], {
-        prepareScriptGuidanceFn: () => '',
-        recordCycleEventFn: () => ({ ok: true }),
-      });
-      assert.equal(legacyApproval.code, 0, legacyApproval.errLines.join('\n'));
-      clearContract(workspace, workerName);
-      const legacyReplan = deliver(orchestratorBodies[0], { modelPhase: null });
-      assert.equal(legacyReplan.success, true, legacyReplan.error);
-      assert.equal(readImplementationApproval(workspace, workerName), null);
-      assert.ok(launchArgs[5].argv.includes('model=planning-model'));
-      assert.equal(launchArgs[5].argv.includes('model=implementation-model'), false);
+      // 旧形式（Issue #835 以前）の承認済みワーカー: 新しい記録が無く、workers.json の modelPhase が
+      // planning で、旧承認記録がある。普通の指示は実装用、計画修正の依頼は計画用のモデルで再開し、
+      // 依頼の配送で新しい記録が計画中として書かれる。
+      fs.rmSync(modelPhasePath(workspace, workerName));
+      const legacyApprovalFile = path.join(meta, 'records', 'issue', '725', 'workers', workerName, 'implementation-approved.json');
+      fs.writeFileSync(legacyApprovalFile, JSON.stringify({
+        schemaVersion: 1, issue: 725, workerName, approvedAt: '2026-12-01T00:00:00.000Z',
+      }), 'utf8');
+      assert.equal(deliver('legacy: continue implementation', { modelPhase: 'planning' }).success, true);
+      assertLaunchedWith('implementation', '旧形式の承認済みワーカーの普通の指示');
+      assert.equal(deliver(replanBody, { modelPhase: 'planning' }).success, true);
+      assertLaunchedWith('planning', '旧形式の承認済みワーカーへの計画修正の依頼');
+      assert.equal(readModelPhase(workspace, workerName, { legacyWorkersModelPhase: 'planning' }), 'planning');
+      assert.equal(deliver('legacy: 差し戻し', { modelPhase: 'planning' }).success, true);
+      assertLaunchedWith('planning', '旧形式のワーカーも以後は新しい記録で選ぶ');
 
-      // 起動に失敗したら、配送の前に消した承認記録を元の内容で書き戻す（依頼は再試行される）。
-      const { implementationApprovalPath } = require('../scripts/shared/implementation-approval');
-      const approvalForFailures = setResponseContract([
-        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
-        '--workspace', workspace,
-      ], {
-        prepareScriptGuidanceFn: () => '',
-        recordCycleEventFn: () => ({ ok: true }),
-      });
-      assert.equal(approvalForFailures.code, 0, approvalForFailures.errLines.join('\n'));
-      clearContract(workspace, workerName);
-      const approvalBeforeFailedLaunch = readImplementationApproval(workspace, workerName);
-      assert.ok(approvalBeforeFailedLaunch);
+      // (a) 起動に失敗したら記録は変わらない（依頼は再試行される）。
+      approve();
       const launchesBeforeFailedLaunch = launchArgs.length;
       failNextLaunch = () => { throw new Error('spawn failed in test'); };
-      const failedLaunch = deliver(orchestratorBodies[0]);
-      assert.equal(launchArgs.length, launchesBeforeFailedLaunch);
+      const failedLaunch = deliver(replanBody);
       assert.equal(failedLaunch.success, false);
       assert.equal(failedLaunch.method, 'resume-failed');
-      assert.deepEqual(
-        readImplementationApproval(workspace, workerName),
-        approvalBeforeFailedLaunch,
-        '届かなかった依頼で承認記録を失ってはならない',
-      );
+      assert.equal(launchArgs.length, launchesBeforeFailedLaunch);
+      assert.equal(readModelPhase(workspace, workerName), 'implementation', '届かなかった依頼で記録を変えてはならない');
 
-      // 起動後に workers.json の更新だけが失敗したときは、ワーカーは計画用のモデルで動いているので
-      // 承認記録を書き戻さない（書き戻すと、その後の差し戻しが実装用のモデルで届く）。
+      // (b) 起動後に workers.json の更新だけが失敗したときは、ワーカーは計画用のモデルで
+      // 動いているので、記録も計画中になっている。
       const workersJsonPath = path.join(meta, 'workers.json');
       const workersJsonBeforeUpdateFailure = fs.readFileSync(workersJsonPath, 'utf8');
-      const launchesBeforeUpdateFailure = launchArgs.length;
       failNextLaunch = () => {
         // 起動は成功させ、その後の workers.json 更新でエントリが見つからないようにする
         const workers = JSON.parse(workersJsonBeforeUpdateFailure);
@@ -254,61 +236,50 @@ test('model phase integration: 計画中の再開・工程6の承認記録・承
       };
       let updateFailure;
       try {
-        updateFailure = deliver(orchestratorBodies[0]);
+        updateFailure = deliver(replanBody);
       } finally {
         fs.writeFileSync(workersJsonPath, workersJsonBeforeUpdateFailure, 'utf8');
       }
       assert.equal(updateFailure.success, false);
       assert.equal(updateFailure.method, 'resume-failed');
-      assert.equal(launchArgs.length, launchesBeforeUpdateFailure + 1);
-      assert.ok(launchArgs[launchArgs.length - 1].argv.includes('model=planning-model'));
-      assert.equal(
-        readImplementationApproval(workspace, workerName),
-        null,
-        '計画用のモデルで動いているワーカーの承認記録を書き戻してはならない',
-      );
+      assert.equal(launchArgs.length, launchesBeforeFailedLaunch + 1);
+      assertLaunchedWith('planning', 'workers.json 更新失敗時の起動');
+      assert.equal(readModelPhase(workspace, workerName), 'planning', '記録は動いているモデルと一致する');
 
-      // 書き戻しの失敗を確かめるため、承認記録を作り直す。
-      const approvalForRestoreFailure = setResponseContract([
-        '--issue', '725', '--skill', skill, '--type', 'artifact-or-message', '--artifact', 'pr',
-        '--workspace', workspace,
-      ], {
-        prepareScriptGuidanceFn: () => '',
-        recordCycleEventFn: () => ({ ok: true }),
-      });
-      assert.equal(approvalForRestoreFailure.code, 0, approvalForRestoreFailure.errLines.join('\n'));
-      clearContract(workspace, workerName);
-
-      // 書き戻しにも失敗したら、resume-failed のまま orchestrator に1回知らせる。
+      // (c) 起動後に記録を書けなければ、依頼は届いているので配送は成功とし、orchestrator に1回知らせる。
+      approve();
       const notifications = [];
       supervisor._setNotifyOrchestrator((params) => {
         notifications.push(params);
         return { status: 0, stdout: '', stderr: '' };
       });
+      const phaseFile = modelPhasePath(workspace, workerName);
       failNextLaunch = () => {
-        // 記録の位置をディレクトリにして、書き戻しを必ず失敗させる
-        fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
-        throw new Error('spawn failed in test');
+        // 記録を読んだ後・書く前に、記録の位置をディレクトリにして書き込みを必ず失敗させる
+        fs.rmSync(phaseFile);
+        fs.mkdirSync(phaseFile);
       };
-      let failedRestore;
+      let writeFailure;
       try {
-        failedRestore = deliver(orchestratorBodies[0]);
+        writeFailure = deliver(replanBody);
       } finally {
         supervisor._setNotifyOrchestrator(supervisor._notifyOrchestrator);
       }
-      assert.equal(failedRestore.success, false);
-      assert.equal(failedRestore.method, 'resume-failed');
-      assert.equal(notifications.length, 1, '承認記録を失ったことを orchestrator に知らせる');
+      assert.equal(writeFailure.success, true, writeFailure.error);
+      assertLaunchedWith('planning', '記録の書き込み失敗時の起動');
+      assert.equal(notifications.length, 1, '記録と動いているモデルの食い違いを orchestrator に知らせる');
       assert.ok(notifications[0].body.includes(workerName));
-      assert.ok(notifications[0].body.includes(implementationApprovalPath(workspace, workerName)));
+      assert.ok(notifications[0].body.includes(phaseFile));
 
-      // 承認記録を消せないときは起動しない（配送失敗として再試行に乗る）。
-      fs.mkdirSync(implementationApprovalPath(workspace, workerName), { recursive: true });
-      const launchesBeforeFailure = launchArgs.length;
-      const removalFailure = deliver(orchestratorBodies[0]);
-      assert.equal(removalFailure.success, false);
-      assert.equal(removalFailure.method, 'resume-failed');
-      assert.equal(launchArgs.length, launchesBeforeFailure, '記録を残したまま計画用のモデルで再開してはならない');
+      // (d) 記録が壊れていたら、計画修正の依頼でも起動せず、上書きもしない。
+      fs.rmSync(phaseFile, { recursive: true });
+      fs.writeFileSync(phaseFile, '{broken', 'utf8');
+      const launchesBeforeCorrupt = launchArgs.length;
+      const corrupt = deliver(replanBody);
+      assert.equal(corrupt.success, false);
+      assert.equal(corrupt.method, 'resume-failed');
+      assert.equal(launchArgs.length, launchesBeforeCorrupt, '壊れた記録のまま起動してはならない');
+      assert.equal(fs.readFileSync(phaseFile, 'utf8'), '{broken', '壊れた記録を上書きしてはならない');
     } finally {
       headlessLaunch.launchAgentHeadless = originalLaunch;
       closedPrGuard._resetListFn();

@@ -20,7 +20,7 @@ const { canonicalWorkspace } = require('../scripts/shared/storage-layout');
 const workerLiveness = require('../scripts/shared/worker-liveness');
 const runningReviewManagers = require('../scripts/shared/running-review-managers');
 const { recordCycleEvent, readCycleEvents, workerProjection } = require('../scripts/shared/cycle-metrics');
-const { writeImplementationApproval, implementationApprovalPath } = require('../scripts/shared/implementation-approval');
+const { writeModelPhase, modelPhasePath } = require('../scripts/shared/model-phase');
 
 // 起動時刻はテストプロセスについて一度だけ実測し、各main()呼び出しでは再度WMIを起動しない。
 // PIDを誤って渡す回帰は即座に検出する。
@@ -1205,93 +1205,104 @@ describe('resume配線（休止中のセッション再開系ワーカー）', (
     }, null, 2));
   }
 
-  test('tryResumeAndDeliver: planning coder resumes with planExtraArgs while approval is absent', () => {
+  function resumeCoder(workspace, home, workerName, { modelPhase, body = 'continue' } = {}) {
+    return supervisor.tryResumeAndDeliver({
+      workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725', modelPhase,
+      message: { from: 'orchestrator', body }, workspace, homedir: home,
+    });
+  }
+
+  function writeLegacyApproval(workspace, workerName) {
+    const filePath = path.join(workspace, '.gh-maestro', 'records', 'issue', '725', 'workers', workerName, 'implementation-approved.json');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify({
+      schemaVersion: 1, issue: 725, workerName, approvedAt: '2026-10-21T03:04:05.000Z',
+    }), 'utf8');
+  }
+
+  test('tryResumeAndDeliver: 計画中の記録なら、旧形式の承認記録があっても planExtraArgs で再開する', () => {
     withTempDir(workspace => {
       const workerName = 'issue-725-senior-coder-plan-model';
       const home = path.join(workspace, 'home');
-      setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', modelPhase: 'planning' });
+      setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder' });
       setupModelConfig(home);
+      writeLegacyApproval(workspace, workerName);
+      writeModelPhase(workspace, workerName, 'planning');
 
-      const result = supervisor.tryResumeAndDeliver({
-        workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725', modelPhase: 'planning',
-        message: { from: 'orchestrator', body: 'revise plan' }, workspace, homedir: home,
-      });
-      assert.equal(result.success, true);
+      const result = resumeCoder(workspace, home, workerName, { body: 'revise plan' });
+      assert.equal(result.success, true, result.error);
       const cmd = decodeLoginShellCommand(lastSpawnCalls[0]);
       assert.match(cmd, /model=planning-model/);
       assert.doesNotMatch(cmd, /model=implementation-model/);
     });
   });
 
-  test('tryResumeAndDeliver: persistent approval switches implementation and later review resumes to extraArgs', () => {
+  test('tryResumeAndDeliver: 実装中の記録なら、workers.json の modelPhase によらず実装とレビュー修正を extraArgs で再開する', () => {
     withTempDir(workspace => {
       const workerName = 'issue-725-senior-coder-plan-model';
       const home = path.join(workspace, 'home');
       setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', modelPhase: 'planning' });
       setupModelConfig(home);
-      writeImplementationApproval(workspace, workerName, { approvedAt: '2026-10-21T03:04:05.000Z' });
+      writeModelPhase(workspace, workerName, 'implementation');
 
-      const result = supervisor.tryResumeAndDeliver({
-        workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725', modelPhase: 'planning',
-        message: { from: 'orchestrator', body: 'implement' }, workspace, homedir: home,
-      });
-      assert.equal(result.success, true);
+      const result = resumeCoder(workspace, home, workerName, { modelPhase: 'planning', body: 'implement' });
+      assert.equal(result.success, true, result.error);
       let cmd = decodeLoginShellCommand(lastSpawnCalls[0]);
       assert.match(cmd, /model=implementation-model/);
       assert.doesNotMatch(cmd, /model=planning-model/);
 
-      // contract consumption is independent; removing it must not erase the approval marker.
+      // 応答契約の消費は記録を変えない
       const { clearContract, writeContract } = require('../scripts/shared/response-contract');
       writeContract(workspace, workerName, { type: 'artifact-or-message', artifact: 'pr', issue: 725 });
       clearContract(workspace, workerName);
-      assert.equal(fs.existsSync(implementationApprovalPath(workspace, workerName)), true);
       resetHeadlessLaunchMocks({ pid: 78 });
-      const reviewResult = supervisor.tryResumeAndDeliver({
-        workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725', modelPhase: 'planning',
-        message: { from: 'orchestrator', body: 'fix review findings' }, workspace, homedir: home,
-      });
-      assert.equal(reviewResult.success, true);
+      const reviewResult = resumeCoder(workspace, home, workerName, { modelPhase: 'planning', body: 'fix review findings' });
+      assert.equal(reviewResult.success, true, reviewResult.error);
       cmd = decodeLoginShellCommand(lastSpawnCalls[0]);
       assert.match(cmd, /model=implementation-model/);
       assert.doesNotMatch(cmd, /model=planning-model/);
     });
   });
 
-  test('tryResumeAndDeliver: old coder records without modelPhase keep extraArgs', () => {
+  test('tryResumeAndDeliver: 記録の無い旧形式のワーカーを計画中／実装中に読み替える', () => {
+    const cases = [
+      { name: 'modelPhase も承認記録も無い（#725 以前）', modelPhase: undefined, approved: false, expected: 'implementation' },
+      { name: 'modelPhase planning・承認前', modelPhase: 'planning', approved: false, expected: 'planning' },
+      { name: 'modelPhase planning・承認済み', modelPhase: 'planning', approved: true, expected: 'implementation' },
+    ];
+    for (const c of cases) {
+      withTempDir(workspace => {
+        const workerName = 'issue-725-senior-coder-plan-model';
+        const home = path.join(workspace, 'home');
+        setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', modelPhase: c.modelPhase });
+        setupModelConfig(home);
+        if (c.approved) writeLegacyApproval(workspace, workerName);
+        resetHeadlessLaunchMocks({ pid: 79 });
+
+        const result = resumeCoder(workspace, home, workerName, { modelPhase: c.modelPhase ?? null });
+        assert.equal(result.success, true, `${c.name}: ${result.error}`);
+        const cmd = decodeLoginShellCommand(lastSpawnCalls[0]);
+        const other = c.expected === 'planning' ? 'implementation' : 'planning';
+        assert.match(cmd, new RegExp(`model=${c.expected}-model`), c.name);
+        assert.doesNotMatch(cmd, new RegExp(`model=${other}-model`), c.name);
+      });
+    }
+  });
+
+  test('tryResumeAndDeliver: 壊れた記録では resume を起動しない', () => {
     withTempDir(workspace => {
       const workerName = 'issue-725-senior-coder-plan-model';
       const home = path.join(workspace, 'home');
       setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder' });
       setupModelConfig(home);
+      const phaseFile = modelPhasePath(workspace, workerName);
+      fs.mkdirSync(path.dirname(phaseFile), { recursive: true });
+      fs.writeFileSync(phaseFile, '{broken', 'utf8');
 
-      const result = supervisor.tryResumeAndDeliver({
-        workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725',
-        message: { from: 'orchestrator', body: 'continue old session' }, workspace, homedir: home,
-      });
-      assert.equal(result.success, true);
-      const cmd = decodeLoginShellCommand(lastSpawnCalls[0]);
-      assert.match(cmd, /model=implementation-model/);
-      assert.doesNotMatch(cmd, /model=planning-model/);
-    });
-  });
-
-  test('tryResumeAndDeliver: corrupt approval record fails closed without launching a resume', () => {
-    withTempDir(workspace => {
-      const workerName = 'issue-725-senior-coder-plan-model';
-      const home = path.join(workspace, 'home');
-      setupResumeWorkspace(workspace, { workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', modelPhase: 'planning' });
-      setupModelConfig(home);
-      const approvalFile = implementationApprovalPath(workspace, workerName);
-      fs.mkdirSync(path.dirname(approvalFile), { recursive: true });
-      fs.writeFileSync(approvalFile, '{broken', 'utf8');
-
-      const result = supervisor.tryResumeAndDeliver({
-        workerName, agentId: 'codex-plan', skill: 'gh-maestro-senior-coder', issue: '725', modelPhase: 'planning',
-        message: { from: 'orchestrator', body: 'do not resume' }, workspace, homedir: home,
-      });
+      const result = resumeCoder(workspace, home, workerName, { body: 'do not resume' });
       assert.equal(result.success, false);
       assert.equal(result.method, 'resume-failed');
-      assert.match(result.error, /承認記録を確認できない/);
+      assert.match(result.error, /計画中／実装中の記録を確認できない/);
       assert.equal(lastSpawnCalls.length, 0);
     });
   });

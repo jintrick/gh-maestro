@@ -13,8 +13,9 @@
 //   baseBranch — このワーカーのPRのベースブランチ。初回起動（spawn-worker.js）が登録し、
 //     resume配送（worker-supervisor.js）が GH_MAESTRO_BASE_BRANCH 環境変数として再注入する
 //     ために使う（Issue #269）。本変更以前に起動したレガシーレコードには無い。
-//   modelPhase — coder / senior-coder の初回起動時に planning を記録する。未設定の旧記録は
-//     extraArgs を使う互換経路として null へ正規化する。承認後の状態は別の per-worker record に残す。
+//   modelPhase — 旧形式（Issue #835 以前）。coder / senior-coder の初回起動時に planning が
+//     書かれていた。新規登録では書かない。計画中／実装中の記録（scripts/shared/model-phase.js）が
+//     無い旧形式のワーカーの読み替えにだけ使う。未設定は null へ正規化する。
 //
 // レガシー: paneId / notifierPid は、WezTermペイン運用時代（Issue #151 以前）に
 // 起動されたワーカーのエントリを読むためだけに残している。新規登録では設定されない。
