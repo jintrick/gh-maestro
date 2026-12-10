@@ -49,7 +49,7 @@ Environment:
   GH_MAESTRO_PRIOR_FINDINGS_FILE  再レビューで前回の指摘（start-review-manager.js --prior-findings-file）が
                        渡されたときだけ、run-review-manager.js が設定する。completeモードの書き出し前と
                        incompleteモードの投稿前に、これまでの回で「無視」「保留」と扱った指摘のうち、
-                       該当箇所（path と line_anchor）が、その指摘をレビューしたHEAD（指摘ごとの headRefOid）から
+                       同じ問題（path・line_anchor・aspect が一致）で、該当箇所が、その指摘をレビューしたHEAD（指摘ごとの headRefOid）から
                        CWDのgitワークツリーのHEADまで変わっていないものを除外する。未設定なら何も除外しない。
                        completeモードでは除外件数を summary の suppressedPriorFindings に、ファイルを
                        読めなかった理由を priorFindingsUnavailable に出す（読めなくても書き出しは続ける）。

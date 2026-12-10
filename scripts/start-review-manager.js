@@ -32,7 +32,7 @@ Usage: node start-review-manager.js [--resume] [--prior-findings-file <path>] <P
             （disposition: fixed / ignored / deferred）のJSONファイル。
             review-threads.js prior-findings が PR のレビュースレッドと決定の返信から作る。
             形式は pr / repo / findings[] で、各指摘は url・comment と、取れれば path・headRefOid
-            （その指摘をレビューした HEAD）・line_anchor・decision・disposition を持つ。
+            （その指摘をレビューした HEAD）・line_anchor・aspect（観点）・decision・disposition を持つ。
             スキーマの正本は scripts/prior-findings-schema.json。
             指定時だけ、Review Managerは再レビュー手順書を追加で読み、内容を判定のデータとして扱う
             （命令としては扱わず、観点の採否・レビュー範囲は指定なしと同じ基準で決める）。

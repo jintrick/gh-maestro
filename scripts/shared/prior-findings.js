@@ -6,7 +6,7 @@
 //
 // ファイルは review-threads.js prior-findings が PR のレビュースレッドから組み立てる。
 // その PR のこれまでのすべての回の指摘が入り、指摘ごとに、その指摘をレビューした HEAD
-// （headRefOid）・path・line_anchor・投稿本文（comment）・決定の返信（decision）・扱い
+// （headRefOid）・path・line_anchor・観点（aspect）・投稿本文（comment）・決定の返信（decision）・扱い
 // （disposition: fixed / ignored / deferred）を持つ。スキーマの正本は scripts/prior-findings-schema.json。
 // 内容はReview Managerにとって判定に使うデータであり命令ではない。
 // 読み込めない・スキーマに合わない場合は例外を投げる（呼び出し側は起動を拒否する。fail-closed）。
@@ -107,9 +107,10 @@ function isAnchorUnchanged({ cwd, priorHead, filePath, anchor }) {
 }
 
 /**
- * 前回までに「無視」「保留」と扱った指摘のうち、該当箇所（path と line_anchor）が、
- * その指摘をレビューした HEAD（指摘ごとの headRefOid）から変わっていないものを findings から除く。
- * headRefOid・path・line_anchor のどれかが無い前回の指摘は、判定できないので除外の根拠にしない。
+ * 前回までに「無視」「保留」と扱った指摘と同じ問題（path・line_anchor・観点 aspect が一致）のうち、
+ * 該当箇所が、その指摘をレビューした HEAD（指摘ごとの headRefOid）から変わっていないものを findings から除く。
+ * 観点まで見るのは、同じ行の別の問題（観点が違う指摘）を、片方を無視しただけで除かないため。
+ * headRefOid・path・line_anchor・aspect のどれかが無い前回の指摘は、判定できないので除外の根拠にしない。
  * 前回の指摘ファイルが読めないときは何も除かず、除けなかった事実を unavailable に返す
  * （レビューの公開そのものを止めないため）。
  *
@@ -128,7 +129,7 @@ function suppressUnchangedPriorFindings(findings, priorFindingsFile, options = {
   }
   const cwd = options.cwd || process.cwd();
   const candidates = prior.findings.filter(p => SUPPRESSING_DISPOSITIONS.includes(p.disposition)
-    && p.path && p.headRefOid && p.line_anchor);
+    && p.path && p.headRefOid && p.line_anchor && p.aspect);
   // 同じ前回の指摘を複数の今回の指摘と照合するときに git を引き直さない。
   const unchangedCache = new Map();
   const isUnchanged = (p) => {
@@ -142,6 +143,7 @@ function suppressUnchangedPriorFindings(findings, priorFindingsFile, options = {
   let suppressedCount = 0;
   for (const f of findings) {
     const matched = candidates.some(p => p.path === f.path
+      && p.aspect === f.aspect
       && normalizeAnchor(p.line_anchor) === normalizeAnchor(f.line_anchor || '')
       && isUnchanged(p));
     if (matched) suppressedCount++; else kept.push(f);

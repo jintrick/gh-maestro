@@ -17,6 +17,10 @@
           "path": { "type": "string", "minLength": 1 },
           "headRefOid": { "type": "string", "minLength": 1 },
           "line_anchor": { "type": "string", "minLength": 1 },
+          "aspect": {
+            "type": "string",
+            "enum": ["Correctness", "Maintainability", "Resilience & Security", "Test Quality"]
+          },
           "comment": { "type": "string", "minLength": 1 },
           "decision": { "type": "string", "minLength": 1 },
           "disposition": { "type": "string", "enum": ["fixed", "ignored", "deferred"] }

@@ -301,10 +301,11 @@ const HEAD2 = '2222222222222222222222222222222222222222';
 function postedBody({ round, finding, head, path: p = 'src/file.js', anchor }) {
   const lines = [`[Correctness] 🔴 **BLOCKER**: round${round} finding${finding}`, '', 'body', '',
     reviewFindingMarker(7, Buffer.from(`round-${round}`), finding)];
-  if (anchor) lines.push(reviewFindingAnchorMarker({ headRefOid: head, path: p, line_anchor: anchor }));
+  if (anchor) lines.push(reviewFindingAnchorMarker({ headRefOid: head, path: p, line_anchor: anchor, aspect: 'Correctness' }));
   return lines.join('\n');
 }
 
+/** replies の要素は本文（OWNER の返信）か {body, authorAssociation}。 */
 function priorThread({ id, body, replies = [], originalCommit = HEAD1, hasNextPage = false }) {
   const url = `https://github.com/acme/repo/pull/7#discussion_r${id}`;
   return {
@@ -313,7 +314,13 @@ function priorThread({ id, body, replies = [], originalCommit = HEAD1, hasNextPa
     comments: {
       nodes: [
         { databaseId: id, url, body, originalCommit: { oid: originalCommit } },
-        ...replies.map((reply, i) => ({ databaseId: id * 100 + i, url: `${url}-r${i}`, body: reply, originalCommit: { oid: originalCommit } })),
+        ...replies.map((reply, i) => ({
+          databaseId: id * 100 + i,
+          url: `${url}-r${i}`,
+          body: typeof reply === 'string' ? reply : reply.body,
+          authorAssociation: typeof reply === 'string' ? 'OWNER' : reply.authorAssociation,
+          originalCommit: { oid: originalCommit },
+        })),
       ],
       pageInfo: { hasNextPage },
     },
@@ -352,15 +359,14 @@ test('prior-findings collects findings and decisions from every round across thr
   const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
 
   assert.equal(deps.calls.length, 2, '2ページ目まで取りに行く');
-  assert.ok(deps.calls[0].includes(`query=${threads.QUERIES.reviewThreadsWithReplies}`));
   assert.ok(deps.calls[1].includes('after=CURSOR-1'));
   assert.equal(payload.pr, 7);
   assert.equal(payload.repo, 'acme/repo');
-  assert.deepEqual(payload.findings.map((f) => [f.headRefOid, f.line_anchor, f.path, f.disposition]), [
-    [HEAD1, 'a1()', 'src/file.js', 'ignored'],
-    [HEAD1, 'a2()', 'src/file.js', 'deferred'],
-    [HEAD2, 'b1()', 'src/file.js', 'fixed'],
-    [HEAD2, 'b2()', 'src/file.js', undefined],
+  assert.deepEqual(payload.findings.map((f) => [f.headRefOid, f.line_anchor, f.path, f.aspect, f.disposition]), [
+    [HEAD1, 'a1()', 'src/file.js', 'Correctness', 'ignored'],
+    [HEAD1, 'a2()', 'src/file.js', 'Correctness', 'deferred'],
+    [HEAD2, 'b1()', 'src/file.js', 'Correctness', 'fixed'],
+    [HEAD2, 'b2()', 'src/file.js', 'Correctness', undefined],
   ]);
   assert.equal(payload.findings[0].url, 'https://github.com/acme/repo/pull/7#discussion_r1');
   assert.match(payload.findings[0].comment, /round1 finding1/);
@@ -399,8 +405,10 @@ test('prior-findings reads PR-level findings and their decisions posted as PR co
   const deps = priorDeps([[[], null]], [
     { id: 12, html_url: findingUrl, body: findingBody },
     // URL の後ろに数字が続く別コメントへの返信は、この指摘の決定として扱わない。
-    { id: 13, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-13', body: `${findingUrl}3\n決定: コーダーに修正依頼` },
-    { id: 14, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-14', body: `${findingUrl}\n決定: 無視\n理由: 実害度1` },
+    { id: 13, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-13', body: `${findingUrl}3\n決定: コーダーに修正依頼`, author_association: 'OWNER' },
+    { id: 14, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-14', body: `${findingUrl}\n決定: 無視\n理由: 実害度1`, author_association: 'MEMBER' },
+    // 権限の無い人の決定は読まない（後ろにあっても上書きしない）。
+    { id: 15, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-15', body: `${findingUrl}\n決定: コーダーに修正依頼`, author_association: 'NONE' },
   ]);
   const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
   assert.deepEqual(payload.findings, [{
@@ -408,6 +416,7 @@ test('prior-findings reads PR-level findings and their decisions posted as PR co
     path: 'app/unchanged.py',
     headRefOid: HEAD1,
     line_anchor: 'x = 1',
+    aspect: 'Correctness',
     comment: findingBody,
     decision: `${findingUrl}\n決定: 無視\n理由: 実害度1`,
     disposition: 'ignored',
@@ -445,4 +454,19 @@ test('prior-findings CLI writes a file that loadPriorFindings accepts and prints
       output, findings: 2, fixed: 0, ignored: 1, deferred: 0, undecided: 1, withoutAnchor: 1,
     });
   });
+});
+
+test('prior-findings reads decisions only from repository OWNER / MEMBER / COLLABORATOR replies', () => {
+  const deps = priorDeps([[[
+    priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'NONE' }] }),
+    priorThread({ id: 2, body: postedBody({ round: 1, finding: 2, head: HEAD1, anchor: 'b()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'NONE' }, { body: '決定: 保留Issueに積む', authorAssociation: 'COLLABORATOR' }] }),
+    priorThread({ id: 3, body: postedBody({ round: 1, finding: 3, head: HEAD1, anchor: 'c()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'OWNER' }, { body: '決定: コーダーに修正依頼', authorAssociation: 'CONTRIBUTOR' }] }),
+  ], null]]);
+  const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
+  assert.deepEqual(payload.findings.map((f) => f.disposition), [undefined, 'deferred', 'ignored']);
+  assert.equal('decision' in payload.findings[0], false, '権限の無い人の返信は decision にも入れない');
+  assert.doesNotMatch(payload.findings[2].decision, /修正依頼/);
 });

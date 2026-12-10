@@ -487,14 +487,16 @@ function publish(payload, options = {}) {
     const postFile = options.postFileReviewFn || postFileComment;
     const postPrLevel = options.postPrLevelReviewFn || postPrLevelComment;
     const postFinal = options.postFinalReviewFn || postFinalReview;
-    // finding マーカーの次の行に、レビューした HEAD・path・line_anchor のマーカーを置く
+    // finding マーカーの次の行に、レビューした HEAD・path・line_anchor・観点のマーカーを置く
     // （再レビューで前回の指摘をスレッドから組み立てるため。review-threads.js prior-findings）。
     const withMarker = (finding, findingNumber = finding.finding_number) => options.artifactBytes
       ? {
         ...finding,
         review_finding_marker: [
           reviewFindingMarker(payload.pr, options.artifactBytes, findingNumber),
-          reviewFindingAnchorMarker({ headRefOid: payload.headRefOid, path: finding.path, line_anchor: finding.line_anchor }),
+          reviewFindingAnchorMarker({
+            headRefOid: payload.headRefOid, path: finding.path, line_anchor: finding.line_anchor, aspect: finding.aspect,
+          }),
         ].join('\n'),
       }
       : finding;

@@ -53,11 +53,12 @@ function finding(overrides = {}) {
 }
 
 /** 前回の指摘ファイルの1件（review-threads.js prior-findings がスレッドから組み立てる形）。null の欄は付けない。 */
-function priorEntry(headRefOid, { path: p = 'a.js', line_anchor: anchor = 'line2', disposition } = {}) {
+function priorEntry(headRefOid, { path: p = 'a.js', line_anchor: anchor = 'line2', aspect = 'Correctness', disposition } = {}) {
   const entry = { url: `https://github.com/o/r/pull/5#discussion_r${Math.floor(Math.random() * 1e9)}`, comment: 'posted body' };
   if (p !== null) entry.path = p;
   if (headRefOid !== null) entry.headRefOid = headRefOid;
   if (anchor !== null) entry.line_anchor = anchor;
+  if (aspect !== null) entry.aspect = aspect;
   if (disposition) entry.disposition = disposition;
   return entry;
 }
@@ -71,7 +72,7 @@ function writePriorEntries(dir, entries) {
 /** 1つの回（priorHead）にレビューした指摘群を前回の指摘ファイルに書く。 */
 function writePrior(dir, priorHead, findings) {
   return writePriorEntries(dir, findings.map(f => priorEntry(priorHead, {
-    path: f.path, line_anchor: f.line_anchor, disposition: f.disposition,
+    path: f.path, line_anchor: f.line_anchor, aspect: f.aspect, disposition: f.disposition,
   })));
 }
 
@@ -214,17 +215,30 @@ test('最後の回のHEADから見て未変更でも、指摘をレビューし�
   assert.deepEqual(r.findings.map(f => f.summary), ['keep']);
 });
 
-test('headRefOid・line_anchor・path・disposition のどれかが無い前回の指摘は除外の根拠にしない', () => {
+test('headRefOid・line_anchor・path・aspect・disposition のどれかが無い前回の指摘は除外の根拠にしない', () => {
   const { dir, h1 } = makeThreeRoundRepo();
   const prior = writePriorEntries(dir, [
     priorEntry(null, { line_anchor: 'line2', disposition: 'ignored' }),
     priorEntry(h1, { line_anchor: null, disposition: 'ignored' }),
     priorEntry(h1, { path: null, line_anchor: 'line3', disposition: 'ignored' }),
     priorEntry(h1, { line_anchor: 'line4' }),
+    priorEntry(h1, { line_anchor: 'line1', aspect: null, disposition: 'ignored' }),
   ]);
-  const input = ['line2', 'line3', 'line4'].map(a => finding({ line_anchor: a, summary: a }));
+  const input = ['line2', 'line3', 'line4', 'line1'].map(a => finding({ line_anchor: a, summary: a }));
   const r = suppressUnchangedPriorFindings(input, prior, { cwd: dir });
-  assert.deepEqual(r.findings.map(f => f.summary), ['line2', 'line3', 'line4']);
+  assert.deepEqual(r.findings.map(f => f.summary), ['line2', 'line3', 'line4', 'line1']);
+});
+
+test('同じ行でも観点が違う指摘は別の問題として残し、同じ観点の指摘だけを除く', () => {
+  const { dir, h1 } = makeThreeRoundRepo();
+  const prior = writePriorEntries(dir, [priorEntry(h1, { line_anchor: 'line2', aspect: 'Correctness', disposition: 'ignored' })]);
+  const input = [
+    finding({ line_anchor: 'line2', aspect: 'Correctness', summary: 'same-aspect' }),
+    finding({ line_anchor: 'line2', aspect: 'Maintainability', summary: 'other-aspect' }),
+  ];
+  const r = suppressUnchangedPriorFindings(input, prior, { cwd: dir });
+  assert.deepEqual(r.findings.map(f => f.summary), ['other-aspect']);
+  assert.equal(r.suppressedCount, 1);
 });
 
 test('指定が無ければ（null）そのまま返す', () => {

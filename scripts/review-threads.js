@@ -47,16 +47,20 @@ prior-findings は再レビュー（start-review-manager.js --prior-findings-fil
 その PR のすべての回の Review Manager の指摘（レビュースレッドと PR 全体へのコメント）と、
 それへの決定の返信から組み立てて --output へ書く。形式の正本は scripts/prior-findings-schema.json。
 各指摘は url・comment（投稿本文）と、取れれば path・headRefOid（その指摘をレビューした HEAD）・
-line_anchor・decision（決定の返信本文）・disposition を持つ。disposition は最後の決定の返信から決める:
+line_anchor・aspect（観点）・decision（決定の返信本文）・disposition を持つ。
+決定として読むのは、リポジトリの OWNER / MEMBER / COLLABORATOR の返信だけ（authorAssociation で判定）。
+disposition は最後の決定の返信から決める:
 「修正コミット:」の返信、または「決定:」が修正依頼・計画の立て直しを含めば fixed、
 保留を含めば deferred、無視を含めば ignored。読み取れなければ付けない。
 標準出力に件数の要約 JSON（findings / fixed / ignored / deferred / undecided / withoutAnchor）を出す。
+undecided は決定を読めなかった指摘、withoutAnchor は headRefOid・line_anchor・aspect のどれかが無く
+スクリプトでは除けない指摘の数。
 取得に失敗したら非0終了し、--output を書かない。`;
 
 const QUERIES = {
   reviewThreads: 'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved subjectType path line comments(first:1){nodes{databaseId url body}}}pageInfo{hasNextPage endCursor}}}}}',
   // prior-findings 用。スレッドの全コメント（決定の返信を含む）と、先頭コメントのコミットを取る。
-  reviewThreadsWithReplies: 'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id path comments(first:100){nodes{databaseId url body originalCommit{oid}} pageInfo{hasNextPage}}} pageInfo{hasNextPage endCursor}}}}}',
+  reviewThreadsWithReplies: 'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id path comments(first:100){nodes{databaseId url body authorAssociation originalCommit{oid}} pageInfo{hasNextPage}}} pageInfo{hasNextPage endCursor}}}}}',
   resolveReviewThread: 'mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{id isResolved}}}',
 };
 
@@ -272,6 +276,11 @@ function currentReviewManagerThreads(pr, repo, workspace, deps = {}) {
 //   - 人間の回答に従った実行: `決定: <コーダーに修正依頼／コーダーに計画の立て直しを依頼／無視／保留Issueに積む>`
 //   - 修正push後の返信: `修正コミット: <SHA>`
 // PR全体へのコメントとして投稿された指摘への返信は、元コメントの URL を本文に含む PR コメントとして書かれる。
+//
+// リポジトリは公開されうるので、第三者が「決定: 無視」と返信しても指摘が除かれないよう、
+// 決定として読むのはリポジトリの権限を持つ人（GitHub の authorAssociation が次のどれか）の返信だけにする。
+// 根拠: https://github.com/jintrick/gh-maestro/issues/836#issuecomment-7579194527
+const DECISION_AUTHOR_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 
 /**
  * 1件の返信本文から扱いを読む。
@@ -291,11 +300,15 @@ function dispositionFromReply(body) {
   return null;
 }
 
-/** 返信の並び（古い順）から decision（決定の返信本文を順に連ねたもの）と、最後の決定の disposition を決める。 */
-function decisionFromReplies(replyBodies) {
+/**
+ * 返信の並び（古い順。各要素は {body, authorAssociation}）から、decision（決定の返信本文を順に
+ * 連ねたもの）と、最後の決定の disposition を決める。権限を持つ人以外の返信は決定として読まない。
+ */
+function decisionFromReplies(replies) {
   const decisions = [];
   let disposition = null;
-  for (const body of replyBodies) {
+  for (const { body, authorAssociation } of replies) {
+    if (!DECISION_AUTHOR_ASSOCIATIONS.includes(authorAssociation)) continue;
     const d = dispositionFromReply(body);
     if (d === undefined) continue;
     decisions.push(body.trim());
@@ -325,7 +338,10 @@ function priorFindingEntry({ url, comment, path: threadPath, originalCommit, rep
   if (entryPath) entry.path = entryPath;
   const head = anchor?.headRefOid || originalCommit;
   if (head) entry.headRefOid = head;
-  if (anchor) entry.line_anchor = anchor.line_anchor;
+  if (anchor) {
+    entry.line_anchor = anchor.line_anchor;
+    entry.aspect = anchor.aspect;
+  }
   entry.comment = comment;
   return { ...entry, ...decisionFromReplies(replies) };
 }
@@ -363,7 +379,7 @@ function collectPriorFindings(pr, repo, deps = {}) {
     claimMarker(identity.marker);
     const replies = nodes.slice(1).map((node) => {
       if (!node || typeof node.body !== 'string') throw new Error(`thread ${thread.id} の返信が不正です`);
-      return node.body;
+      return { body: node.body, authorAssociation: node.authorAssociation };
     });
     findings.push(priorFindingEntry({
       url: first.url,
@@ -382,7 +398,7 @@ function collectPriorFindings(pr, repo, deps = {}) {
     const replies = issueComments
       .filter((other) => other.id !== comment.id && !parseReviewFindingMarker(other.body)
         && mentionsUrl(other.body, comment.html_url))
-      .map((other) => other.body);
+      .map((other) => ({ body: other.body, authorAssociation: other.author_association }));
     findings.push(priorFindingEntry({
       url: comment.html_url,
       comment: comment.body,
@@ -407,7 +423,7 @@ function summarizePriorFindings(payload, outputFile) {
     ignored: count((f) => f.disposition === 'ignored'),
     deferred: count((f) => f.disposition === 'deferred'),
     undecided: count((f) => !f.disposition),
-    withoutAnchor: count((f) => !f.line_anchor || !f.headRefOid),
+    withoutAnchor: count((f) => !f.line_anchor || !f.headRefOid || !f.aspect),
   };
 }
 

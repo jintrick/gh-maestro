@@ -23,7 +23,8 @@ function parseReviewFindingMarker(value) {
   return { pr: match[1], sha256: match[2], finding: Number(match[3]), marker: match[0] };
 }
 
-// 指摘をレビューした HEAD・path・line_anchor を、finding マーカーとは別の行に埋め込む。
+// 指摘をレビューした HEAD・path・line_anchor・観点（aspect）を、finding マーカーとは別の行に埋め込む。
+// 観点は、同じ行の別の問題を同じ問題と取り違えないために使う（prior-findings.js の除外）。
 // 再レビューで前回の指摘をスレッドから組み立てるとき（review-threads.js prior-findings）に使う。
 // GitHub のスレッドからは line_anchor も、PR全体へのコメントではレビューした HEAD も取れないため。
 //
@@ -37,15 +38,16 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
-function reviewFindingAnchorMarker({ headRefOid, path, line_anchor: lineAnchor }) {
-  if (!isNonEmptyString(headRefOid) || !isNonEmptyString(path) || !isNonEmptyString(lineAnchor)) {
-    throw new Error('anchor marker requires non-empty headRefOid, path, and line_anchor');
+function reviewFindingAnchorMarker({ headRefOid, path, line_anchor: lineAnchor, aspect }) {
+  if (!isNonEmptyString(headRefOid) || !isNonEmptyString(path) || !isNonEmptyString(lineAnchor)
+    || !isNonEmptyString(aspect)) {
+    throw new Error('anchor marker requires non-empty headRefOid, path, line_anchor, and aspect');
   }
-  const encoded = Buffer.from(JSON.stringify({ headRefOid, path, line_anchor: lineAnchor }), 'utf8').toString('base64');
+  const encoded = Buffer.from(JSON.stringify({ headRefOid, path, line_anchor: lineAnchor, aspect }), 'utf8').toString('base64');
   return `<!-- gh-maestro:review-manager-finding-anchor:v1:${encoded} -->`;
 }
 
-/** @returns {{headRefOid: string, path: string, line_anchor: string}|null} 読めないときは null */
+/** @returns {{headRefOid: string, path: string, line_anchor: string, aspect: string}|null} 読めないときは null */
 function parseReviewFindingAnchorMarker(value) {
   if (typeof value !== 'string') return null;
   const match = value.match(ANCHOR_MARKER_RE);
@@ -57,8 +59,8 @@ function parseReviewFindingAnchorMarker(value) {
     return null;
   }
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.headRefOid)
-    || !isNonEmptyString(data.path) || !isNonEmptyString(data.line_anchor)) return null;
-  return { headRefOid: data.headRefOid, path: data.path, line_anchor: data.line_anchor };
+    || !isNonEmptyString(data.path) || !isNonEmptyString(data.line_anchor) || !isNonEmptyString(data.aspect)) return null;
+  return { headRefOid: data.headRefOid, path: data.path, line_anchor: data.line_anchor, aspect: data.aspect };
 }
 
 module.exports = {

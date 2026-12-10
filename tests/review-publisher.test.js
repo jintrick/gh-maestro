@@ -290,7 +290,7 @@ test('publish embeds the reviewed HEAD, path, and line_anchor in every posted fi
     findings: [
       finding(),
       finding({ line_anchor: tricky, summary: 'file finding' }),
-      finding({ path: 'outside/x.js', line_anchor: 'outside anchor', summary: 'pr-level finding' }),
+      finding({ path: 'outside/x.js', line_anchor: 'outside anchor', aspect: 'Test Quality', summary: 'pr-level finding' }),
     ],
   };
   const bodies = [];
@@ -305,9 +305,9 @@ test('publish embeds the reviewed HEAD, path, and line_anchor in every posted fi
   });
   assert.equal(bodies.length, 3);
   assert.deepEqual(bodies.map(parseReviewFindingAnchorMarker), [
-    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: 'await saveUser(user)' },
-    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: tricky },
-    { headRefOid: 'c0ffee1234', path: 'outside/x.js', line_anchor: 'outside anchor' },
+    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: 'await saveUser(user)', aspect: 'Correctness' },
+    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: tricky, aspect: 'Correctness' },
+    { headRefOid: 'c0ffee1234', path: 'outside/x.js', line_anchor: 'outside anchor', aspect: 'Test Quality' },
   ]);
   for (const body of bodies) {
     const comments = body.match(/<!--[\s\S]*?-->/g);
@@ -330,8 +330,15 @@ test('publish without artifact bytes adds no anchor marker', () => {
 
 test('the anchor marker is not read as a finding marker', () => {
   const { reviewFindingAnchorMarker } = require('../scripts/shared/review-finding-marker');
-  const anchor = reviewFindingAnchorMarker({ headRefOid: 'abc', path: 'a.js', line_anchor: 'x' });
+  const anchor = reviewFindingAnchorMarker({ headRefOid: 'abc', path: 'a.js', line_anchor: 'x', aspect: 'Correctness' });
   assert.equal(parseReviewFindingMarker(anchor), null);
+});
+
+test('an anchor marker without an aspect is not read', () => {
+  for (const data of [{ headRefOid: 'abc', path: 'a.js', line_anchor: 'x' }, { headRefOid: 'abc', path: 'a.js', line_anchor: 'x', aspect: '' }]) {
+    const encoded = Buffer.from(JSON.stringify(data), 'utf8').toString('base64');
+    assert.equal(parseReviewFindingAnchorMarker(`<!-- gh-maestro:review-manager-finding-anchor:v1:${encoded} -->`), null);
+  }
 });
 
 test('publish skips the final review when posting any finding thread fails', () => {
