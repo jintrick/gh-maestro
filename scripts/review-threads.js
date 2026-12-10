@@ -13,6 +13,7 @@ const { reviewArtifactPath } = require('./shared/review-manager-paths');
 const { loadReviewFindings } = require('./read-review-findings');
 const { reviewFindingMarker, parseReviewFindingMarker, parseReviewFindingAnchorMarker } = require('./shared/review-finding-marker');
 const { atomicWriteJson } = require('./shared/atomic-write');
+const { isTrustedCommentAuthor } = require('./shared/comment-author-trust');
 const { buildPriorFindingsSchema } = require('./shared/prior-findings');
 const { _validateAgainstSchema } = require('./shared/json-schema');
 const { toWinPath } = require('./shared/win-path');
@@ -278,9 +279,9 @@ function currentReviewManagerThreads(pr, repo, workspace, deps = {}) {
 // PR全体へのコメントとして投稿された指摘への返信は、元コメントの URL を本文に含む PR コメントとして書かれる。
 //
 // リポジトリは公開されうるので、第三者が「決定: 無視」と返信しても指摘が除かれないよう、
-// 決定として読むのはリポジトリの権限を持つ人（GitHub の authorAssociation が次のどれか）の返信だけにする。
+// 決定として読むのはリポジトリの権限を持つ人の返信だけにする（判定は shared/comment-author-trust.js の
+// isTrustedCommentAuthor。OWNER / MEMBER / COLLABORATOR。欄が無ければ読まない）。
 // 根拠: https://github.com/jintrick/gh-maestro/issues/836#issuecomment-7579194527
-const DECISION_AUTHOR_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 
 /**
  * 1件の返信本文から扱いを読む。
@@ -301,14 +302,16 @@ function dispositionFromReply(body) {
 }
 
 /**
- * 返信の並び（古い順。各要素は {body, authorAssociation}）から、decision（決定の返信本文を順に
+ * 返信の並び（古い順。各要素は GitHub のコメント。REST の author_association か GraphQL の
+ * authorAssociation を持つ）から、decision（決定の返信本文を順に
  * 連ねたもの）と、最後の決定の disposition を決める。権限を持つ人以外の返信は決定として読まない。
  */
 function decisionFromReplies(replies) {
   const decisions = [];
   let disposition = null;
-  for (const { body, authorAssociation } of replies) {
-    if (!DECISION_AUTHOR_ASSOCIATIONS.includes(authorAssociation)) continue;
+  for (const reply of replies) {
+    if (!isTrustedCommentAuthor(reply)) continue;
+    const { body } = reply;
     const d = dispositionFromReply(body);
     if (d === undefined) continue;
     decisions.push(body.trim());
@@ -379,7 +382,7 @@ function collectPriorFindings(pr, repo, deps = {}) {
     claimMarker(identity.marker);
     const replies = nodes.slice(1).map((node) => {
       if (!node || typeof node.body !== 'string') throw new Error(`thread ${thread.id} の返信が不正です`);
-      return { body: node.body, authorAssociation: node.authorAssociation };
+      return node;
     });
     findings.push(priorFindingEntry({
       url: first.url,
@@ -397,8 +400,7 @@ function collectPriorFindings(pr, repo, deps = {}) {
     claimMarker(identity.marker);
     const replies = issueComments
       .filter((other) => other.id !== comment.id && !parseReviewFindingMarker(other.body)
-        && mentionsUrl(other.body, comment.html_url))
-      .map((other) => ({ body: other.body, authorAssociation: other.author_association }));
+        && mentionsUrl(other.body, comment.html_url));
     findings.push(priorFindingEntry({
       url: comment.html_url,
       comment: comment.body,

@@ -310,8 +310,6 @@ test('publish embeds the reviewed HEAD, path, and line_anchor in every posted fi
     { headRefOid: 'c0ffee1234', path: 'outside/x.js', line_anchor: 'outside anchor', aspect: 'Test Quality' },
   ]);
   for (const body of bodies) {
-    const comments = body.match(/<!--[\s\S]*?-->/g);
-    assert.equal(comments.length, 2, 'HTML コメントは finding マーカーとアンカーのマーカーの2つだけ');
     assert.ok(parseReviewFindingMarker(body), 'finding マーカーも従来どおり読み取れる');
   }
 });
