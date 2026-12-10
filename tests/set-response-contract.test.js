@@ -63,6 +63,22 @@ test('set-response-contract: model phase write failure prevents contract and app
   });
 });
 
+// 承認で壊れた記録を上書きすると、破損が消えて誰も気づけなくなる。
+test('set-response-contract: corrupt model phase record is neither overwritten nor followed by a contract', () => {
+  withWorkspace((workspace, workersFile) => {
+    const workerName = 'issue-725-senior-coder-plan-model';
+    const phaseFile = modelPhasePath(workspace, workerName);
+    fs.mkdirSync(path.dirname(phaseFile), { recursive: true });
+    fs.writeFileSync(phaseFile, '{broken', 'utf8');
+    const before = fs.readFileSync(workersFile, 'utf8');
+    const result = main(args(workspace, 'gh-maestro-senior-coder'), deps);
+    assert.equal(result.code, 1);
+    assert.equal(fs.readFileSync(phaseFile, 'utf8'), '{broken');
+    assert.equal(fs.existsSync(contractPath(workspace, workerName)), false);
+    assert.equal(fs.readFileSync(workersFile, 'utf8'), before);
+  });
+});
+
 test('set-response-contract: non-coder artifact contract does not write a model phase', () => {
   withWorkspace((workspace, workersFile) => {
     const before = fs.readFileSync(workersFile, 'utf8');

@@ -22,7 +22,7 @@
 const { resolveWorkerName } = require('./shared/workers-registry');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { CONTRACT_TYPES, writeContract, clearContract } = require('./shared/response-contract');
-const { writeModelPhase } = require('./shared/model-phase');
+const { readModelPhase, writeModelPhase } = require('./shared/model-phase');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
 const { prepareScriptGuidance } = require('./shared/orchestrator-guidance');
 
@@ -55,7 +55,7 @@ Description:
   orchestratorがコーダー/シニアコーダーの計画を承認し実装フェーズに進める際に、
   msg-send.js で承認指示を送る前にこのスクリプトで応答契約を設定する。
   coder / senior-coder の artifact-or-message 契約では、応答契約とは別の計画中／実装中の記録を実装中にする。
-  記録を書き込めない場合は非ゼロ終了し、契約を設定しない。
+  記録が壊れている・読めない、または書き込めない場合は非ゼロ終了し、記録も契約も変えない。
   契約は worker-supervisor.js が resume 時に読み取り、設定された完了シグナル
   （メッセージ送信 または PR作成）に基づいて代理送信の要否を判定する。`;
 
@@ -68,6 +68,7 @@ function main(argsOverride, deps = {}) {
 
   const args = argsOverride || process.argv.slice(2);
   const recordCycleEventFn = deps.recordCycleEventFn || recordCycleEvent;
+  const readModelPhaseFn = deps.readModelPhaseFn || readModelPhase;
   const writeModelPhaseFn = deps.writeModelPhaseFn || ((ws, name) => writeModelPhase(ws, name, 'implementation'));
 
   let values, rest;
@@ -167,6 +168,13 @@ function main(argsOverride, deps = {}) {
   const isCoderRole = skill === 'gh-maestro-coder' || skill === 'gh-maestro-senior-coder'
     || skill === 'coder' || skill === 'senior-coder';
   if (isCoderRole) {
+    // 書く前に今の記録を読む。壊れた記録を黙って上書き（自動修復）しないため。
+    try {
+      readModelPhaseFn(workspace, workerName);
+    } catch (error) {
+      writeErr(`set-response-contract: 計画中／実装中の記録を確認できません: ${error.message}`);
+      return { code: 1, lines: out, errLines: err };
+    }
     try {
       writeModelPhaseFn(workspace, workerName);
     } catch (error) {

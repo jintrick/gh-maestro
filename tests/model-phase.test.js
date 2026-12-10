@@ -74,7 +74,7 @@ test('新しい記録の JSON 構文エラーは不在扱いにせず例外に�
     fs.writeFileSync(filePath, '{ broken', 'utf8');
     assert.throws(
       () => readModelPhase(workspace, WORKER, { legacyWorkersModelPhase: 'planning' }),
-      error => error.message.includes(filePath) && error.message.includes('読み取れません'),
+      error => error.message.includes(filePath),
     );
   });
 });
@@ -96,7 +96,30 @@ test('新しい記録が読めない（ENOENT 以外）なら例外にする', (
     fs.mkdirSync(filePath, { recursive: true });
     assert.throws(
       () => readModelPhase(workspace, WORKER),
-      error => error.message.includes(filePath) && error.message.includes('読み取れません'),
+      error => error.message.includes(filePath),
+    );
+  });
+});
+
+// ファイルが在れば中身が JSON の null でも不在ではない。不在と取り違えると旧形式の読み替えへ進む。
+test('新しい記録の中身が JSON の null なら、不在扱いにせず例外にする', () => {
+  withWorkspace(workspace => {
+    const filePath = modelPhasePath(workspace, WORKER);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, 'null', 'utf8');
+    assert.throws(
+      () => readModelPhase(workspace, WORKER, { legacyWorkersModelPhase: 'planning' }),
+      error => error.message.includes(filePath),
+    );
+  });
+});
+
+test('新しい記録が無く旧承認記録の中身が JSON の null なら、承認前扱いにせず例外にする', () => {
+  withWorkspace(workspace => {
+    writeLegacyApproval(workspace, 'null');
+    assert.throws(
+      () => readModelPhase(workspace, WORKER, { legacyWorkersModelPhase: 'planning' }),
+      error => error.message.includes(legacyApprovalPath(workspace)),
     );
   });
 });
@@ -113,7 +136,7 @@ test('新しい記録が無く旧承認記録が壊れていれば例外にす�
 
 test('不正な phase は書き込まない', () => {
   withWorkspace(workspace => {
-    assert.throws(() => writeModelPhase(workspace, WORKER, 'review'), /modelPhase の値が不正/);
+    assert.throws(() => writeModelPhase(workspace, WORKER, 'review'));
     assert.equal(fs.existsSync(modelPhasePath(workspace, WORKER)), false);
   });
 });

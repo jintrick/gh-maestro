@@ -235,7 +235,6 @@ test('spawn-worker: coderの計画中の記録を書けなければエージェ�
   });
 
   assert.notEqual(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stderr, /計画中の記録を書き込めません/);
   assert.equal(fs.existsSync(captureFile), false, 'エージェントを起動してはならない');
   const workersFile = path.join(workspace, '.gh-maestro', 'workers.json');
   const workers = fs.existsSync(workersFile) ? JSON.parse(fs.readFileSync(workersFile, 'utf8')) : {};

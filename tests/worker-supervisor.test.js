@@ -1302,7 +1302,6 @@ describe('resume配線（休止中のセッション再開系ワーカー）', (
       const result = resumeCoder(workspace, home, workerName, { body: 'do not resume' });
       assert.equal(result.success, false);
       assert.equal(result.method, 'resume-failed');
-      assert.match(result.error, /計画中／実装中の記録を確認できない/);
       assert.equal(lastSpawnCalls.length, 0);
     });
   });

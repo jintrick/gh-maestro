@@ -87,15 +87,19 @@ function validateRecord(value, schema, schemaLabel, filePath, workerName, owner)
 }
 
 /**
- * JSON の記録を読む。ファイルが無いときだけ null を返す。
+ * JSON の記録を読む。不在はファイルが無い（ENOENT）ときだけで、{ found: false } を返す。
+ * ファイルがあれば中身が JSON の null でも { found: true, value } を返し、検証は呼び出し側で行う
+ * （null を不在と取り違えて旧形式の読み替えへ進まないため）。
  * 構文エラー・ENOENT 以外の読み取り失敗は、パスを含めて例外にする（不在へ縮退させない）。
+ *
+ * @returns {{ found: false } | { found: true, value: unknown }}
  */
-function readRecordOrNull(filePath, label) {
+function readRecordIfExists(filePath, label) {
   try {
-    return readJsonFile(filePath);
+    return { found: true, value: readJsonFile(filePath) };
   } catch (error) {
     if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') {
-      return null;
+      return { found: false };
     }
     throw new Error(`${label} の記録を読み取れません: ${filePath}: ${error.message}`, { cause: error });
   }
@@ -138,10 +142,10 @@ function writeModelPhase(workspace, workerName, phase, opts = {}) {
 function readLegacyModelPhase(workspace, workerName, legacyWorkersModelPhase) {
   const owner = legacyWorkerOwner(workerName);
   const filePath = legacyImplementationApprovalPath(workspace, workerName);
-  const approval = readRecordOrNull(filePath, 'implementationApproval');
-  if (approval !== null) {
-    validateRecord(approval, LEGACY_IMPLEMENTATION_APPROVAL_SCHEMA, 'implementationApproval', filePath, workerName, owner);
-    assertIsoTimestamp(approval.approvedAt, 'implementationApproval の記録の approvedAt', filePath);
+  const approval = readRecordIfExists(filePath, 'implementationApproval');
+  if (approval.found) {
+    validateRecord(approval.value, LEGACY_IMPLEMENTATION_APPROVAL_SCHEMA, 'implementationApproval', filePath, workerName, owner);
+    assertIsoTimestamp(approval.value.approvedAt, 'implementationApproval の記録の approvedAt', filePath);
     return 'implementation';
   }
   return legacyWorkersModelPhase === 'planning' ? 'planning' : 'implementation';
@@ -160,10 +164,11 @@ function readLegacyModelPhase(workspace, workerName, legacyWorkersModelPhase) {
 function readModelPhase(workspace, workerName, opts = {}) {
   const owner = legacyWorkerOwner(workerName);
   const filePath = modelPhasePath(workspace, workerName);
-  const value = readRecordOrNull(filePath, 'modelPhase');
-  if (value === null) {
+  const record = readRecordIfExists(filePath, 'modelPhase');
+  if (!record.found) {
     return readLegacyModelPhase(workspace, workerName, opts.legacyWorkersModelPhase ?? null);
   }
+  const value = record.value;
   validateRecord(value, MODEL_PHASE_SCHEMA, 'modelPhase', filePath, workerName, owner);
   assertIsoTimestamp(value.updatedAt, 'modelPhase の記録の updatedAt', filePath);
   return value.phase;
