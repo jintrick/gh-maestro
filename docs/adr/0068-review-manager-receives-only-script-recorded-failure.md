@@ -4,6 +4,8 @@ normative-file: skills/gh-maestro-reviewer/SKILL.md
 
 # Review Managerへ外から渡すのは、スクリプトが記録した前回の失敗理由だけにする
 
+この判断は `docs/adr/0071-worker-self-validation-is-not-retry.md` で覆された。
+
 ## 決めたこと
 
 Review Manager を起動し直すとき、前回の起動が manifest の検査で弾かれて終わっていれば、スクリプトが記録したその理由（検査のエラー文）を、前回の試行についての判定データとして渡す。orchestrator や人間が書いた文章を Review Manager に渡す口は作らない。起動し直すかどうかは引き続き orchestrator が決める（#825）。
