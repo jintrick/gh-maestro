@@ -511,13 +511,18 @@ function notifiedMessage(input) {
   });
 }
 
-test('通知の種類: Stop・StopFailure・PermissionRequest で説明が互いに異なる', () => {
+test('通知の種類: 同じ識別子を与えても、3種類の説明は互いに異なる', () => {
+  // error と tool_name に同じ値を与え、入力値の違いではなく種類ごとの説明部分の違いを確かめる。
+  const shared = 'same_id';
   const messages = [
     notifiedMessage({ hook_event_name: 'Stop' }),
-    notifiedMessage({ hook_event_name: 'StopFailure', error: 'rate_limit' }),
-    notifiedMessage({ hook_event_name: 'PermissionRequest', tool_name: 'Bash' }),
+    notifiedMessage({ hook_event_name: 'StopFailure', error: shared }),
+    notifiedMessage({ hook_event_name: 'PermissionRequest', tool_name: shared }),
   ];
   assert.equal(new Set(messages).size, 3, messages.join(' | '));
+  // 識別子を取り除いても、種類ごとの説明部分が異なる。
+  const stripped = messages.map((message) => message.split(shared).join(''));
+  assert.equal(new Set(stripped).size, 3, stripped.join(' | '));
 });
 
 test('StopFailure: エラー種別を載せる。想定外の形・欠落は unknown にし、自由文を載せない', () => {
