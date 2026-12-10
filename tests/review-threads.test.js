@@ -288,3 +288,185 @@ test('resolve submits resolveReviewThread with the opaque GraphQL thread ID and 
 });
 
 
+
+// ── prior-findings: すべての回の指摘と決定を、スレッドと PR 全体へのコメントから組み立てる（Issue #836） ──
+
+const { reviewFindingAnchorMarker } = require('../scripts/shared/review-finding-marker');
+const { loadPriorFindings } = require('../scripts/shared/prior-findings');
+
+const HEAD1 = '1111111111111111111111111111111111111111';
+const HEAD2 = '2222222222222222222222222222222222222222';
+
+/** 回（artifact のバイト列）ごとに違う finding マーカーと、アンカーのマーカーを持つ指摘本文。 */
+function postedBody({ round, finding, head, path: p = 'src/file.js', anchor }) {
+  const lines = [`[Correctness] 🔴 **BLOCKER**: round${round} finding${finding}`, '', 'body', '',
+    reviewFindingMarker(7, Buffer.from(`round-${round}`), finding)];
+  if (anchor) lines.push(reviewFindingAnchorMarker({ headRefOid: head, path: p, line_anchor: anchor, aspect: 'Correctness' }));
+  return lines.join('\n');
+}
+
+/** replies の要素は本文（OWNER の返信）か {body, authorAssociation}。 */
+function priorThread({ id, body, replies = [], originalCommit = HEAD1, hasNextPage = false }) {
+  const url = `https://github.com/acme/repo/pull/7#discussion_r${id}`;
+  return {
+    id: `PRRT_${id}`,
+    path: 'src/file.js',
+    comments: {
+      nodes: [
+        { databaseId: id, url, body, originalCommit: { oid: originalCommit } },
+        ...replies.map((reply, i) => ({
+          databaseId: id * 100 + i,
+          url: `${url}-r${i}`,
+          body: typeof reply === 'string' ? reply : reply.body,
+          authorAssociation: typeof reply === 'string' ? 'OWNER' : reply.authorAssociation,
+          originalCommit: { oid: originalCommit },
+        })),
+      ],
+      pageInfo: { hasNextPage },
+    },
+  };
+}
+
+function priorDeps(pages, issueComments = []) {
+  const calls = [];
+  return {
+    calls,
+    graphqlExec(args) {
+      calls.push(args);
+      const [nodes, next] = pages.shift();
+      return graphqlResult({ repository: { pullRequest: { reviewThreads: {
+        nodes,
+        pageInfo: next ? { hasNextPage: true, endCursor: next } : { hasNextPage: false, endCursor: null },
+      } } } });
+    },
+    listComments: () => ({ status: 0, stderr: '', stdout: JSON.stringify([issueComments]) }),
+  };
+}
+
+test('prior-findings collects findings and decisions from every round across thread pages, keyed to each finding\'s own HEAD and anchor', () => {
+  const deps = priorDeps([
+    [[
+      priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a1()' }), replies: ['決定: 無視\n理由: 実害度1'] }),
+      priorThread({ id: 2, body: postedBody({ round: 1, finding: 2, head: HEAD1, anchor: 'a2()' }), replies: ['決定: 保留Issueに積む\n対応先: #9'] }),
+    ], 'CURSOR-1'],
+    [[
+      priorThread({ id: 3, originalCommit: HEAD2, body: postedBody({ round: 2, finding: 1, head: HEAD2, anchor: 'b1()' }),
+        replies: ['決定: コーダーに修正依頼\n対応先: #836', '修正コミット: abcdef0'] }),
+      priorThread({ id: 4, originalCommit: HEAD2, body: postedBody({ round: 2, finding: 2, head: HEAD2, anchor: 'b2()' }) }),
+      priorThread({ id: 5, body: 'human thread without marker', replies: ['決定: 無視'] }),
+    ], null],
+  ]);
+  const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
+
+  assert.equal(deps.calls.length, 2, '2ページ目まで取りに行く');
+  assert.ok(deps.calls[1].includes('after=CURSOR-1'));
+  assert.equal(payload.pr, 7);
+  assert.equal(payload.repo, 'acme/repo');
+  assert.deepEqual(payload.findings.map((f) => [f.headRefOid, f.line_anchor, f.path, f.aspect, f.disposition]), [
+    [HEAD1, 'a1()', 'src/file.js', 'Correctness', 'ignored'],
+    [HEAD1, 'a2()', 'src/file.js', 'Correctness', 'deferred'],
+    [HEAD2, 'b1()', 'src/file.js', 'Correctness', 'fixed'],
+    [HEAD2, 'b2()', 'src/file.js', 'Correctness', undefined],
+  ]);
+  assert.equal(payload.findings[0].url, 'https://github.com/acme/repo/pull/7#discussion_r1');
+  assert.match(payload.findings[0].comment, /round1 finding1/);
+  assert.match(payload.findings[0].decision, /決定: 無視/);
+  assert.equal('decision' in payload.findings[3], false);
+});
+
+test('prior-findings uses the latest decision reply in a thread and leaves unknown decisions without a disposition', () => {
+  const deps = priorDeps([[[
+    priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a()' }),
+      replies: ['決定: 無視', 'ただのコメント', '決定: コーダーに修正依頼＋保留Issueに積む'] }),
+    priorThread({ id: 2, body: postedBody({ round: 1, finding: 2, head: HEAD1, anchor: 'b()' }),
+      replies: ['決定: 保留Issueに積む', '決定: よく分からない対応'] }),
+    priorThread({ id: 3, body: postedBody({ round: 1, finding: 3, head: HEAD1, anchor: 'c()' }),
+      replies: ['決定: コーダーに計画の立て直しを依頼'] }),
+  ], null]]);
+  const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
+  assert.deepEqual(payload.findings.map((f) => f.disposition), ['fixed', undefined, 'fixed']);
+  assert.match(payload.findings[1].decision, /よく分からない対応/);
+});
+
+test('prior-findings falls back to the thread commit when a finding was posted without an anchor marker', () => {
+  const deps = priorDeps([[[
+    priorThread({ id: 1, originalCommit: HEAD2, body: postedBody({ round: 1, finding: 1 }), replies: ['決定: 無視'] }),
+  ], null]]);
+  const [entry] = threads.collectPriorFindings(7, 'acme/repo', deps).findings;
+  assert.equal(entry.headRefOid, HEAD2);
+  assert.equal(entry.path, 'src/file.js');
+  assert.equal('line_anchor' in entry, false);
+  assert.equal(entry.disposition, 'ignored');
+});
+
+test('prior-findings reads PR-level findings and their decisions posted as PR comments that cite the finding URL', () => {
+  const findingUrl = 'https://github.com/acme/repo/pull/7#issuecomment-12';
+  const findingBody = postedBody({ round: 1, finding: 1, head: HEAD1, path: 'app/unchanged.py', anchor: 'x = 1' });
+  const deps = priorDeps([[[], null]], [
+    { id: 12, html_url: findingUrl, body: findingBody },
+    // URL の後ろに数字が続く別コメントへの返信は、この指摘の決定として扱わない。
+    { id: 13, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-13', body: `${findingUrl}3\n決定: コーダーに修正依頼`, author_association: 'OWNER' },
+    { id: 14, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-14', body: `${findingUrl}\n決定: 無視\n理由: 実害度1`, author_association: 'MEMBER' },
+    // 権限の無い人の決定は読まない（後ろにあっても上書きしない）。
+    { id: 15, html_url: 'https://github.com/acme/repo/pull/7#issuecomment-15', body: `${findingUrl}\n決定: コーダーに修正依頼`, author_association: 'NONE' },
+  ]);
+  const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
+  assert.deepEqual(payload.findings, [{
+    url: findingUrl,
+    path: 'app/unchanged.py',
+    headRefOid: HEAD1,
+    line_anchor: 'x = 1',
+    aspect: 'Correctness',
+    comment: findingBody,
+    decision: `${findingUrl}\n決定: 無視\n理由: 実害度1`,
+    disposition: 'ignored',
+  }]);
+});
+
+test('prior-findings fails closed when a thread has more than 100 comments or GraphQL fails, and does not write --output', () => {
+  withTempDir('gh-maestro-prior-findings-', (dir) => {
+    const output = path.join(dir, 'prior.json');
+    const tooMany = priorDeps([[[
+      priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a()' }), hasNextPage: true }),
+    ], null]]);
+    const r1 = threads.main(['prior-findings', '--pr', '7', '--repo', 'acme/repo', '--output', output], tooMany);
+    assert.equal(r1.code, 1);
+    assert.match(r1.stderr, /100件/);
+    const failing = { graphqlExec: () => ({ status: 1, stdout: '', stderr: 'boom' }), listComments: () => ({ status: 0, stdout: '[[]]', stderr: '' }) };
+    const r2 = threads.main(['prior-findings', '--pr', '7', '--repo', 'acme/repo', '--output', output], failing);
+    assert.equal(r2.code, 1);
+    assert.equal(fs.existsSync(output), false);
+  });
+});
+
+test('prior-findings CLI writes a file that loadPriorFindings accepts and prints a count summary', () => {
+  withTempDir('gh-maestro-prior-findings-', (dir) => {
+    const output = path.join(dir, 'prior.json');
+    const deps = priorDeps([[[
+      priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a()' }), replies: ['決定: 無視'] }),
+      priorThread({ id: 2, body: postedBody({ round: 1, finding: 2 }) }),
+    ], null]]);
+    const r = threads.main(['prior-findings', '--pr', '7', '--repo', 'acme/repo', '--output', output], deps);
+    assert.equal(r.code, 0, r.stderr);
+    const loaded = loadPriorFindings(output);
+    assert.equal(loaded.findings.length, 2);
+    assert.deepEqual(JSON.parse(r.stdout), {
+      output, findings: 2, fixed: 0, ignored: 1, deferred: 0, undecided: 1, withoutAnchor: 1,
+    });
+  });
+});
+
+test('prior-findings reads decisions only from repository OWNER / MEMBER / COLLABORATOR replies', () => {
+  const deps = priorDeps([[[
+    priorThread({ id: 1, body: postedBody({ round: 1, finding: 1, head: HEAD1, anchor: 'a()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'NONE' }] }),
+    priorThread({ id: 2, body: postedBody({ round: 1, finding: 2, head: HEAD1, anchor: 'b()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'NONE' }, { body: '決定: 保留Issueに積む', authorAssociation: 'COLLABORATOR' }] }),
+    priorThread({ id: 3, body: postedBody({ round: 1, finding: 3, head: HEAD1, anchor: 'c()' }),
+      replies: [{ body: '決定: 無視', authorAssociation: 'OWNER' }, { body: '決定: コーダーに修正依頼', authorAssociation: 'CONTRIBUTOR' }] }),
+  ], null]]);
+  const payload = threads.collectPriorFindings(7, 'acme/repo', deps);
+  assert.deepEqual(payload.findings.map((f) => f.disposition), [undefined, 'deferred', 'ignored']);
+  assert.equal('decision' in payload.findings[0], false, '権限の無い人の返信は decision にも入れない');
+  assert.doesNotMatch(payload.findings[2].decision, /修正依頼/);
+});

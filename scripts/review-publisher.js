@@ -7,7 +7,7 @@ const { spawnSync } = require('./shared/child-process');
 const { ghApiWithBody, ghErrorDetail } = require('./shared/gh-comments');
 const { parseJsonText } = require('./shared/json-file');
 const { reviewResultMarker } = require('./shared/review-result-marker');
-const { reviewFindingMarker } = require('./shared/review-finding-marker');
+const { reviewFindingMarker, reviewFindingAnchorMarker } = require('./shared/review-finding-marker');
 const { parseFlags } = require('./shared/workspace');
 
 const USAGE = `review-publisher.js — RM finding JSONを検証し、PRレビューとして投稿する
@@ -487,8 +487,18 @@ function publish(payload, options = {}) {
     const postFile = options.postFileReviewFn || postFileComment;
     const postPrLevel = options.postPrLevelReviewFn || postPrLevelComment;
     const postFinal = options.postFinalReviewFn || postFinalReview;
+    // finding マーカーの次の行に、レビューした HEAD・path・line_anchor・観点のマーカーを置く
+    // （再レビューで前回の指摘をスレッドから組み立てるため。review-threads.js prior-findings）。
     const withMarker = (finding, findingNumber = finding.finding_number) => options.artifactBytes
-      ? { ...finding, review_finding_marker: reviewFindingMarker(payload.pr, options.artifactBytes, findingNumber) }
+      ? {
+        ...finding,
+        review_finding_marker: [
+          reviewFindingMarker(payload.pr, options.artifactBytes, findingNumber),
+          reviewFindingAnchorMarker({
+            headRefOid: payload.headRefOid, path: finding.path, line_anchor: finding.line_anchor, aspect: finding.aspect,
+          }),
+        ].join('\n'),
+      }
       : finding;
     for (const finding of result.posted) postInline(payload, withMarker(finding));
     for (const item of result.unresolved) {

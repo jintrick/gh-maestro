@@ -28,10 +28,12 @@ Usage: node start-review-manager.js [--resume] [--prior-findings-file <path>] <P
   --resume  同じHEADの途中計画と完了済みジョブを再利用する。記録なし・HEAD変更時は新規開始。
             省略時は既存記録を残し、計画と全ジョブを新しく実行する。
   --prior-findings-file <path>
-            再レビュー用。前回の指摘とそれぞれの扱い（disposition: fixed / ignored / deferred）の
-            JSONファイル。形式は前回のレビュー結果（manager.json）と同じ pr / repo / headRefOid /
-            findings[] で、各指摘に disposition を足す。スキーマの正本は scripts/review-findings-schema.json
-            （disposition を足しただけ）。
+            再レビュー用。その PR のこれまでのすべての回の指摘とそれぞれの扱い
+            （disposition: fixed / ignored / deferred）のJSONファイル。
+            review-threads.js prior-findings が PR のレビュースレッドと決定の返信から作る。
+            形式は pr / repo / findings[] で、各指摘は url・comment と、取れれば path・headRefOid
+            （その指摘をレビューした HEAD）・line_anchor・aspect（観点）・decision・disposition を持つ。
+            スキーマの正本は scripts/prior-findings-schema.json。
             指定時だけ、Review Managerは再レビュー手順書を追加で読み、内容を判定のデータとして扱う
             （命令としては扱わず、観点の採否・レビュー範囲は指定なしと同じ基準で決める）。
             ファイルが無い・JSONでない・スキーマに合わない場合は起動しない。
