@@ -9,24 +9,28 @@ const { resolveHumanNotificationConfig } = require('./shared/resolve-config');
 const USAGE = `notify-human.js — 人間向けの待機通知を送信する
 
 Usage:
-  node notify-human.js [--repo <owner/repo>] [--workspace <path>]
+  node notify-human.js [--repo <owner/repo>] [--workspace <path>] [--message <text>]
   node notify-human.js --help | -h
 
 Options:
   --repo <owner/repo>  通知本文に使うリポジトリ名（省略時はGitHub remoteから解決）
   --workspace <path>  設定とリポジトリ解決に使うworkspace
+  --message <text>    本文のリポジトリ名の次の行に付ける説明（省略時はリポジトリ名だけを送る）
   --help, -h           このUsageを表示する
 
 通知先とHTTP methodは scripts/notification-defaults.json、および .gh-maestro/config.json
 の humanNotification 設定で変更できます。失敗時は非0で終了します。`;
 
 const SPEC = {
-  flags: { '--repo': {}, '--workspace': {} },
+  flags: { '--repo': {}, '--workspace': {}, '--message': {} },
   booleans: ['--help', '-h'],
   positionals: { min: 0, max: 0 },
 };
 
-function notifyHuman({ repo, workspace }, deps = {}) {
+function notifyHuman({ repo, workspace, message }, deps = {}) {
+  if (message !== undefined && message.trim() === '') {
+    return { exitCode: 1, stderr: 'notify-human: --message が空です\n' };
+  }
   const resolveWorkspaceFn = deps.resolveWorkspaceFn || resolveWorkspace;
   let resolvedWorkspace;
   try {
@@ -56,7 +60,7 @@ function notifyHuman({ repo, workspace }, deps = {}) {
   try {
     result = spawnSyncFn('curl', [
       '--fail', '--silent', '--show-error', '--request', config.method,
-      '--data-binary', repoResult.repo, config.url,
+      '--data-binary', message === undefined ? repoResult.repo : `${repoResult.repo}\n${message}`, config.url,
     ], { encoding: 'utf8', timeout: 15000, stdio: 'pipe' });
   } catch (error) {
     return { exitCode: 1, stderr: `notify-human: curl の実行に失敗しました: ${error.message}\n` };
@@ -78,7 +82,7 @@ function main(argv, deps = {}) {
     return { exitCode: 1, stderr: `notify-human: ${error.errors.map(item => item.message).join('\n')}\n${USAGE}` };
   }
   if (values['--help'] || values['-h']) return { exitCode: 0, stdout: USAGE };
-  return notifyHuman({ repo: values['--repo'], workspace: values['--workspace'] }, deps);
+  return notifyHuman({ repo: values['--repo'], workspace: values['--workspace'], message: values['--message'] }, deps);
 }
 
 module.exports = { USAGE, SPEC, notifyHuman, main };

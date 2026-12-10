@@ -19,7 +19,7 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 
 ### 通知と応答
 
-- 人間への通知はgh-maestro pluginのhook（scripts/orchestrator-stop-hook.js）が送る。/gh-maestroを実行したセッションでは、応答の終了（Stop）、APIエラー（StopFailure）、AskUserQuestionまたはツールの許可画面（PermissionRequest）で通知を30秒後に予約する。人間の入力（UserPromptSubmit）は予約を取り消すが、promptが`<task-notification>`で始まるplugin monitor通知では予約を維持する。PostToolUse / PostToolUseFailure はPermissionRequest由来の予約だけを取り消す。拒否・中断後に人間の入力がなければ通知が届くことがある。orchestratorはnotify-human.jsを自分で実行せず、通知を送った旨も書かない。
+- 人間への通知はgh-maestro pluginのhook（scripts/orchestrator-stop-hook.js）が送る。/gh-maestroを実行したセッションでは、応答の終了（Stop）、APIエラー（StopFailure）、AskUserQuestionまたはツールの許可画面（PermissionRequest）で通知を30秒後に予約する。人間の入力（UserPromptSubmit）は予約を取り消すが、promptが`<task-notification>`で始まるplugin monitor通知では予約を維持する。PostToolUse / PostToolUseFailure はPermissionRequest由来の予約だけを取り消す。拒否・中断後に人間の入力がなければ通知が届くことがある。通知の本文は1行目がリポジトリ名、2行目が種類の説明（Stopは応答終了、StopFailureはエラー種別付きのエラー停止、PermissionRequestはツール名付きの許可待ち）で、応答の文章やツールの入力は載らない。orchestratorはnotify-human.jsを自分で実行せず、通知を送った旨も書かない。
 - 人間に判断を求めない応答は「—」だけにする。例外は工程9の後始末が終わったときで、終わったことを1行で示す。
 - 人間に渡すのは概要であり詳細ではない。概要は落とさず、経緯・根拠一覧・分析・調査結果はチャットに詰めずGitHubへ投稿して在り処を伝える。
 - 懸念・留保は実際にあるものだけを書き、形式のために作らない。

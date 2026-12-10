@@ -70,7 +70,8 @@ test('stop: 記録済みセッションの応答なら notify-human.js を works
     assert.deepEqual(result, { exitCode: 0 });
     assert.equal(spawn.calls.length, 1);
     assert.equal(spawn.calls[0].command, process.execPath);
-    assert.deepEqual(spawn.calls[0].args, [path.join(SCRIPTS_DIR, 'notify-human.js'), '--workspace', env.workspace]);
+    assert.deepEqual(spawn.calls[0].args.slice(0, 3), [path.join(SCRIPTS_DIR, 'notify-human.js'), '--workspace', env.workspace]);
+    assert.equal(spawn.calls[0].args[3], '--message');
   });
 });
 
@@ -84,7 +85,8 @@ test('stop: 記録済みセッションなら、問いで終わらない応答�
       const result = hook.runNotificationHook(input, env.deps({ spawnSyncFn: spawn.fn }));
       assert.deepEqual(result, { exitCode: 0 }, String(message));
       assert.equal(spawn.calls.length, 1, String(message));
-      assert.deepEqual(spawn.calls[0].args, [path.join(SCRIPTS_DIR, 'notify-human.js'), '--workspace', env.workspace]);
+      assert.deepEqual(spawn.calls[0].args.slice(0, 3), [path.join(SCRIPTS_DIR, 'notify-human.js'), '--workspace', env.workspace]);
+    assert.equal(spawn.calls[0].args[3], '--message');
     });
   }
 });
@@ -490,5 +492,106 @@ test('CLI: 実プロセスで、記録と異なるセッションの応答には
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, '');
+  });
+});
+
+function sentMessage(call) {
+  const index = call.args.indexOf('--message');
+  assert.notEqual(index, -1, '--message が渡されていない');
+  return call.args[index + 1];
+}
+
+function notifiedMessage(input) {
+  return withEnv((env) => {
+    env.mark('session-A');
+    const spawn = recordingSpawn();
+    hook.runNotificationHook({ session_id: 'session-A', ...input }, env.deps({ spawnSyncFn: spawn.fn }));
+    assert.equal(spawn.calls.length, 1);
+    return sentMessage(spawn.calls[0]);
+  });
+}
+
+test('通知の種類: 同じ識別子を与えても、3種類の説明は互いに異なる', () => {
+  // error と tool_name に同じ値を与え、入力値の違いではなく種類ごとの説明部分の違いを確かめる。
+  const shared = 'same_id';
+  const messages = [
+    notifiedMessage({ hook_event_name: 'Stop' }),
+    notifiedMessage({ hook_event_name: 'StopFailure', error: shared }),
+    notifiedMessage({ hook_event_name: 'PermissionRequest', tool_name: shared }),
+  ];
+  assert.equal(new Set(messages).size, 3, messages.join(' | '));
+  // 識別子を取り除いても、種類ごとの説明部分が異なる。
+  const stripped = messages.map((message) => message.split(shared).join(''));
+  assert.equal(new Set(stripped).size, 3, stripped.join(' | '));
+});
+
+test('StopFailure: エラー種別を載せる。想定外の形・欠落は unknown にし、自由文を載せない', () => {
+  for (const error of ['rate_limit', 'authentication_failed']) {
+    assert.ok(notifiedMessage({ hook_event_name: 'StopFailure', error }).includes(error), error);
+  }
+  for (const error of ['foo bar\n秘密の内容', 'Rate-Limit', 'x'.repeat(65), 42, undefined]) {
+    const message = notifiedMessage({ hook_event_name: 'StopFailure', error, error_details: '秘密の詳細' });
+    assert.ok(message.includes('unknown'), String(error));
+    assert.ok(!message.includes('秘密'), String(error));
+    assert.ok(!message.includes(String(error)) || error === undefined, String(error));
+  }
+});
+
+test('PermissionRequest: ツール名を載せ、tool_input と想定外のツール名は載せない', () => {
+  const message = notifiedMessage({
+    hook_event_name: 'PermissionRequest', tool_name: 'mcp__server__tool',
+    tool_input: { command: 'rm -rf 秘密のパス' },
+  });
+  assert.ok(message.includes('mcp__server__tool'));
+  assert.ok(!message.includes('秘密'));
+  assert.ok(!message.includes('rm -rf'));
+  for (const tool_name of ['Bash; echo 秘密', 'a'.repeat(129), '', 7, undefined]) {
+    const odd = notifiedMessage({ hook_event_name: 'PermissionRequest', tool_name, tool_input: { command: '秘密' } });
+    assert.ok(!odd.includes('秘密'), String(tool_name));
+    assert.ok(!odd.includes('a'.repeat(129)), String(tool_name));
+  }
+});
+
+test('Stop: 応答の文章を通知に載せない', () => {
+  const message = notifiedMessage({ hook_event_name: 'Stop', last_assistant_message: '秘密の作業内容を完了しました。' });
+  assert.ok(!message.includes('秘密'));
+  assert.ok(!message.includes('作業内容'));
+});
+
+test('予約が重なったら、後から来た通知の種類だけが送られる', () => {
+  withEnv((env) => {
+    env.mark('session-A');
+    const spawn = recordingSpawn();
+    let n = 0;
+    const deps = env.deps({
+      spawnSyncFn: spawn.fn,
+      randomUUIDFn: () => `token-${++n}`,
+      sleepFn: () => {
+        if (n === 1) {
+          hook.runNotificationHook({ session_id: 'session-A', hook_event_name: 'PermissionRequest', tool_name: 'Bash' }, deps);
+        }
+      },
+    });
+    hook.runNotificationHook({ session_id: 'session-A', hook_event_name: 'StopFailure', error: 'rate_limit' }, deps);
+    assert.equal(spawn.calls.length, 1);
+    const message = sentMessage(spawn.calls[0]);
+    assert.ok(message.includes('Bash'));
+    assert.ok(!message.includes('rate_limit'));
+  });
+});
+
+test('文言ファイルが不正なら、修復せず通知もせずエラーにする', () => {
+  withTempDir('ghm-messages-', (root) => {
+    const file = path.join(root, 'messages.json');
+    const valid = { Stop: 'a', StopFailure: 'b {error}', PermissionRequest: 'c {tool}' };
+    for (const broken of [
+      '{bad json', '[]', JSON.stringify({ ...valid, StopFailure: '' }), JSON.stringify({ ...valid, Stop: 1 }),
+      JSON.stringify({ Stop: 'a', StopFailure: 'b' }),
+    ]) {
+      fs.writeFileSync(file, broken, 'utf8');
+      assert.throws(() => hook.loadNotificationMessages(file), String(broken));
+    }
+    fs.writeFileSync(file, JSON.stringify(valid), 'utf8');
+    assert.deepEqual(hook.loadNotificationMessages(file), valid);
   });
 });
