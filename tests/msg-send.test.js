@@ -264,33 +264,33 @@ function sendPlanRevisionAsOrchestrator(workspace, recipient, { issue = '9', pos
   }
 }
 
-// 記録を消すのは配送時（worker-supervisor）。送信側で消すと、依頼が宛先に届かない場合
-// （投稿の失敗・別 Issue への投稿）に記録だけが消え、承認済みの実装が計画中の扱いになる。
-test('--plan-revision は投稿に失敗しても宛先の実装承認記録を残す', () => {
+// 記録を計画中に変えるのは配送時（worker-supervisor）。送信側で変えると、依頼が宛先に届かない
+// 場合（投稿の失敗・別 Issue への投稿）に記録だけが変わり、承認済みの実装が計画中の扱いになる。
+test('--plan-revision は投稿に失敗しても宛先の記録を実装中のまま残す', () => {
   withTempDir(workspace => {
-    const { writeImplementationApproval, readImplementationApproval } = require('../scripts/shared/implementation-approval');
+    const { writeModelPhase, readModelPhase } = require('../scripts/shared/model-phase');
     const workerName = 'issue-9-coder';
     writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
-    writeImplementationApproval(workspace, workerName);
+    writeModelPhase(workspace, workerName, 'implementation');
     const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { postStatus: 1 });
     assert.equal(r.code, 1);
     assert.equal(r.posted, true);
-    assert.ok(readImplementationApproval(workspace, workerName), '届いていない依頼で承認記録を消してはならない');
+    assert.equal(readModelPhase(workspace, workerName), 'implementation', '届いていない依頼で記録を計画中に変えてはならない');
   });
 });
 
 test('orchestrator の --plan-revision は宛先ワーカーの Issue と違う Issue へは投稿しない', () => {
   withTempDir(workspace => {
-    const { writeImplementationApproval, readImplementationApproval } = require('../scripts/shared/implementation-approval');
+    const { writeModelPhase, readModelPhase } = require('../scripts/shared/model-phase');
     const workerName = 'issue-9-coder';
     writeWorkersJson(workspace, { [workerName]: { agentId: 'claude', issue: 9, skill: 'gh-maestro-coder' } });
-    writeImplementationApproval(workspace, workerName);
+    writeModelPhase(workspace, workerName, 'implementation');
     // worker-supervisor はワーカーの Issue だけを走査するため、Issue 999 への依頼は届かない
     const r = sendPlanRevisionAsOrchestrator(workspace, workerName, { issue: '999' });
     assert.equal(r.code, 1);
     assert.equal(r.posted, false, '届かない Issue へ依頼を投稿してはならない');
     assert.match(r.errLines.join('\n'), /#999/);
-    assert.ok(readImplementationApproval(workspace, workerName));
+    assert.equal(readModelPhase(workspace, workerName), 'implementation');
   });
 });
 

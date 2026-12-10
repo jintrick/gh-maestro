@@ -77,12 +77,7 @@ const {
 } = require('./shared/worker-report-check');
 const { atomicWriteJson } = require('./shared/atomic-write');
 const { readContract, clearContract } = require('./shared/response-contract');
-const {
-  readImplementationApproval,
-  removeImplementationApproval,
-  writeImplementationApproval,
-  implementationApprovalPath,
-} = require('./shared/implementation-approval');
+const { readModelPhase, writeModelPhase, modelPhasePath } = require('./shared/model-phase');
 const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const closedPrGuard = require('./shared/closed-pr-guard');
 const { ARTIFACTS, legacyWorkerOwner, recordPath, recordRoot } = require('./shared/record-paths');
@@ -432,21 +427,27 @@ function loadWorkers(workspace) {
 // 休止するのを待って次のスキャンサイクルでresumeする。
 
 /**
- * 計画修正の依頼を届けられなかったとき、配送の前に消した承認記録を元の内容で書き戻す。
- * 書き戻せなければ orchestrator に1回知らせる。通知の失敗は配送の結果を変えない。
+ * 計画修正の依頼を届けてワーカーが計画用の引数で動き出した後、記録を計画中に変える。
+ * 書けなければ、記録（実装中のまま）と動いているモデルが食い違うことを orchestrator に1回知らせる。
+ * 依頼は届いているので、書けなくても配送の結果は変えない。通知の失敗も配送の結果を変えない。
  */
-function restoreApprovalAfterFailedPlanRevision({ workspace, workerName, issue, approval }) {
+function markPlanningAfterPlanRevisionDelivered({ workspace, workerName, issue }) {
   try {
-    writeImplementationApproval(workspace, workerName, { approvedAt: approval.approvedAt });
+    writeModelPhase(workspace, workerName, 'planning');
     return;
   } catch (error) {
-    const recordPath = implementationApprovalPath(workspace, workerName);
-    const body = `⚠️ ワーカー "${workerName}" へ計画修正の依頼を届けられず、配送の前に消した実装承認記録も書き戻せませんでした（記録ファイル: ${recordPath}、エラー: ${error.message}）。依頼は再試行されますが、記録が失われたため、このワーカーの次の再開は承認前と同じ計画用の引数になります。承認済みのまま実装を続けさせるなら、工程6の set-response-contract.js で承認を記録し直してください。`;
+    let recordPath;
+    try {
+      recordPath = modelPhasePath(workspace, workerName);
+    } catch (pathError) {
+      recordPath = `(パスを解決できません: ${pathError.message})`;
+    }
+    const body = `⚠️ ワーカー "${workerName}" へ計画修正の依頼を届け、ワーカーは計画用の引数で計画を直していますが、計画中の記録を書き込めませんでした（記録ファイル: ${recordPath}、エラー: ${error.message}）。記録は実装中のままなので、このワーカーへの次の通常のメッセージは実装用の引数で再開されます。計画を直させ続けるなら、差し戻しも msg-send.js --plan-revision で送ってください。`;
     const notifyIssue = issue || (/^issue-(\d+)-/.exec(workerName)?.[1] || null);
     try {
       _notifyOrchestrator({ workspace, issue: notifyIssue, body });
     } catch {
-      // 通知の失敗は配送の結果を変えない（配送は resume-failed として再試行される）
+      // 通知の失敗は配送の結果を変えない（依頼は届いている）
     }
   }
 }
@@ -461,8 +462,8 @@ function restoreApprovalAfterFailedPlanRevision({ workspace, workerName, issue, 
  * @param {object} params
  * @param {string} params.workerName
  * @param {string|null} params.agentId
- * @param {'planning'|null} [params.modelPhase] - workers.json に初回起動時に記録された計画状態。
- *   計画修正の依頼（kind: plan-revision）の配送はこの値に依存せず計画用の引数で再開する。
+ * @param {'planning'|null} [params.modelPhase] - workers.json の旧形式の modelPhase。
+ *   計画中／実装中の記録（scripts/shared/model-phase.js）が無い旧形式のワーカーの読み替えにだけ使う。
  * @param {object} params.message    - { from, body }
  * @param {string} params.workspace
  * @param {string} params.homedir
@@ -487,27 +488,26 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
 
   let launchAgentConfig = agentConfig;
   const isCoderRole = skill === 'gh-maestro-coder' || skill === 'gh-maestro-senior-coder';
-  // 計画修正の依頼（msg-send.js --plan-revision。ワーカー自身または orchestrator が送る）を
-  // 配送するときは、承認記録の有無や modelPhase によらず計画用の引数で再開し、起動の直前に
-  // 承認記録を消す。記録を消すのを送信側でなく配送側にしているのは、投稿の失敗や別 Issue への
-  // 投稿で、依頼が届かないまま記録だけが消えることを防ぐため。
+  // coder / senior-coder のモデルは、計画中／実装中の記録（scripts/shared/model-phase.js）
+  // だけで選ぶ。計画修正の依頼（msg-send.js --plan-revision。ワーカー自身または orchestrator が
+  // 送る）を配送するときは計画用の引数で再開し、ワーカーの生存を確認した後に記録を計画中に
+  // 変える（起動に失敗したら記録は変わらない）。記録を変えるのを送信側でなく配送側にしているのは、
+  // 投稿の失敗や別 Issue への投稿で、依頼が届かないまま記録だけが変わることを防ぐため。
+  // 依頼の配送でも記録を先に読むのは、壊れた記録を黙って上書き（自動修復）しないため。
   const isPlanRevisionDelivery = isCoderRole && parseMarker(message.body || '')?.kind === 'plan-revision';
-  if (isPlanRevisionDelivery) {
-    launchAgentConfig = selectAgentConfigForModelPhase(agentConfig, 'planning');
-  } else if (isCoderRole && modelPhase === 'planning') {
-    let approval;
+  if (isCoderRole) {
+    let currentPhase;
     try {
-      approval = readImplementationApproval(workspace, workerName);
+      currentPhase = readModelPhase(workspace, workerName, { legacyWorkersModelPhase: modelPhase });
     } catch (error) {
       return {
         success: false,
         method: 'resume-failed',
-        error: `実装承認記録を確認できないため resume を中止しました: ${error.message}`,
+        error: `計画中／実装中の記録を確認できないため resume を中止しました: ${error.message}`,
       };
     }
-    if (!approval) {
-      launchAgentConfig = selectAgentConfigForModelPhase(agentConfig, 'planning');
-    }
+    const launchPhase = isPlanRevisionDelivery ? 'planning' : currentPhase;
+    launchAgentConfig = selectAgentConfigForModelPhase(agentConfig, launchPhase);
   }
 
   if (repo) {
@@ -586,35 +586,6 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
     contractArg = JSON.stringify({ ...contract, sinceTimestamp });
   }
 
-  // 承認記録を消せないまま計画用の引数で再開すると、次の再開（承認前の追加指示など）が
-  // 実装用の引数に戻ってしまう。消せなければ起動せず、配送失敗として再試行に乗せる。
-  // 消す前に内容を読んでおき、起動・生存確認・workers.json 更新のどれかに失敗したら
-  // 書き戻す（届かなかった依頼で承認記録だけが失われないようにする）。
-  let approvalBeforePlanRevision = null;
-  if (isPlanRevisionDelivery) {
-    try {
-      approvalBeforePlanRevision = readImplementationApproval(workspace, workerName);
-      removeImplementationApproval(workspace, workerName);
-    } catch (error) {
-      return {
-        success: false,
-        method: 'resume-failed',
-        error: `計画修正の依頼を配送できません。${error.message}`,
-      };
-    }
-  }
-  // 書き戻すのは、ワーカーが計画用の引数で動いていない（起動の例外・起動後の生存確認の失敗）
-  // ときに限る。起動後に workers.json の更新だけが失敗したときは、ワーカーは既に計画用の
-  // モデルで動いているので書き戻さない（書き戻すと、その後の差し戻しが実装用のモデルで届く）。
-  const failDeliveryBeforeWorkerRuns = (error) => {
-    if (approvalBeforePlanRevision) {
-      restoreApprovalAfterFailedPlanRevision({
-        workspace, workerName, issue, approval: approvalBeforePlanRevision,
-      });
-    }
-    return { success: false, method: 'resume-failed', error };
-  };
-
   let launched;
   try {
     launched = launchAgentHeadless({
@@ -642,7 +613,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       },
     });
   } catch (e) {
-    return failDeliveryBeforeWorkerRuns(`プロセス起動失敗: ${e.message}`);
+    return { success: false, method: 'resume-failed', error: `プロセス起動失敗: ${e.message}` };
   }
 
   // spawn が pid を返したことは、起動先プロセスが生存し続けていることを保証しない
@@ -650,7 +621,14 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   // 放置された）。短い猶予を置いてから生存確認する。
   _sleep(RESUME_LIVENESS_GRACE_MS);
   if (_parentLiveness.observe(launched.processRef) !== 'alive') {
-    return failDeliveryBeforeWorkerRuns(`resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`);
+    return { success: false, method: 'resume-failed', error: `resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}` };
+  }
+
+  // ワーカーが計画用の引数で動き出したので、記録を計画中に変える。workers.json の更新より
+  // 前に行うのは、更新だけが失敗したとき（ワーカーは計画用のモデルで動いている）にも記録を
+  // 動いているモデルに合わせるため。
+  if (isPlanRevisionDelivery) {
+    markPlanningAfterPlanRevisionDelivered({ workspace, workerName, issue });
   }
 
   // 登録（workers.json）と開始の記録に同じ時刻を使う。別々に採ると数ミリ秒ずれ、

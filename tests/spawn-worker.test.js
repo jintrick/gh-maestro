@@ -26,6 +26,7 @@ const readStateLib = require('../scripts/shared/read-state');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
 const { isRolelessWorkerName: sharedIsRolelessWorkerName } = require('../scripts/shared/roleless-worker');
 const { createFakeGh } = require('./helpers/fake-gh');
+const { readModelPhase, modelPhasePath } = require('../scripts/shared/model-phase');
 const fs = require('fs');
 const os = require('os');
 
@@ -165,7 +166,7 @@ function parseRejects(args, pattern) {
 // headless起動になったため WEZTERM_PANE は不要。引数バリデーションの検証には追加の環境変数は要らない。
 const BASE_ENV = {};
 
-test('spawn-worker: coderの初回argvはagy基底引数を保ち、planExtraArgsのモデルを使う', () => {
+function spawnPlanModelCoder({ beforeRun } = {}) {
   const workspace = tempDirScope.mkdtemp('ghm-spawn-plan-model-');
   copyGitTemplate(workspace);
   const home = path.join(workspace, 'home');
@@ -194,6 +195,7 @@ test('spawn-worker: coderの初回argvはagy基底引数を保ち、planExtraArg
       { match: { prefix: ['api', '--method', 'GET', 'repos/test/maestro/issues/725/comments'] }, stdout: '[[]]' },
     ],
   });
+  if (beforeRun) beforeRun(workspace);
   const result = run([
     '--skill', 'gh-maestro-senior-coder', '--issue', '725', '--description', 'model-check',
     '--repo', 'test/maestro', '--workspace', workspace, '--agent', 'agy-flash',
@@ -205,7 +207,11 @@ test('spawn-worker: coderの初回argvはagy基底引数を保ち、planExtraArg
     GHM_TEST_CAPTURE_AGENT_ARGV: captureFile,
     GHM_TEST_SKILL_FILE: skillFile,
   });
+  return { workspace, result, captureFile, fakeGh };
+}
 
+test('spawn-worker: coderの初回argvはagy基底引数を保ち、planExtraArgsのモデルを使う', () => {
+  const { workspace, result, captureFile, fakeGh } = spawnPlanModelCoder();
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const [argvLine] = fs.readFileSync(captureFile, 'utf8').trim().split(/\r?\n/);
   const argv = JSON.parse(argvLine);
@@ -216,10 +222,23 @@ test('spawn-worker: coderの初回argvはagy基底引数を保ち、planExtraArg
   assert.equal(argv.includes('gemini-3.8-flash-medium'), false);
   assert.equal(argv.at(-2), '--print', 'agy promptFlag remains present after extraArgs resolution');
 
-  const workers = JSON.parse(fs.readFileSync(path.join(workspace, '.gh-maestro', 'workers.json'), 'utf8'));
-  assert.equal(workers['issue-725-senior-coder-model-check'].modelPhase, 'planning');
+  assert.equal(readModelPhase(workspace, 'issue-725-senior-coder-model-check'), 'planning');
   assert.ok(fakeGh.readCalls().length >= 2);
   assert.ok(fakeGh.readCalls().every(call => path.resolve(call.executable) === path.resolve(fakeGh.executablePath)));
+});
+
+// 計画中の記録が無いまま起動すると、旧形式のワーカーとして実装用の引数で再開されてしまう。
+test('spawn-worker: coderの計画中の記録を書けなければエージェントを起動しない', () => {
+  const workerName = 'issue-725-senior-coder-model-check';
+  const { workspace, result, captureFile } = spawnPlanModelCoder({
+    beforeRun: ws => fs.mkdirSync(modelPhasePath(ws, workerName), { recursive: true }),
+  });
+
+  assert.notEqual(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(fs.existsSync(captureFile), false, 'エージェントを起動してはならない');
+  const workersFile = path.join(workspace, '.gh-maestro', 'workers.json');
+  const workers = fs.existsSync(workersFile) ? JSON.parse(fs.readFileSync(workersFile, 'utf8')) : {};
+  assert.equal(workerName in workers, false);
 });
 
 // 生存判定を注入して、実プロセスに触れずに stale 判定だけを検証する

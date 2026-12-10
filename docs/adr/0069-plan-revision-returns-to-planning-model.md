@@ -4,6 +4,8 @@ normative-file: skills/gh-maestro-orchestrator/SKILL.md
 
 # 実装中に計画に無い判断が要ったら、orchestratorを通さずスクリプトで計画用のモデルへ戻す
 
+この判断は `docs/adr/0070-coder-model-phase-single-record.md` で覆された
+
 ## 決めたこと
 
 coder・senior-coder の実装担当は、計画の前提が実物と違ったとき、または計画に無い外から見える動き・ファイル・関数の引数や戻り値を決める必要が出たとき、自分で考えて決めずに計画修正の依頼を送って止まる。依頼を送ると実装承認記録が消え、依頼は送ったワーカー自身へ配送され、同じ会話を計画用のモデルで再開して計画を直す。orchestrator は依頼を受け取らず、修正版の計画が届いたときに工程5で評価するだけである。
