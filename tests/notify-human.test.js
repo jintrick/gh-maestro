@@ -147,3 +147,33 @@ test('parse errors reject positionals and do not fall through to sending', () =>
   assert.match(result.stderr, /位置引数/);
 });
 
+
+test('--message はリポジトリ名の次の行に付けて、1つの curl data 引数で送る', () => {
+  let called;
+  const result = main(['--repo', 'owner/project', '--message', '説明 with space'], {
+    resolveRepoFn: ({ repo }) => ({ ok: true, repo }),
+    resolveConfigFn: () => ({ url: 'https://ntfy.sh/topic', method: 'POST' }),
+    spawnSyncFn: (...args) => { called = args; return { status: 0, stderr: '' }; },
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(called[1], [
+    '--fail', '--silent', '--show-error', '--request', 'POST',
+    '--data-binary', 'owner/project\n説明 with space', 'https://ntfy.sh/topic',
+  ]);
+});
+
+test('空の --message は送信せずエラーにする', () => {
+  for (const message of ['', '  ']) {
+    const result = main(['--repo', 'owner/project', '--message', message], {
+      resolveRepoFn: ({ repo }) => ({ ok: true, repo }),
+      resolveConfigFn: () => ({ url: 'https://ntfy.sh/topic', method: 'POST' }),
+      spawnSyncFn: () => assert.fail('must not send'),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.match(result.stderr, /--message/);
+  }
+});
+
+test('Usage が --message を説明している', () => {
+  assert.match(USAGE, /--message <text>/);
+});

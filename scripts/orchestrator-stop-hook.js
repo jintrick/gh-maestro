@@ -35,14 +35,16 @@ Usage:
   node orchestrator-stop-hook.js --cancel   PostToolUse / PostToolUseFailure / UserPromptSubmit hook として予約を取り消す
   node orchestrator-stop-hook.js --help | -h
 
-hook の入力JSON（session_id, cwd）を標準入力から読む（TTYならエラー）。
+hook の入力JSON（session_id, cwd, hook_event_name, error, tool_name）を標準入力から読む（TTYならエラー）。
 workspace は CLAUDE_PROJECT_DIR、なければhook入力の cwd から解決する。
 session_id が /gh-maestro のセッション初期化で記録されたIDと一致するときだけ動く。
 一致しないとき・記録が無いときは何もせず終了コード0。
 
 予約（引数なし）: Stop、StopFailure、PermissionRequest で30秒後の通知を予約して待つ。
   待つあいだに次の予約か --cancel があれば、通知せず終了する。何も起きなければ
-  notify-human.js を1回実行する。
+  notify-human.js を1回実行する。通知の本文は1行目がリポジトリ名、2行目が種類の説明
+  （応答終了／StopFailure のエラー種別／PermissionRequest のツール名。文言は
+  notification-messages.json）。応答の文章と tool_input は載せない。
 取り消し（--cancel）: 人間の UserPromptSubmit はすべての予約を、PostToolUse /
   PostToolUseFailure は PermissionRequest 由来の予約だけを取り消す。plugin monitor の
   task-notification による UserPromptSubmit は予約を維持し、宣言済み手順書があれば
@@ -60,6 +62,12 @@ const SPEC = {
 const MARKER_FILE = 'orchestrator-claude-session.json';
 const PENDING_FILE = 'orchestrator-pending-notification.json';
 const NOTIFY_DELAY_MS = 30000;
+const MESSAGES_FILE = path.join(__dirname, 'notification-messages.json');
+const MESSAGE_KINDS = ['Stop', 'StopFailure', 'PermissionRequest'];
+// 通知の送り先は公開の topic になりうる。hook入力の自由な文字列をそのまま載せず、
+// 想定した形の識別子だけを載せる。
+const ERROR_KIND_PATTERN = /^[a-z_]{1,64}$/;
+const TOOL_NAME_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 function pendingPath(workspace, runtimeRootOverride) {
   return path.join(workspaceRuntimeDir(workspace, runtimeRootOverride), PENDING_FILE);
@@ -83,6 +91,44 @@ function readPendingToken(filePath) {
     throw new Error(`通知の予約が不正です: ${filePath}`);
   }
   return data.token;
+}
+
+/**
+ * 通知の文言テンプレートを読む。3種類すべてに空でない文字列が必要で、足りなければ修復せず例外にする。
+ *
+ * @param {string} [filePath]
+ * @returns {{Stop:string, StopFailure:string, PermissionRequest:string}}
+ */
+function loadNotificationMessages(filePath = MESSAGES_FILE) {
+  const data = readJsonFile(filePath);
+  if (!data || typeof data !== 'object' || MESSAGE_KINDS.some(
+    (kind) => typeof data[kind] !== 'string' || data[kind].trim() === '')) {
+    throw new Error(`通知の文言ファイルが不正です: ${filePath}`);
+  }
+  return data;
+}
+
+/**
+ * hook入力から通知に付ける説明を作る。載せるのは、種類（hook_event_name）、
+ * StopFailure のエラー種別（error）、PermissionRequest のツール名（tool_name）だけ。
+ * 応答の文章（last_assistant_message）、error_details、tool_input は読まない。
+ * error / tool_name が想定した形でなければ載せず、代わりの語にする。
+ *
+ * @param {object} input hook入力
+ * @param {object} templates loadNotificationMessages() の結果
+ * @returns {string}
+ */
+function buildNotificationMessage(input, templates) {
+  if (input.hook_event_name === 'StopFailure') {
+    const error = typeof input.error === 'string' && ERROR_KIND_PATTERN.test(input.error) ? input.error : 'unknown';
+    return templates.StopFailure.replaceAll('{error}', error);
+  }
+  if (input.hook_event_name === 'PermissionRequest') {
+    const tool = typeof input.tool_name === 'string' && TOOL_NAME_PATTERN.test(input.tool_name)
+      ? input.tool_name : '不明なツール';
+    return templates.PermissionRequest.replaceAll('{tool}', tool);
+  }
+  return templates.Stop;
 }
 
 function markerPath(workspace, runtimeRootOverride) {
@@ -171,6 +217,8 @@ function runNotificationHook(input, deps = {}) {
   if (input.hook_event_name === 'Stop' && typeof input.last_assistant_message === 'string'
     && input.last_assistant_message.trimEnd().endsWith('—')) return { exitCode: 0 };
 
+  const message = buildNotificationMessage(input, deps.notificationMessages || loadNotificationMessages());
+
   const file = pendingPath(workspace, deps.runtimeRoot);
   const token = (deps.randomUUIDFn || crypto.randomUUID)();
   atomicWriteJson(file, {
@@ -186,7 +234,7 @@ function runNotificationHook(input, deps = {}) {
 
   const spawnSyncFn = deps.spawnSyncFn || spawnSync;
   const result = spawnSyncFn(process.execPath, [
-    path.join(deps.scriptsDir || __dirname, 'notify-human.js'), '--workspace', workspace,
+    path.join(deps.scriptsDir || __dirname, 'notify-human.js'), '--workspace', workspace, '--message', message,
   ], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 });
   if (!result || result.error || result.status !== 0) {
     const detail = result?.error?.message || String(result?.stderr || '').trim() || `exit ${result?.status}`;
@@ -286,7 +334,7 @@ function main(argv = process.argv.slice(2), options = {}) {
 }
 
 module.exports = {
-  USAGE, SPEC, MARKER_FILE, PENDING_FILE, NOTIFY_DELAY_MS, markerPath, pendingPath, readPendingToken,
+  USAGE, SPEC, MARKER_FILE, MESSAGES_FILE, loadNotificationMessages, buildNotificationMessage, PENDING_FILE, NOTIFY_DELAY_MS, markerPath, pendingPath, readPendingToken,
   runCancelHook, markOrchestratorSession, readMarkedSessionId,
   parseHookInput, runNotificationHook, main,
 };

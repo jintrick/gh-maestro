@@ -1,0 +1,5 @@
+{
+  "Stop": "応答が終わりました",
+  "StopFailure": "エラーで止まりました: {error}",
+  "PermissionRequest": "許可を待っています: {tool}"
+}
