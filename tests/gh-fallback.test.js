@@ -1,9 +1,12 @@
 'use strict';
 
-const { test } = require('node:test');
+const { test, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 
 const ghFallback = require('../scripts/shared/gh-fallback');
+
+// 先行テストの GraphQL 注入を持ち越さない（Issue #844）。undefined を渡すと注入を解除するだけで、実 gh を呼ぶ既定へは戻らない。注入し忘れたテストは実 gh を呼ばず失敗する。
+beforeEach(() => ghFallback._setGraphqlExec(undefined));
 
 // ── isRetryableGhFailure ─────────────────────────────────────────────────
 

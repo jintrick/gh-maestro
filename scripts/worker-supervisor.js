@@ -37,6 +37,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
+const { isExistingWorkspaceDirectory } = require('./shared/storage-layout');
 const { normalizeWorkerEntry } = require('./shared/worker-entry');
 const { resolveAgentConfig } = require('./shared/resolve-config');
 const { resolveAdapter } = require('./shared/inbox-adapters');
@@ -65,7 +66,8 @@ const { runningLegacyWorkerSupervisorPids } = require('./shared/worker-superviso
 
 // テスト注入。既定は実装。
 let _parentLiveness = processLiveness;
-let _parentDeathExit = (code) => process.exit(code);
+const defaultParentDeathExit = (code) => process.exit(code);
+let _parentDeathExit = defaultParentDeathExit;
 let _recordCycleEvent = recordCycleEvent;
 
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
@@ -101,7 +103,7 @@ const USAGE = `worker-supervisor.js — 全ワーカーのGitHub Issueインボ�
 Usage: node worker-supervisor.js --workspace <path> [--interval <sec>] [--force] [--once]
 
 Options:
-  --workspace <path>     ワークスペースパス（必須）
+  --workspace <path>     ワークスペースパス（必須。存在するディレクトリであること。無ければ何も作らず code 1）
   --interval <sec>       ポーリング間隔（秒、既定: ${DEFAULT_INTERVAL_SEC}）
   --hang-threshold-sec <sec>
                          ハング判定の閾値（秒、ログ更新がこの時間以上止まったら通知。既定: 1200=20分）
@@ -851,6 +853,18 @@ function main(argsOverride, opts = {}) {
   if (!workspace) {
     writeErr('worker-supervisor: ワークスペースを解決できません。--workspace を指定するか、.gh-maestro/ のあるディレクトリで実行してください。');
     return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '' };
+  }
+
+  // 存在しない作業フォルダでは lease 取得（mkdir -p）や gh 呼び出しへ進ませない。
+  // 確認できないときも安全と判定できないため、起動を中止する（フェイルクローズ）。
+  try {
+    if (!isExistingWorkspaceDirectory(workspace)) {
+      writeErr(`worker-supervisor: ワークスペースのディレクトリが存在しません: ${workspace}`);
+      return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease: null };
+    }
+  } catch (error) {
+    writeErr(`worker-supervisor: ワークスペースの存在を確認できないため起動を中止しました: ${error.message}`);
+    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease: null };
   }
 
   // intervalMs/hangThresholdMs は lease 拒否・例外時の早期 return でも参照するため、
@@ -1982,10 +1996,10 @@ module.exports = {
   _setNotifyOrchestrator: (fn) => { _notifyOrchestrator = fn; },
   // 実装を直接参照（テストが注入を戻す際の復元用。PR #251 の引数検証テストから使う）
   _notifyOrchestrator,
-  _setReadContract: (fn) => { _readContract = fn; },
-  _setClearContract: (fn) => { _clearContract = fn; },
+  _setReadContract: (fn) => { _readContract = fn || readContract; },
+  _setClearContract: (fn) => { _clearContract = fn || clearContract; },
   _setParentLiveness: (value) => { _parentLiveness = value || processLiveness; },
-  _setParentDeathExit: (fn) => { _parentDeathExit = fn; },
+  _setParentDeathExit: (fn) => { _parentDeathExit = fn || defaultParentDeathExit; },
   _setRecordCycleEvent: (fn) => { _recordCycleEvent = fn || recordCycleEvent; },
   main,
   observeOrchestratorMsgPoll,

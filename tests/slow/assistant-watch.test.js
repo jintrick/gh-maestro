@@ -1,6 +1,6 @@
 'use strict';
 
-const { test, describe } = require('node:test');
+const { test, describe, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -53,6 +53,15 @@ function stubOk(overrides = {}) {
     if (k === 'ghPrView') watch._setGhPrView(v);
   });
 }
+
+// 各テストを同じ基準状態から始める。先行テストの writeState 失敗注入や通知の差し替えを
+// 持ち越さない（Issue #844）。通知の実プロセス（msg-send.js）は起動しない。
+function resetWatchMocks() {
+  stubOk();
+  watch._setNotifyOrchestrator(watch._notifyOrchestrator);
+  watch._setNotifySpawn(() => ({ status: 0, stdout: '', stderr: '' }));
+}
+beforeEach(resetWatchMocks);
 
 function commentEntry({ id, from, to = 'orchestrator', body }) {
   const marker = JSON.stringify({ v: 1, to, from });

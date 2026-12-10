@@ -293,12 +293,20 @@ function resetAllMocks() {
   // _notifyOrchestrator は実装を復元する（先行テストの _setNotifyOrchestrator 注入が残留すると、
   // 実関数経由の引数検証テストが素通ししてしまう）。
   supervisor._setNotifyOrchestrator(supervisor._notifyOrchestrator);
+  // このファイルのテストが個別に差し替える残りの注入点も既定へ戻す。
+  // 戻し忘れると、後続スイートのテストが先行テストの注入を持ち越す（Issue #844）。
+  workerLiveness._setLiveness(null);
+  supervisor._setRecordCycleEvent(null);
+  supervisor._setParentDeathExit(null);
+  supervisor._setReadContract(null);
+  supervisor._setClearContract(null);
 }
 
 resetAllMocks();
+// どのスイート・どの実行順でも、各テストは必ず初期状態から始める。
+beforeEach(() => resetAllMocks());
 
 describe('Review Manager stop monitoring', () => {
-  beforeEach(() => resetAllMocks());
 
   test('manager.running作成前に停止したstale起動予約からPRの停止を通知し、既存cursorへ世代を保存する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
@@ -792,10 +800,18 @@ describe('CLI argument validation', () => {
   });
 
   test('存在しないワークスペースパスで code 1', () => {
-    // 実在しないパスを指定した場合、CWD フォールバックも効かない（/nonexistent/... 配下に CWD は無い）
-    const r = runMain(['--workspace', '/nonexistent/path/12345']);
-    assert.equal(r.code, 1);
-    assert.equal(r.runOnce, null);
+    // 先行テストから gh 成功のモックが持ち越された状態でも、存在確認で止まり
+    // フォルダ作成も gh 呼び出しも起こさないこと。実在しないパスは一時ディレクトリの下に取る。
+    withTempDir((dir) => {
+      let ghCalls = 0;
+      supervisor._setGhRepoView(() => { ghCalls += 1; return { status: 0, stdout: 'test/repo\n', stderr: '' }; });
+      const missingRoot = path.join(dir, 'nonexistent');
+      const r = runMain(['--workspace', path.join(missingRoot, 'ws')]);
+      assert.equal(r.code, 1);
+      assert.equal(r.runOnce, null);
+      assert.equal(ghCalls, 0);
+      assert.equal(fs.existsSync(missingRoot), false);
+    });
   });
 
   test('--force: 名乗りなしのときは code 1（Issue #384）', () => {
@@ -1076,7 +1092,6 @@ describe('loadWorkers', () => {
 // 配送は常にresume（プロセスの起動/再開）のみを経路とする。
 
 describe('Delivery', () => {
-  beforeEach(() => resetAllMocks());
 
   test('deliverMessage: PIDが生存していても旧形式のワーカー記録は持ち主なしとして止まらずresumeへ進む', () => {
     withTempDir((dir) => {
@@ -1176,7 +1191,6 @@ describe('resume配線（休止中のセッション再開系ワーカー）', (
   }
 
   beforeEach(() => {
-    resetAllMocks();
     // resume直後の生存確認は既定で「生きている」とする（個別テストで上書きする）
     setWorkerAlive(() => true);
   });
@@ -1690,7 +1704,6 @@ describe('shouldRetry', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('runOnce scan and deliver cycle', () => {
-  beforeEach(() => resetAllMocks());
 
   test('orchestrator msg-poll の一時停止中はworker-supervisorを保ち、新しいliveness世代へ再接続する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
@@ -1725,7 +1738,6 @@ describe('runOnce scan and deliver cycle', () => {
   test('msg-poll再接続期限を過ぎたらworker-supervisor leaseを解放して正常終了する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const originalNow = Date.now;
-    const originalExit = (code) => process.exit(code);
     let now = 10_000;
     Date.now = () => now;
     supervisor._setParentDeathExit((code) => { throw new Error(`supervisor-exit:${code}`); });
@@ -1748,7 +1760,7 @@ describe('runOnce scan and deliver cycle', () => {
       });
     } finally {
       Date.now = originalNow;
-      supervisor._setParentDeathExit(originalExit);
+      supervisor._setParentDeathExit(null);
     }
   });
 
@@ -2469,7 +2481,6 @@ describe('runOnce scan and deliver cycle', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Hang detection', () => {
-  beforeEach(() => resetAllMocks());
 
   test('ハング検知→通知: ワーカー生存＋ログmtime閾値超過で orchestartor に通知する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
@@ -2993,7 +3004,6 @@ describe('Hang detection', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Stale report detection（居座り検知）', () => {
-  beforeEach(() => resetAllMocks());
 
   const START_TIME = '2026-07-25T00:00:00.000Z';
 
@@ -3425,7 +3435,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     };
   }
 
-  beforeEach(() => resetAllMocks());
 
   test('停止ワーカー検知→通知: 報告済みの停止ワーカーを検知して通知する（報告状況: 報告済み）', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
@@ -3975,7 +3984,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Reliability: restart continuity', () => {
-  beforeEach(() => resetAllMocks());
 
   test('再起動後もカーソルから継続できる', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
@@ -4044,7 +4052,6 @@ describe('Reliability: restart continuity', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Duplicate delivery prevention', () => {
-  beforeEach(() => resetAllMocks());
 
   });
 
