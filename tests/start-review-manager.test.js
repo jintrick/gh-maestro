@@ -344,10 +344,10 @@ test('startReviewManager: ログパスはfactory仕様のlogPath（worker-logs�
 
 function validPriorFindings(disposition = 'ignored') {
   return {
-    pr: 7, repo: 'o/r', headRefOid: 'abc123',
+    pr: 7, repo: 'o/r',
     findings: [{
-      aspect: 'Correctness', path: 'a.js', line_anchor: 'const a = 1;', summary: 's', severity: 'MAJOR',
-      severity_rationale: 'r', body: 'b', verified_references: ['a.js:1'], disposition,
+      url: 'https://github.com/o/r/pull/7#discussion_r1', path: 'a.js', headRefOid: 'abc123',
+      line_anchor: 'const a = 1;', comment: 'posted body', decision: '決定: 無視', disposition,
     }],
   };
 }
@@ -392,9 +392,15 @@ test('#717: 前回の指摘を渡すと --prior-findings-file <絶対パス> が
 
 for (const [label, content, errPattern] of [
   ['JSON構文エラー', '{ not json', /JSON|parse|Unexpected/i],
-  ['型不正（配列でない findings）', { pr: 7, repo: 'o/r', headRefOid: 'a', findings: 'x' }, /schema|スキーマ|findings/],
+  ['型不正（配列でない findings）', { pr: 7, repo: 'o/r', findings: 'x' }, /schema|スキーマ|findings/],
   ['disposition 不正', validPriorFindings('wontfix'), /disposition/],
-  ['disposition 欠落', (() => { const v = validPriorFindings(); delete v.findings[0].disposition; return v; })(), /disposition/],
+  ['旧形式（トップに headRefOid、指摘が manager.json の形）', {
+    pr: 7, repo: 'o/r', headRefOid: 'abc123',
+    findings: [{
+      aspect: 'Correctness', path: 'a.js', line_anchor: 'const a = 1;', summary: 's', severity: 'MAJOR',
+      severity_rationale: 'r', body: 'b', verified_references: ['a.js:1'], disposition: 'ignored',
+    }],
+  }, /headRefOid/],
 ]) {
   test(`#717: 前回の指摘ファイルが${label}なら起動を拒否し、何も起動しない`, () => {
     const mod = loadModule();

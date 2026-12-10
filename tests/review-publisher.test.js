@@ -25,6 +25,7 @@ const {
   postFinalReview,
   assertZeroExit,
 } = require('../scripts/review-publisher');
+const { parseReviewFindingMarker, parseReviewFindingAnchorMarker } = require('../scripts/shared/review-finding-marker');
 
 function finding(overrides = {}) {
   return {
@@ -272,10 +273,65 @@ test('publish identifies every finding by raw artifact bytes and posts all threa
   assert.equal(result.posted.length, 1);
   assert.equal(result.unresolved.length, 1);
   assert.deepEqual(events.map((event) => event.kind), ['line', 'file', 'final']);
-  assert.equal(events[0].marker, `<!-- gh-maestro:review-manager-finding:v1:pr=7:sha256=${artifactHash}:finding=1 -->`);
-  assert.equal(events[1].marker, `<!-- gh-maestro:review-manager-finding:v1:pr=7:sha256=${artifactHash}:finding=2 -->`);
+  // finding マーカーは従来と同じ文字列として読み取れる（review-threads.js の照合が依存する）。
+  assert.equal(parseReviewFindingMarker(events[0].marker).marker, `<!-- gh-maestro:review-manager-finding:v1:pr=7:sha256=${artifactHash}:finding=1 -->`);
+  assert.equal(parseReviewFindingMarker(events[1].marker).marker, `<!-- gh-maestro:review-manager-finding:v1:pr=7:sha256=${artifactHash}:finding=2 -->`);
   assert.match(events[2].body, /Posted inline findings: 1/);
   assert.match(events[2].body, /Posted file-level findings: 1/);
+});
+
+test('publish embeds the reviewed HEAD, path, and line_anchor in every posted finding body (inline, file-level, PR-level)', () => {
+  // line_anchor に `--`・改行・`>` を含めても、本文の HTML コメントを壊さずに取り出せること。
+  const tricky = 'a-- b\n--> c';
+  const payload = {
+    pr: 7,
+    repo: 'acme/repo',
+    headRefOid: 'c0ffee1234',
+    findings: [
+      finding(),
+      finding({ line_anchor: tricky, summary: 'file finding' }),
+      finding({ path: 'outside/x.js', line_anchor: 'outside anchor', summary: 'pr-level finding' }),
+    ],
+  };
+  const bodies = [];
+  publish(payload, {
+    artifactBytes: Buffer.from('artifact'),
+    prFiles: [{ filename: 'src/foo.ts', patch: '@@ -1,1 +1,1 @@\n+await saveUser(user)' }],
+    files: { 'src/foo.ts': 'await saveUser(user)\n' },
+    postInlineReviewFn: (_p, f) => bodies.push(formatFindingBody(f, f.review_finding_marker)),
+    postFileReviewFn: (_p, item) => bodies.push(formatFileFinding(item, item.finding.review_finding_marker)),
+    postPrLevelReviewFn: (_p, item) => bodies.push(formatFileFinding(item, item.finding.review_finding_marker)),
+    postFinalReviewFn: () => {},
+  });
+  assert.equal(bodies.length, 3);
+  assert.deepEqual(bodies.map(parseReviewFindingAnchorMarker), [
+    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: 'await saveUser(user)' },
+    { headRefOid: 'c0ffee1234', path: 'src/foo.ts', line_anchor: tricky },
+    { headRefOid: 'c0ffee1234', path: 'outside/x.js', line_anchor: 'outside anchor' },
+  ]);
+  for (const body of bodies) {
+    const comments = body.match(/<!--[\s\S]*?-->/g);
+    assert.equal(comments.length, 2, 'HTML コメントは finding マーカーとアンカーのマーカーの2つだけ');
+    assert.ok(parseReviewFindingMarker(body), 'finding マーカーも従来どおり読み取れる');
+  }
+});
+
+test('publish without artifact bytes adds no anchor marker', () => {
+  const bodies = [];
+  publish({ pr: 7, repo: 'acme/repo', headRefOid: 'c0ffee1234', findings: [finding()] }, {
+    prFiles: [{ filename: 'src/foo.ts', patch: '@@ -1,1 +1,1 @@\n+await saveUser(user)' }],
+    files: { 'src/foo.ts': 'await saveUser(user)\n' },
+    postInlineReviewFn: (_p, f) => bodies.push(formatFindingBody(f, f.review_finding_marker)),
+    postFinalReviewFn: () => {},
+  });
+  assert.equal(bodies.length, 1);
+  assert.equal(parseReviewFindingAnchorMarker(bodies[0]), null);
+});
+
+test('the anchor marker is not read as a finding marker', () => {
+  const { reviewFindingAnchorMarker } = require('../scripts/shared/review-finding-marker');
+  const anchor = reviewFindingAnchorMarker({ headRefOid: 'abc', path: 'a.js', line_anchor: 'x' });
+  assert.equal(parseReviewFindingMarker(anchor), null);
 });
 
 test('publish skips the final review when posting any finding thread fails', () => {

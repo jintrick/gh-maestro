@@ -47,9 +47,12 @@ Options:
 
 Environment:
   GH_MAESTRO_PRIOR_FINDINGS_FILE  再レビューで前回の指摘（start-review-manager.js --prior-findings-file）が
-                       渡されたときだけ、run-review-manager.js が設定する。incompleteモードの投稿前に、
-                       前回「無視」「保留」と扱った指摘のうち、該当箇所（path と line_anchor）が前回HEADから
+                       渡されたときだけ、run-review-manager.js が設定する。completeモードの書き出し前と
+                       incompleteモードの投稿前に、これまでの回で「無視」「保留」と扱った指摘のうち、
+                       該当箇所（path と line_anchor）が、その指摘をレビューしたHEAD（指摘ごとの headRefOid）から
                        CWDのgitワークツリーのHEADまで変わっていないものを除外する。未設定なら何も除外しない。
+                       completeモードでは除外件数を summary の suppressedPriorFindings に、ファイルを
+                       読めなかった理由を priorFindingsUnavailable に出す（読めなくても書き出しは続ける）。
 
 Output:
   complete 終了コード0: 完全性ゲート通過。OUTPUTにfindings.jsonをatomic write
@@ -398,7 +401,8 @@ function writeSentinel(workspace, pr, opts = {}) {
  *   最終成果物へ使う。エンベロープ（pr/repo/headRefOid）は results.manifest_ref から確定させる。
  *   完全性ゲート・スキーマ検証・atomic writeは常に決定的に行う（統合判断はモデル、検証・書出しは決定論的）。
  * @param {{priorFindingsFile?: string|null, gitCwd?: string}} [options] 再レビューの前回の指摘ファイルとgit実行場所。
- *   priorFindingsFile 省略時は環境変数 GH_MAESTRO_PRIOR_FINDINGS_FILE（未設定なら何も除外しない）。incompleteモードだけが使う。
+ *   priorFindingsFile 省略時は環境変数 GH_MAESTRO_PRIOR_FINDINGS_FILE（未設定なら何も除外しない）。
+ *   complete モードは書き出し前、incomplete モードは投稿前に使う。
  * @returns {Promise<{ok: boolean, summary: object}>}
  */
 async function finalizeReview(resultsPath, mode, outputPath, workspace, integratedPath = null, options = {}) {
@@ -451,6 +455,16 @@ async function finalizeReview(resultsPath, mode, outputPath, workspace, integrat
     } else {
       findings = aggregateFindings(results).findings;
     }
+    // 再レビューで前回の指摘が渡されたときだけ、未変更の無視・保留済み指摘を書き出し前に除く
+    // （incomplete の投稿前と同じ基準。モデルが re-review.md を守ることに頼らない）。
+    // 前回の指摘ファイルが読めなくても書き出しは止めず、除けなかった事実を summary に返す。
+    const priorFindingsFile = options.priorFindingsFile || process.env.GH_MAESTRO_PRIOR_FINDINGS_FILE || null;
+    let suppression = null;
+    if (priorFindingsFile && Array.isArray(findings)) {
+      const r = suppressUnchangedPriorFindings(findings, priorFindingsFile, { cwd: options.gitCwd || process.cwd() });
+      findings = r.findings;
+      suppression = { suppressedPriorFindings: r.suppressedCount, priorFindingsUnavailable: r.unavailable };
+    }
     const payload = {
       pr: results.manifest_ref.pr,
       repo: results.manifest_ref.repo,
@@ -480,6 +494,7 @@ async function finalizeReview(resultsPath, mode, outputPath, workspace, integrat
         mode: 'complete',
         outputPath,
         totalFindings: payload.findings.length,
+        ...(suppression || {}),
       },
     };
   } else {

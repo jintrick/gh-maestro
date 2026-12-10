@@ -1,7 +1,8 @@
 'use strict';
 
-// 再レビュー（Issue #717）: 前回の指摘ファイルの検証と、不完全レビューの公開経路での
-// 「前回無視・保留した未変更の指摘」の除外。実gitリポジトリ（一時ディレクトリ）で検証する。
+// 再レビュー（Issue #717, #836）: 前回の指摘ファイルの検証と、公開経路（complete の書き出し前・
+// incomplete の投稿前）での「これまでに無視・保留した未変更の指摘」の除外。
+// 実gitリポジトリ（一時ディレクトリ）で検証する。
 
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,7 +11,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const {
-  loadPriorFindings, buildPriorFindingsSchema, suppressUnchangedPriorFindings,
+  loadPriorFindings, suppressUnchangedPriorFindings,
 } = require('../scripts/shared/prior-findings');
 const { finalizeReview, _setGhForTest } = require('../scripts/finalize-review');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
@@ -51,31 +52,42 @@ function finding(overrides = {}) {
   };
 }
 
-function writePrior(dir, priorHead, findings) {
-  const file = path.join(dir, 'prior-findings.json');
-  fs.writeFileSync(file, JSON.stringify({ pr: 5, repo: 'o/r', headRefOid: priorHead, findings }));
+/** 前回の指摘ファイルの1件（review-threads.js prior-findings がスレッドから組み立てる形）。null の欄は付けない。 */
+function priorEntry(headRefOid, { path: p = 'a.js', line_anchor: anchor = 'line2', disposition } = {}) {
+  const entry = { url: `https://github.com/o/r/pull/5#discussion_r${Math.floor(Math.random() * 1e9)}`, comment: 'posted body' };
+  if (p !== null) entry.path = p;
+  if (headRefOid !== null) entry.headRefOid = headRefOid;
+  if (anchor !== null) entry.line_anchor = anchor;
+  if (disposition) entry.disposition = disposition;
+  return entry;
+}
+
+function writePriorEntries(dir, entries) {
+  const file = path.join(dir, `prior-findings-${Math.random().toString(36).slice(2)}.json`);
+  fs.writeFileSync(file, JSON.stringify({ pr: 5, repo: 'o/r', findings: entries }));
   return file;
 }
 
-// ── スキーマ: review-findings-schema.json が正本であること ───────────────────
+/** 1つの回（priorHead）にレビューした指摘群を前回の指摘ファイルに書く。 */
+function writePrior(dir, priorHead, findings) {
+  return writePriorEntries(dir, findings.map(f => priorEntry(priorHead, {
+    path: f.path, line_anchor: f.line_anchor, disposition: f.disposition,
+  })));
+}
 
-test('前回の指摘のスキーマは review-findings-schema.json の定義に disposition を足しただけ', () => {
-  const base = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'scripts', 'review-findings-schema.json'), 'utf8'));
-  const derived = buildPriorFindingsSchema();
-  const bi = base.properties.findings.items;
-  const di = derived.properties.findings.items;
-  assert.deepEqual(di.required, [...bi.required, 'disposition']);
-  assert.deepEqual(Object.keys(di.properties), [...Object.keys(bi.properties), 'disposition']);
-  for (const k of Object.keys(bi.properties)) assert.deepEqual(di.properties[k], bi.properties[k]);
-  assert.deepEqual(di.properties.disposition.enum, ['fixed', 'ignored', 'deferred']);
-});
+// ── スキーマ: scripts/prior-findings-schema.json ─────────────────────────────
 
-test('manager.json の finding に disposition を足したものは受理され、足さないものは拒否される', () => {
+test('前回の指摘ファイル: url と comment だけの指摘を受理し、旧形式（トップに headRefOid・manager.json の指摘の形）と disposition の値の誤りを拒否する', () => {
   const dir = tmp('pf-schema-');
-  const ok = writePrior(dir, 'abc1234', [finding({ disposition: 'ignored' })]);
-  assert.doesNotThrow(() => loadPriorFindings(ok));
-  const bad = writePrior(dir, 'abc1234', [finding()]);
-  assert.throws(() => loadPriorFindings(bad), /disposition/);
+  const minimal = writePriorEntries(dir, [{ url: 'https://x/1', comment: 'c' }]);
+  assert.doesNotThrow(() => loadPriorFindings(minimal));
+
+  const oldFormat = path.join(dir, 'old.json');
+  fs.writeFileSync(oldFormat, JSON.stringify({ pr: 5, repo: 'o/r', headRefOid: 'abc1234', findings: [finding({ disposition: 'ignored' })] }));
+  assert.throws(() => loadPriorFindings(oldFormat), /headRefOid/);
+
+  const badDisposition = writePriorEntries(dir, [{ url: 'https://x/1', comment: 'c', disposition: 'wontfix' }]);
+  assert.throws(() => loadPriorFindings(badDisposition), /enum/);
 });
 
 // ── 除外: 前回HEAD→現在HEADの差分で、該当箇所が未変更のものだけを除く ─────────
@@ -147,12 +159,72 @@ test('前回の指摘ファイルを読めない場合（無し・JSON構文エ�
   const broken = path.join(dir, 'broken.json');
   fs.writeFileSync(broken, '{ nope');
   const syntax = suppressUnchangedPriorFindings(input, broken, { cwd: dir });
-  const schemaBad = suppressUnchangedPriorFindings(input, writePrior(dir, 'abc1234', [finding()]), { cwd: dir });
+  const schemaBad = suppressUnchangedPriorFindings(input, writePriorEntries(dir, [{ url: 'u', comment: 'c', disposition: 'wontfix' }]), { cwd: dir });
   for (const r of [missing, syntax, schemaBad]) {
     assert.equal(r.findings.length, 1);
     assert.equal(r.suppressedCount, 0);
     assert.ok(r.unavailable);
   }
+});
+
+// ── 複数回のレビュー: 指摘ごとに、その指摘をレビューした HEAD から比べる（Issue #836） ──
+
+/** H1→H2→H3 を作る。H2 で line5 を、H3 で line6 を書き換える。各SHAを返す。 */
+function makeThreeRoundRepo() {
+  const dir = tmp('pf-rounds-');
+  git(dir, 'init', '-q');
+  fs.writeFileSync(path.join(dir, 'a.js'), FILE_V1);
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'h1');
+  const h1 = git(dir, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, 'a.js'), FILE_V1.replace('line5', 'line5-edited'));
+  git(dir, 'commit', '-q', '-am', 'h2');
+  const h2 = git(dir, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, 'a.js'), FILE_V1.replace('line5', 'line5-edited').replace('line6', 'line6-edited'));
+  git(dir, 'commit', '-q', '-am', 'h3');
+  return { dir, h1, h2 };
+}
+
+test('3回目のレビューで、1回目に無視・2回目に保留した指摘は、それぞれの回のHEADから未変更なら除き、1回目のHEADから変わった指摘は残す', () => {
+  const { dir, h1, h2 } = makeThreeRoundRepo();
+  const prior = writePriorEntries(dir, [
+    priorEntry(h1, { line_anchor: 'line2', disposition: 'ignored' }), // 1回目: H1→H3 で不変 → 除く
+    priorEntry(h1, { line_anchor: 'line5', disposition: 'deferred' }), // 1回目: H2 で line5 が変わった → 残す
+    priorEntry(h2, { line_anchor: 'line3', disposition: 'deferred' }), // 2回目: H2→H3 で不変 → 除く
+  ]);
+  const input = [
+    finding({ line_anchor: 'line2', summary: 'round1-unchanged' }),
+    finding({ line_anchor: 'line5', summary: 'round1-changed' }),
+    finding({ line_anchor: 'line3', summary: 'round2-unchanged' }),
+  ];
+  const r = suppressUnchangedPriorFindings(input, prior, { cwd: dir });
+  assert.deepEqual(r.findings.map(f => f.summary), ['round1-changed']);
+  assert.equal(r.suppressedCount, 2);
+});
+
+test('最後の回のHEADから見て未変更でも、指摘をレビューした回のHEADから変わっていれば残す', () => {
+  // line5 は H1→H2 で変わり、H2→H3 では変わらない。1回目（H1）に無視した line5 の指摘は残る。
+  // 同じファイルに2回目（H2）の指摘があっても、そのHEADで比べてはならない。
+  const { dir, h1, h2 } = makeThreeRoundRepo();
+  const prior = writePriorEntries(dir, [
+    priorEntry(h1, { line_anchor: 'line5', disposition: 'ignored' }),
+    priorEntry(h2, { line_anchor: 'line2', disposition: 'deferred' }),
+  ]);
+  const r = suppressUnchangedPriorFindings([finding({ line_anchor: 'line5', summary: 'keep' })], prior, { cwd: dir });
+  assert.deepEqual(r.findings.map(f => f.summary), ['keep']);
+});
+
+test('headRefOid・line_anchor・path・disposition のどれかが無い前回の指摘は除外の根拠にしない', () => {
+  const { dir, h1 } = makeThreeRoundRepo();
+  const prior = writePriorEntries(dir, [
+    priorEntry(null, { line_anchor: 'line2', disposition: 'ignored' }),
+    priorEntry(h1, { line_anchor: null, disposition: 'ignored' }),
+    priorEntry(h1, { path: null, line_anchor: 'line3', disposition: 'ignored' }),
+    priorEntry(h1, { line_anchor: 'line4' }),
+  ]);
+  const input = ['line2', 'line3', 'line4'].map(a => finding({ line_anchor: a, summary: a }));
+  const r = suppressUnchangedPriorFindings(input, prior, { cwd: dir });
+  assert.deepEqual(r.findings.map(f => f.summary), ['line2', 'line3', 'line4']);
 });
 
 test('指定が無ければ（null）そのまま返す', () => {
@@ -243,4 +315,74 @@ test('finalizeReview(incomplete): 前回の指摘ファイルが読めなくて�
   const body = await postedIncompleteComment(results, dir, { priorFindingsFile: path.join(dir, 'missing.json'), gitCwd: dir });
   assert.match(body, /SUMMARY-UNCHANGED/);
   assert.match(body, /前回の指摘の扱いを適用できませんでした/);
+});
+
+// ── complete モードでも前回の扱いがスクリプトで適用される（Issue #836） ──────────
+
+function completeResults(dir) {
+  const resultsPath = path.join(dir, 'results-complete.json');
+  fs.writeFileSync(resultsPath, JSON.stringify({
+    manifest_ref: { pr: 5, repo: 'o/r', headRefOid: 'abc' },
+    // 完全性ゲートを通すため、1葉だけ採用して成功させ、残りの葉は理由付きで除外する。
+    coverage_ledger: { leaves: [
+      { id: 'correctness/logic-invariants', trunk: 'Correctness', decision: 'adopted', rationale: null },
+      ...[
+        ['correctness/acceptance-criteria', 'Correctness'], ['correctness/api-contract', 'Correctness'],
+        ['correctness/concurrency', 'Correctness'], ['resilience-security/failure-recovery', 'Resilience & Security'],
+        ['resilience-security/hostile-input', 'Resilience & Security'], ['maintainability/structure-naming', 'Maintainability'],
+        ['maintainability/design-quality', 'Maintainability'], ['test-quality/test-quality', 'Test Quality'],
+      ].map(([id, trunk]) => ({ id, trunk, decision: 'excluded', rationale: 'diff に該当しない' })),
+    ] },
+    jobs: [{ id: 'job-1', status: 'success', leaf_ids: ['correctness/logic-invariants'], findings: [] }],
+  }));
+  return resultsPath;
+}
+
+function integratedDraft(dir, findings) {
+  const draft = path.join(dir, 'integrated.json');
+  fs.writeFileSync(draft, JSON.stringify({ findings }));
+  return draft;
+}
+
+test('finalizeReview(complete): 前回の指摘を渡すと、未変更の無視済み指摘は書き出されず、ほかの指摘は書き出される', async () => {
+  const { dir, priorHead } = makeRepo(FILE_V1);
+  const prior = writePrior(dir, priorHead, [finding({ line_anchor: 'line2', disposition: 'ignored' })]);
+  const draft = integratedDraft(dir, [
+    finding({ line_anchor: 'line2', summary: 'SUPPRESSED' }),
+    finding({ line_anchor: 'line4', summary: 'KEPT' }),
+  ]);
+  const out = path.join(dir, 'manager.json');
+  const res = await finalizeReview(completeResults(dir), 'complete', out, dir, draft, { priorFindingsFile: prior, gitCwd: dir });
+  assert.equal(res.ok, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')).findings.map(f => f.summary), ['KEPT']);
+  assert.equal(res.summary.suppressedPriorFindings, 1);
+  assert.equal(res.summary.priorFindingsUnavailable, null);
+});
+
+test('finalizeReview(complete): 前回の指摘を渡さなければ、無視済みと同じ箇所の指摘もそのまま書き出される（従来どおり）', async () => {
+  const { dir } = makeRepo(FILE_V1);
+  const draft = integratedDraft(dir, [finding({ line_anchor: 'line2', summary: 'A' }), finding({ line_anchor: 'line4', summary: 'B' })]);
+  const out = path.join(dir, 'manager.json');
+  const saved = process.env.GH_MAESTRO_PRIOR_FINDINGS_FILE;
+  delete process.env.GH_MAESTRO_PRIOR_FINDINGS_FILE;
+  try {
+    const res = await finalizeReview(completeResults(dir), 'complete', out, dir, draft, {});
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')).findings.map(f => f.summary), ['A', 'B']);
+    assert.equal('suppressedPriorFindings' in res.summary, false);
+  } finally {
+    if (saved !== undefined) process.env.GH_MAESTRO_PRIOR_FINDINGS_FILE = saved;
+  }
+});
+
+test('finalizeReview(complete): 前回の指摘ファイルが読めなくても書き出しは止めず、何も除かず、読めなかった理由を返す', async () => {
+  const { dir } = makeRepo(FILE_V1);
+  const draft = integratedDraft(dir, [finding({ line_anchor: 'line2', summary: 'A' })]);
+  const out = path.join(dir, 'manager.json');
+  const res = await finalizeReview(completeResults(dir), 'complete', out, dir, draft,
+    { priorFindingsFile: path.join(dir, 'missing.json'), gitCwd: dir });
+  assert.equal(res.ok, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')).findings.map(f => f.summary), ['A']);
+  assert.equal(res.summary.suppressedPriorFindings, 0);
+  assert.ok(res.summary.priorFindingsUnavailable);
 });

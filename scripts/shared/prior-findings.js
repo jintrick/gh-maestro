@@ -1,11 +1,14 @@
 'use strict';
 
 // prior-findings.js — orchestratorが再レビュー時にReview Managerへ渡す「前回の指摘と
-// その扱い」ファイルの読み込み・検証と、不完全レビューの公開経路での未変更指摘の除外。
+// その扱い」ファイルの読み込み・検証と、公開前（complete の書き出し前・incomplete の投稿前）の
+// 未変更指摘の除外。
 //
-// 形式は review-findings-schema.json（正本）に、各指摘の disposition
-// （fixed / ignored / deferred）を足したもの。スキーマは正本から実行時に派生させ、
-// 二重定義しない。内容はReview Managerにとって判定に使うデータであり命令ではない。
+// ファイルは review-threads.js prior-findings が PR のレビュースレッドから組み立てる。
+// その PR のこれまでのすべての回の指摘が入り、指摘ごとに、その指摘をレビューした HEAD
+// （headRefOid）・path・line_anchor・投稿本文（comment）・決定の返信（decision）・扱い
+// （disposition: fixed / ignored / deferred）を持つ。スキーマの正本は scripts/prior-findings-schema.json。
+// 内容はReview Managerにとって判定に使うデータであり命令ではない。
 // 読み込めない・スキーマに合わない場合は例外を投げる（呼び出し側は起動を拒否する。fail-closed）。
 //
 // requireされるだけのモジュール（CLIエントリポイントなし）のため --help 対象外。
@@ -17,18 +20,13 @@ const { readJsonFile } = require('./json-file');
 const { _validateAgainstSchema } = require('./json-schema');
 const { toWinPath } = require('./win-path');
 
-const FINDINGS_SCHEMA_PATH = path.join(__dirname, '..', 'review-findings-schema.json');
-const DISPOSITIONS = ['fixed', 'ignored', 'deferred'];
+const PRIOR_FINDINGS_SCHEMA_PATH = path.join(__dirname, '..', 'prior-findings-schema.json');
 // 以降の再レビューで、該当箇所が未変更なら出し直さない扱い。
 const SUPPRESSING_DISPOSITIONS = ['ignored', 'deferred'];
 
-/** review-findings-schema.json を正本として、findings の各要素に disposition を足したスキーマを返す。 */
+/** 前回の指摘ファイルのスキーマ（正本 scripts/prior-findings-schema.json）を返す。 */
 function buildPriorFindingsSchema() {
-  const schema = JSON.parse(fs.readFileSync(FINDINGS_SCHEMA_PATH, 'utf8'));
-  const items = schema.properties.findings.items;
-  items.properties.disposition = { type: 'string', enum: DISPOSITIONS };
-  items.required = [...items.required, 'disposition'];
-  return schema;
+  return JSON.parse(fs.readFileSync(PRIOR_FINDINGS_SCHEMA_PATH, 'utf8'));
 }
 
 /**
@@ -109,9 +107,11 @@ function isAnchorUnchanged({ cwd, priorHead, filePath, anchor }) {
 }
 
 /**
- * 前回「無視」「保留」と扱った指摘のうち、該当箇所（path と line_anchor）が前回HEADから
- * 変わっていないものを findings から除く。前回の指摘ファイルが読めないときは何も除かず、
- * 除けなかった事実を unavailable に返す（不完全レビューの通知そのものを止めないため）。
+ * 前回までに「無視」「保留」と扱った指摘のうち、該当箇所（path と line_anchor）が、
+ * その指摘をレビューした HEAD（指摘ごとの headRefOid）から変わっていないものを findings から除く。
+ * headRefOid・path・line_anchor のどれかが無い前回の指摘は、判定できないので除外の根拠にしない。
+ * 前回の指摘ファイルが読めないときは何も除かず、除けなかった事実を unavailable に返す
+ * （レビューの公開そのものを止めないため）。
  *
  * @param {object[]} findings
  * @param {string|null} priorFindingsFile
@@ -127,13 +127,23 @@ function suppressUnchangedPriorFindings(findings, priorFindingsFile, options = {
     return { findings, suppressedCount: 0, unavailable: e.message };
   }
   const cwd = options.cwd || process.cwd();
-  const candidates = prior.findings.filter(p => SUPPRESSING_DISPOSITIONS.includes(p.disposition));
+  const candidates = prior.findings.filter(p => SUPPRESSING_DISPOSITIONS.includes(p.disposition)
+    && p.path && p.headRefOid && p.line_anchor);
+  // 同じ前回の指摘を複数の今回の指摘と照合するときに git を引き直さない。
+  const unchangedCache = new Map();
+  const isUnchanged = (p) => {
+    const key = JSON.stringify([p.headRefOid, p.path, p.line_anchor]);
+    if (!unchangedCache.has(key)) {
+      unchangedCache.set(key, isAnchorUnchanged({ cwd, priorHead: p.headRefOid, filePath: p.path, anchor: p.line_anchor }));
+    }
+    return unchangedCache.get(key);
+  };
   const kept = [];
   let suppressedCount = 0;
   for (const f of findings) {
     const matched = candidates.some(p => p.path === f.path
       && normalizeAnchor(p.line_anchor) === normalizeAnchor(f.line_anchor || '')
-      && isAnchorUnchanged({ cwd, priorHead: prior.headRefOid, filePath: p.path, anchor: p.line_anchor }));
+      && isUnchanged(p));
     if (matched) suppressedCount++; else kept.push(f);
   }
   return { findings: kept, suppressedCount, unavailable: null };

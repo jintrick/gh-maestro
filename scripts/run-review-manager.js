@@ -65,7 +65,8 @@ Usage: node run-review-manager.js [--resume] [--prior-findings-file <path>] <PR>
 
   --resume  同じHEADの途中計画と完了済みジョブを再利用する。
   --prior-findings-file <path>
-            前回の指摘とその扱い（fixed/ignored/deferred）のJSON。指定時だけ、両フェーズの
+            これまでのすべての回の指摘とその扱い（fixed/ignored/deferred）のJSON
+            （review-threads.js prior-findings が作る。正本 scripts/prior-findings-schema.json）。指定時だけ、両フェーズの
             プロンプトに PRIOR_FINDINGS と再レビュー手順書（re-review.md）を足す。
 
 Arguments:
