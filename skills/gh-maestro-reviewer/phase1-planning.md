@@ -36,7 +36,7 @@ node "{{SCRIPTS_PATH}}/print-review-leaves.js"
 
 ### 3. 実行manifestの作成
 
-採用した葉をレビュージョブに分割し、実行manifestをJSONファイルとして書き出す。
+採用した葉をレビュージョブに分割し、実行manifestをJSONファイルとして下書きに書き出す。下書きは手順4で検査し、合格したものだけが `MANIFEST` に置かれる。
 
 ジョブ分割の指針:
 
@@ -105,6 +105,15 @@ manifestの構造例:
 - jobsには観点定義ファイルの所在を含めない。所在はleaf_idsから決定論的に導出される
 - `reviewInstructionRanges` は本文の行数内に収め、指示本文やOIDをjobへ書き込まない
 
-manifestは起動プロンプトで指定された `MANIFEST` パス（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manifest.json`）に書き出す。
+manifestは起動プロンプトで指定された `MANIFEST_DRAFT` パス（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manifest.draft.json`）に書き出す。**`MANIFEST` へ直接書かない。** スーパーバイザは `MANIFEST` にファイルが現れた時点で計画が終わったとみなすため、検査前の内容を書くと、そのまま読まれる。
 
-**manifest書き出し後に即終了すること。** ジョブの実行・待機・finalizeは決定論的スーパーバイザがフェーズ間で行うため、あなたが待ち続けることはない。manifestを書き直す等の再実行はしない。
+### 4. manifestの検査と書き直し
+
+起動プロンプトの `MANIFEST_CHECK` に書かれたコマンドをそのまま実行し、下書きを検査する。検査の基準は、あなたが終了した後にスーパーバイザが行う検査と同じである。
+
+- **終了コード0**: 合格。下書きの内容が `MANIFEST` に置かれた。ここで終了する。
+- **終了コード1**: 下書きが不正。標準エラーのエラー文を読み、原因の箇所を直して `MANIFEST_DRAFT` を書き直し、もう一度 `MANIFEST_CHECK` を実行する。直すのはエラー文が指す誤りだけとし、葉の採否やジョブ分割の判断を検査に通すために変えない。判断は手順2・3の基準で決める。
+- **終了コード2**: 検査の入力記録の問題であり、下書きを直しても解決しない。`MANIFEST` を書かずに終了する。
+
+自分の成果物を検査して書き直すことは、禁止された再試行に当たらない。ただし、ジョブの実行・待機・finalizeはしない。これらは決定論的スーパーバイザがフェーズ間で行う。
+理由と経緯: docs/adr/0071-worker-self-validation-is-not-retry.md

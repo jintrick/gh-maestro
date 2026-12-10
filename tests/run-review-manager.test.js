@@ -75,6 +75,17 @@ test('buildPrompt supplies concise phase-1 startup context and manifest path', (
   assert.ok(typeof prompt === 'string');
 });
 
+test('buildPrompt はフェーズ1に、worktree 内の下書きパスと、それを検査する check-review-manifest.js のコマンドを渡す', () => {
+  const { prompt } = buildPrompt({
+    pr: '5', repo: 'o/r', issue: '260', workspace: 'C:\\ws',
+    mainGhDir: 'C:\\main\\.gh-maestro', skillPath: SKILL_MD,
+  });
+  assert.match(prompt, /^MANIFEST=C:\/ws\/\.gh-maestro\/records\/pr\/5\/review\/manifest\.json$/m);
+  assert.match(prompt, /^MANIFEST_DRAFT=C:\/ws\/\.gh-maestro\/records\/pr\/5\/review\/manifest\.draft\.json$/m);
+  assert.match(prompt,
+    /^MANIFEST_CHECK=node ".+\/check-review-manifest\.js" --context "C:\/ws\/\.gh-maestro\/records\/pr\/5\/review\/manifest-check-context\.json"$/m);
+});
+
 test('Issue本文は判定データとしてフェーズ1へ渡し、取得不能理由も明示する', () => {
   const body = '  ## 条件\n- first\n### 次\n  - second  ';
   const available = issueBodyPromptSuffix({ status: 'available', body });

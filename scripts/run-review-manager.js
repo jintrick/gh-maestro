@@ -32,7 +32,6 @@ const { toWinPath } = require('./shared/win-path');
 const checkpoint = require('./shared/review-checkpoint');
 const {
   validateManifest,
-  validateReviewInstructionRanges,
   notifyManifestProblem,
   buildReviewInstructionsFailureComment,
 } = require('./run-review-jobs');
@@ -43,6 +42,7 @@ const { verifyReviewInstructionsSnapshot } = require('./shared/review-instructio
 const { _validateAgainstSchema } = require('./shared/json-schema');
 const { VALID_ASPECTS, VALID_SEVERITIES, FINDING_REQUIRED_FIELDS } = require('./shared/review-aspects');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
+const { applyUnavailableIssueBody, checkPhase1Manifest } = require('./shared/review-phase1-manifest');
 
 // ── 定数 ────────────────────────────────────────────────────────────────────────
 const DEFAULT_ARTIFACT_POLL_INTERVAL_MS = 200;
@@ -78,7 +78,8 @@ Arguments:
 このスクリプトは通常 start-review-manager.js から detach 起動される内部エンドポイント。
 
 2フェーズで動作する（Issue #292）:
-  フェーズ1: Review Managerがdiff読解・観点採否・実行manifest書き出しまで行い即終了する
+  フェーズ1: Review Managerがdiff読解・観点採否を行い、実行manifestの下書きを check-review-manifest.js で
+            検査して、合格したものだけを MANIFEST へ置いて終了する（終了後にも同じ基準で検査する）
   フェーズ2: スーパーバイザがmanifestに基づきrun-review-jobs.jsを決定論的に実行し（モデル介入なし、
             Codex waitポーリングを撤廃）、結果をReview Managerへ渡して重複統合・完否判断させる
   フェーズ3: 統合ドラフトを検証し、findings JSONのatomic rename完了をpublishの契機とする
@@ -274,33 +275,12 @@ ${evidence.body}
 取得エラー: ${evidence.reason}`;
 }
 
-function applyUnavailableIssueBody(manifest, evidence) {
-  if (!evidence || evidence.status !== 'unavailable'
-      || !manifest.coverage_ledger || !Array.isArray(manifest.coverage_ledger.leaves)) return;
-
-  const acceptanceLeaf = manifest.coverage_ledger.leaves.find(leaf => (
-    leaf && leaf.id === 'correctness/acceptance-criteria'
-  ));
-  if (acceptanceLeaf) {
-    acceptanceLeaf.decision = 'excluded';
-    acceptanceLeaf.rationale = `対象Issue本文を取得できないため照合を行いません。取得エラー: ${evidence.reason}`;
-  }
-  if (Array.isArray(manifest.jobs)) {
-    manifest.jobs = manifest.jobs
-      .map(job => ({
-        ...job,
-        leaf_ids: Array.isArray(job.leaf_ids)
-          ? job.leaf_ids.filter(id => id !== 'correctness/acceptance-criteria')
-          : job.leaf_ids,
-      }))
-      .filter(job => !Array.isArray(job.leaf_ids) || job.leaf_ids.length > 0);
-  }
-}
-
 function buildPrompt({ pr, repo, issue, workspace, mainGhDir, skillPath, priorFindingsFile = null, reviewInstructionsSnapshot, reviewInstructionsContent = '', issueBodyEvidence }) {
   const toUnix = p => p.replace(/\\/g, '/');
   const scriptsDir = toUnix(path.join(__dirname));
   const manifestFile = reviewArtifactPath(workspace, pr, '.manifest.json');
+  const draftFile = reviewArtifactPath(workspace, pr, '.manifest.draft.json');
+  const checkContextFile = reviewArtifactPath(workspace, pr, '.manifest-check-context.json');
   const prompt = `Review Manager フェーズ1
 SKILL に指定されたファイルを読み、そこに記載されたフェーズ1の手順を実行してください。
 PR=${pr}
@@ -310,7 +290,9 @@ SCRIPTS=${scriptsDir}
 SKILL=${toUnix(skillPath)}
 ISSUE=${issue}
 GH_DIR=${toUnix(mainGhDir)}
-MANIFEST=${toUnix(manifestFile)}`;
+MANIFEST=${toUnix(manifestFile)}
+MANIFEST_DRAFT=${toUnix(draftFile)}
+MANIFEST_CHECK=node "${scriptsDir}/check-review-manifest.js" --context "${toUnix(checkContextFile)}"`;
   return {
     prompt: prompt
       + priorFindingsPromptSuffix(skillPath, priorFindingsFile)
@@ -1518,6 +1500,25 @@ async function superviseReviewManager({
     try { checkpoint.begin(workspace, pr); } catch (error) {
       return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: error.message };
     }
+    // Review Manager が終了前に自分の下書きを検査するための入力記録（Issue #825）。
+    // 検査に必要な HEAD・REVIEW.md・Issue本文の取得状態はスーパーバイザしか持たないため、ここで渡す。
+    const checkContextPath = reviewArtifactPath(reviewWtDir, pr, '.manifest-check-context.json');
+    try {
+      atomicWriteJson(checkContextPath, {
+        version: 1,
+        pr: String(pr),
+        repo,
+        headRefOid: head,
+        startedAt,
+        draftPath: reviewArtifactPath(reviewWtDir, pr, '.manifest.draft.json'),
+        manifestPath,
+        reviewInstructions: reviewInstructionsSnapshot,
+        reviewInstructionsContent,
+        issueBodyEvidence,
+      });
+    } catch (error) {
+      return { outcome: 'setup-failed', exitCode: 1, reviewWtDir, reason: `manifest検査の入力記録を書けません: ${checkContextPath}: ${error.message}` };
+    }
     const { prompt: phase1Prompt } = buildPrompt({
       pr, repo, issue, workspace: reviewWtDir, mainGhDir: ghDir, skillPath, priorFindingsFile,
       reviewInstructionsSnapshot, reviewInstructionsContent, issueBodyEvidence,
@@ -1527,27 +1528,23 @@ async function superviseReviewManager({
       promptText: phase1Prompt, targetPath: manifestPath, watchSentinel: false, deadlineMs,
     });
     if (phase1.outcome !== 'target') return mapAgentPhaseFailure(phase1, reviewWtDir);
-    let manifest;
-    try { manifest = readJsonFile(manifestPath); } catch (error) {
+    let rawManifest;
+    try { rawManifest = readJsonFile(manifestPath); } catch (error) {
       return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `${manifestPath}: ${error.message}` };
     }
-    delete manifest.acceptanceCriteria;
-    const validation = validateManifest(manifest);
-    if (!validation.valid || !Array.isArray(manifest.jobs) || String(manifest.pr) !== String(pr) || manifest.repo !== repo || manifest.headRefOid !== head) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest 不正またはPR/HEAD不一致: ${manifestPath}: ${validation.errors.join('; ')}` };
+    // Review Manager が終了前に行う自己検査（check-review-manifest.js）と同じ基準で、最後の防御として検査する。
+    const checked = checkPhase1Manifest(rawManifest, {
+      pr, repo, headRefOid: head, startedAt,
+      reviewInstructions: reviewInstructionsSnapshot, reviewInstructionsContent, issueBodyEvidence,
+    });
+    if (!checked.ok) {
+      const reason = checked.stage === 'manifest'
+        ? `manifest 不正またはPR/HEAD不一致: ${manifestPath}: ${checked.errors.join('; ')}`
+        : checked.reason;
+      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason };
     }
-    manifest.reviewInstructions = reviewInstructionsSnapshot;
-    manifest.issueBodyEvidence = issueBodyEvidence;
-    manifest.reviewGenerationStartTime = startedAt;
-    applyUnavailableIssueBody(manifest, issueBodyEvidence);
-    const attachedValidation = validateManifest(manifest);
-    if (!attachedValidation.valid) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `入力記録付きmanifestが不正です: ${attachedValidation.errors.join('; ')}` };
-    }
-    const reviewRangeErrors = validateReviewInstructionRanges(manifest, reviewInstructionsContent);
-    if (reviewRangeErrors.length > 0) {
-      return { outcome: 'setup-failed', exitCode: 1, agentPid: phase1.agentPid, agentRef: phase1.agentRef, reviewWtDir, reason: `manifest内REVIEW.md担当範囲が不正です: ${reviewRangeErrors.join('; ')}` };
-    }
+    // checkPhase1Manifest は入力を変更しない。保存と checkpoint には入力記録を付加した戻り値を使う。
+    const manifest = checked.manifest;
     try {
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     } catch (error) {
