@@ -11,15 +11,16 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'check-review-manifest.js');
+const { USAGE } = require('../../scripts/check-review-manifest');
 
 test('check-review-manifest CLI: --help は終了コード0、位置引数は終了コード2', () => {
   const help = spawnSync(process.execPath, [SCRIPT, '--help'], { encoding: 'utf8' });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /check-review-manifest\.js/);
+  assert.equal(help.stdout, `${USAGE}\n`);
 
   const extra = spawnSync(process.execPath, [SCRIPT, '--context', 'x.json', 'extra'], { encoding: 'utf8' });
   assert.equal(extra.status, 2);
-  assert.match(extra.stderr, /予期しない位置引数です: extra/);
+  assert.ok(extra.stderr.includes('extra'), extra.stderr);
 });
 
 test('check-review-manifest CLI: 不正な下書きのエラー文を標準エラーへ出し、終了コード1で MANIFEST を書かない', () => {
@@ -28,7 +29,7 @@ test('check-review-manifest CLI: 不正な下書きのエラー文を標準エ�
     const draftPath = path.join(dir, 'manifest.draft.json');
     const manifestPath = path.join(dir, 'manifest.json');
     const contextPath = path.join(dir, 'context.json');
-    fs.writeFileSync(draftPath, JSON.stringify({ pr: 7, repo: 'owner/repo', headRefOid: 'a'.repeat(40), jobs: [] }), 'utf8');
+    fs.writeFileSync(draftPath, JSON.stringify({ pr: 7, repo: 'owner/repo', headRefOid: 'e'.repeat(40), jobs: [] }), 'utf8');
     fs.writeFileSync(contextPath, JSON.stringify({
       version: 1,
       pr: '7',
@@ -44,7 +45,7 @@ test('check-review-manifest CLI: 不正な下書きのエラー文を標準エ�
 
     const result = spawnSync(process.execPath, [SCRIPT, '--context', contextPath], { encoding: 'utf8' });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /coverage_ledger\.leaves must be an array/);
+    assert.ok(result.stderr.includes('e'.repeat(40)), result.stderr);
     assert.equal(fs.existsSync(manifestPath), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

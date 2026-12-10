@@ -61,8 +61,9 @@ function checkPhase1Manifest(manifest, ctx) {
   if (!validation.valid || !Array.isArray(candidate.jobs) || String(candidate.pr) !== String(ctx.pr)
       || candidate.repo !== ctx.repo || candidate.headRefOid !== ctx.headRefOid) {
     const errors = [...validation.errors];
-    if (validation.valid && candidate && typeof candidate === 'object') {
-      if (!Array.isArray(candidate.jobs)) errors.push('jobs must be an array');
+    // 形の検査に不合格でも、PR/REPO/HEAD の食い違いは併せて示す（一度の書き直しで両方を直せるように）。
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      if (validation.valid && !Array.isArray(candidate.jobs)) errors.push('jobs must be an array');
       if (String(candidate.pr) !== String(ctx.pr)) errors.push(`pr ${JSON.stringify(candidate.pr)} does not match ${ctx.pr}`);
       if (candidate.repo !== ctx.repo) errors.push(`repo ${JSON.stringify(candidate.repo)} does not match ${ctx.repo}`);
       if (candidate.headRefOid !== ctx.headRefOid) errors.push(`headRefOid ${JSON.stringify(candidate.headRefOid)} does not match ${ctx.headRefOid}`);

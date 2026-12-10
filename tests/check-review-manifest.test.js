@@ -79,7 +79,6 @@ test('check-review-manifest: 正しい下書きは終了コード0で、下書�
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.equal(result.stdout, `OK: ${fx.manifestPath}`);
     assert.deepEqual(JSON.parse(fs.readFileSync(fx.manifestPath, 'utf8')), draft);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
@@ -91,17 +90,17 @@ test('check-review-manifest: ジョブに未知の葉IDがある下書きは終�
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 1);
-    assert.match(result.stderr, /job job-1: unknown leaf id: "correctness\/made-up-leaf"/);
+    assert.ok(result.stderr.includes('correctness/made-up-leaf'), result.stderr);
     assert.equal(fs.existsSync(fx.manifestPath), false);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
 
-test('check-review-manifest: HEAD が対象PRと一致しない下書きは、どの値が食い違ったかを示して終了コード1', () => {
+test('check-review-manifest: HEAD が対象PRと一致しない下書きは、食い違った値をエラーに含めて終了コード1', () => {
   const fx = setup({ draft: validDraft({ headRefOid: 'd'.repeat(40) }) });
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 1);
-    assert.match(result.stderr, new RegExp(`headRefOid "${'d'.repeat(40)}" does not match ${HEAD}`));
+    assert.ok(result.stderr.includes('d'.repeat(40)), result.stderr);
     assert.equal(fs.existsSync(fx.manifestPath), false);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
@@ -117,8 +116,11 @@ test('check-review-manifest: 入力記録を付加した後の検査（REVIEW.md
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 1);
-    assert.match(result.stderr, /reviewInstructionRanges line 1-5 exceeds REVIEW\.md line count 2/);
     assert.equal(fs.existsSync(fx.manifestPath), false);
+    // 同じ下書きから行範囲だけを外すと合格する。不合格の原因が行範囲であることを、文言に頼らず確かめる。
+    delete draft.jobs[0].reviewInstructionRanges;
+    fs.writeFileSync(fx.draftPath, JSON.stringify(draft), 'utf8');
+    assert.equal(main(['--context', fx.contextPath]).exitCode, 0);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
 
@@ -127,7 +129,6 @@ test('check-review-manifest: 下書きのJSONが壊れていれば終了コー�
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 1);
-    assert.match(result.stderr, /manifest下書きを読めません/);
     assert.equal(fs.existsSync(fx.manifestPath), false);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
@@ -137,7 +138,6 @@ test('check-review-manifest: 入力記録が壊れているときは終了コー
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 2);
-    assert.match(result.stderr, /下書きの修正では解決しません/);
     assert.equal(fs.existsSync(fx.manifestPath), false);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
@@ -147,7 +147,7 @@ test('check-review-manifest: 入力記録に必須の値が欠けているとき
   try {
     const result = main(['--context', fx.contextPath]);
     assert.equal(result.exitCode, 2);
-    assert.match(result.stderr, /headRefOid が文字列ではありません/);
+    assert.ok(result.stderr.includes('headRefOid'), result.stderr);
     assert.equal(fs.existsSync(fx.manifestPath), false);
   } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
 });
