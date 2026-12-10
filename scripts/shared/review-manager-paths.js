@@ -46,6 +46,8 @@ function reviewArtifactPath(workspace, pr, suffix) {
     '.generation.json': ARTIFACTS.REVIEW_MANAGER_GENERATION,
     '.retries.json': ARTIFACTS.REVIEW_MANAGER_RETRY_COUNT,
     '.manifest.json': ARTIFACTS.REVIEW_MANIFEST,
+    '.manifest.draft.json': ARTIFACTS.REVIEW_MANIFEST_DRAFT,
+    '.manifest-check-context.json': ARTIFACTS.REVIEW_MANIFEST_CHECK_CONTEXT,
   };
   const artifact = artifactBySuffix[suffix];
   if (!artifact) throw new Error(`invalid review artifact suffix: ${JSON.stringify(suffix)}`);

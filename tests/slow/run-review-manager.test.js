@@ -452,6 +452,200 @@ test('superviseReviewManager: phase1 manifest validation failure stops the live 
   }
 });
 
+// Issue #825: Review Manager は終了前に自分の manifest 下書きを検査し、エラー文を読んで直してから終える。
+// フェイクのエージェントCLIがプロンプトの MANIFEST_DRAFT / MANIFEST_CHECK だけを頼りに、
+// 1回目は未知の葉IDを含む下書きを書いて検査し、返ったエラー文を記録してから正しい下書きで再検査する。
+test('superviseReviewManager: phase1 self-check returns the validation error to the agent before it exits, and the corrected manifest is saved with the supervisor inputs', async () => {
+  const testDir = path.join(tmpBase, 'phase1-manifest-self-check');
+  const workspace = path.join(testDir, 'workspace');
+  const home = path.join(testDir, 'home');
+  const runtimeRoot = path.join(testDir, 'runtime');
+  const agentScript = path.join(testDir, 'fake-reviewer.js');
+  const checkLogFile = path.join(testDir, 'fake-reviewer-checks.json');
+  const doneFile = path.join(testDir, 'fake-reviewer.done');
+  const agentPidFile = path.join(testDir, 'fake-reviewer.pid');
+  const pr = '716';
+  const startedAt = '2026-12-10T01:00:00.000Z';
+  const issueBody = 'fixture issue body for #825';
+  const git = gitInitRepoWithCommit(workspace);
+  const workspaceConfig = path.join(workspace, '.gh-maestro', 'config.json');
+  fs.mkdirSync(path.dirname(workspaceConfig), { recursive: true });
+  fs.writeFileSync(workspaceConfig, JSON.stringify({ skillAgentMap: { 'gh-maestro-reviewer': 'codex' } }), 'utf8');
+  assert.equal(git(['add', '.gh-maestro/config.json']).status, 0);
+  assert.equal(git(['commit', '-m', 'configure isolated review agent']).status, 0);
+  const baseOid = git(['rev-parse', 'HEAD']).stdout.trim();
+
+  const origin = path.join(testDir, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '--bare', origin], { encoding: 'utf8' }).status, 0);
+  assert.equal(git(['remote', 'add', 'origin', origin]).status, 0);
+  assert.equal(git(['push', 'origin', `HEAD:refs/pull/${pr}/head`]).status, 0);
+
+  fs.mkdirSync(path.join(home, '.gh-maestro'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gh-maestro', 'config.json'), JSON.stringify({
+    agents: {
+      codex: {
+        command: process.execPath,
+        extraArgs: [agentScript, '--print'],
+        nonInteractiveTokens: ['--print'],
+        promptDelivery: 'positional',
+      },
+    },
+  }), 'utf8');
+  const ledger = [
+    ['correctness/acceptance-criteria', 'Correctness'],
+    ['correctness/logic-invariants', 'Correctness'],
+    ['correctness/api-contract', 'Correctness'],
+    ['correctness/concurrency', 'Correctness'],
+    ['resilience-security/failure-recovery', 'Resilience & Security'],
+    ['resilience-security/hostile-input', 'Resilience & Security'],
+    ['maintainability/structure-naming', 'Maintainability'],
+    ['maintainability/design-quality', 'Maintainability'],
+    ['test-quality/test-quality', 'Test Quality'],
+  ];
+  fs.writeFileSync(agentScript, [
+    "'use strict';",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const { spawnSync } = require('node:child_process');",
+    "const instruction = process.argv.slice(2).find(arg => arg.startsWith('Read ') && arg.endsWith(' and execute it.'));",
+    "if (!instruction) throw new Error('prompt file instruction missing');",
+    "const promptPath = instruction.slice('Read '.length, -' and execute it.'.length);",
+    "const prompt = fs.readFileSync(promptPath, 'utf8');",
+    "const draftPath = (prompt.match(/^MANIFEST_DRAFT=(.+)$/m) || [])[1];",
+    "const check = (prompt.match(/^MANIFEST_CHECK=node \"(.+)\" --context \"(.+)\"$/m) || []);",
+    "if (!draftPath || !check[1]) throw new Error('MANIFEST_DRAFT or MANIFEST_CHECK missing from the prompt');",
+    "const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();",
+    `const ledger = ${JSON.stringify(ledger)};`,
+    "const draft = {",
+    `  pr: ${Number(pr)}, repo: 'owner/repo', headRefOid: head, changedFiles: ['a.txt'],`,
+    "  coverage_ledger: { leaves: ledger.map(([id, trunk]) => ({ id, trunk, decision: 'adopted', rationale: null })) },",
+    "  jobs: [",
+    "    { id: 'job-1', aspect: 'Correctness', leaf_ids: ledger.slice(0, 4).map(([id]) => id).concat(['correctness/made-up-leaf']) },",
+    "    { id: 'job-2', aspect: 'Resilience & Security', leaf_ids: ledger.slice(4, 6).map(([id]) => id) },",
+    "    { id: 'job-3', aspect: 'Maintainability', leaf_ids: ledger.slice(6, 8).map(([id]) => id) },",
+    "    { id: 'job-4', aspect: 'Test Quality', leaf_ids: ['test-quality/test-quality'] },",
+    "  ],",
+    "  parallelism: 'parallel',",
+    "};",
+    "const runCheck = () => {",
+    "  const r = spawnSync(process.execPath, [check[1], '--context', check[2]], { encoding: 'utf8' });",
+    "  return { status: r.status, stderr: r.stderr, stdout: r.stdout };",
+    "};",
+    "fs.mkdirSync(path.dirname(draftPath), { recursive: true });",
+    "fs.writeFileSync(draftPath, JSON.stringify(draft), 'utf8');",
+    "const first = runCheck();",
+    "draft.jobs[0].leaf_ids = draft.jobs[0].leaf_ids.filter(id => id !== 'correctness/made-up-leaf');",
+    "fs.writeFileSync(draftPath, JSON.stringify(draft), 'utf8');",
+    "const second = runCheck();",
+    `fs.writeFileSync(${JSON.stringify(checkLogFile)}, JSON.stringify([first, second]), 'utf8');`,
+    `fs.writeFileSync(${JSON.stringify(agentPidFile)}, String(process.pid), 'utf8');`,
+    `fs.writeFileSync(${JSON.stringify(doneFile)}, 'done', 'utf8');`,
+    // 実際のエージェントは検査の後も最終応答を返すまで動いている。検査直後に終了させると、
+    // スーパーバイザのポーリング間隔より先に終了してしまい、この再現から外れる。
+    'setTimeout(() => process.exit(0), 2000);',
+  ].join('\n'), 'utf8');
+
+  const isolatedEnvKeys = ['HOME', 'USERPROFILE', 'GH_MAESTRO_RUNTIME_DIR', 'GH_MAESTRO_WORKSPACE', 'GH_MAESTRO_WORKER', 'GH_MAESTRO_ISSUE', 'ISSUE'];
+  const previousEnv = new Map(isolatedEnvKeys.map(key => [key, process.env[key]]));
+  const originalEnv = cleanSpawnEnv();
+  for (const key of isolatedEnvKeys) {
+    if (Object.prototype.hasOwnProperty.call(originalEnv, key)) process.env[key] = originalEnv[key];
+    else delete process.env[key];
+  }
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.GH_MAESTRO_RUNTIME_DIR = runtimeRoot;
+  process.env.GH_MAESTRO_WORKSPACE = workspace;
+
+  let phaseResult;
+  let lockOwner;
+  let manifestSeenByJobs = null;
+  const lockFile = reviewArtifactPath(workspace, pr, '.running');
+  try {
+    const skillPath = resolveSkillMdPath('codex', process.execPath, 'gh-maestro-reviewer');
+    assert.ok(skillPath, 'the repository agent map resolves the isolated Codex skill path');
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, 'isolated test skill\n', 'utf8');
+    lockOwner = processLiveness.captureSelf({ workspace, kind: 'review-manager', name: `test-${pr}` });
+    // ジョブは実行しない。フェーズ1を抜けてジョブ実行に渡った manifest だけを観測する。
+    _setRunReviewJobsOnce(({ manifestPath }) => {
+      manifestSeenByJobs = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      return { status: 2, error: null };
+    });
+    phaseResult = await superviseReviewManager({
+      pr,
+      repo: 'owner/repo',
+      workspace,
+      ghDir: path.join(workspace, '.gh-maestro'),
+      lockFile,
+      lockOwner,
+      logFile: reviewArtifactPath(workspace, pr, '.log'),
+      outputFile: reviewArtifactPath(workspace, pr, '.json'),
+      deadlineMs: 15000,
+      issue: 825,
+      startedAt,
+      log: () => {},
+      signal: { aborted: false },
+      readPrBaseFn: () => ({ ok: true, baseSha: baseOid }),
+      readIssueBodyFn: () => ({ ok: true, body: issueBody }),
+    });
+
+    const waitUntil = Date.now() + 10000;
+    while (!fs.existsSync(doneFile) && Date.now() < waitUntil) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(fs.existsSync(doneFile), 'the fake agent finished both checks');
+    const [first, second] = JSON.parse(fs.readFileSync(checkLogFile, 'utf8'));
+    assert.equal(first.status, 1, 'the invalid draft is rejected before the agent exits');
+    assert.ok(first.stderr.includes('correctness/made-up-leaf'), first.stderr);
+    assert.equal(second.status, 0, second.stderr);
+
+    assert.ok(manifestSeenByJobs, 'the corrected manifest passed the post-exit check and reached the job run');
+
+    const expectedInputs = {
+      reviewInstructions: { baseRefOid: baseOid, status: 'absent' },
+      issueBodyEvidence: { status: 'available', body: issueBody },
+      reviewGenerationStartTime: startedAt,
+    };
+    for (const [key, value] of Object.entries(expectedInputs)) {
+      assert.deepEqual(manifestSeenByJobs[key], value, `saved manifest carries ${key}`);
+    }
+    const saved = reviewCheckpoint.load(workspace, pr, () => ({ valid: true, errors: [] }));
+    assert.ok(saved, 'a checkpoint was created');
+    for (const [key, value] of Object.entries(expectedInputs)) {
+      assert.deepEqual(saved.state.manifest[key], value, `checkpoint manifest carries ${key}`);
+    }
+    assert.deepEqual(saved.state.manifest.jobs[0].leaf_ids, ledger.slice(0, 4).map(([id]) => id));
+  } finally {
+    _setRunReviewJobsOnce(null);
+    // worktree を消す前に、フェイクのエージェント（cwd が worktree）の終了を待つ。
+    if (fs.existsSync(agentPidFile)) {
+      const agentPid = Number(fs.readFileSync(agentPidFile, 'utf8'));
+      const exitDeadline = Date.now() + 10000;
+      const exists = () => { try { process.kill(agentPid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
+      while (exists() && Date.now() < exitDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+    await boundedCleanup({
+      pid: null,
+      processRef: null,
+      worktreeDir: phaseResult ? phaseResult.reviewWtDir : reviewWorktreeDir(workspace, pr),
+      workspace,
+      pr,
+      lockFile,
+      lockOwner,
+      gracefulShutdownMs: 0,
+      log: () => {},
+    });
+    if (lockOwner) processLiveness.release(lockOwner);
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('setupReviewWorktree: 作成した worktree から workspace の node_modules を参照できる（junction 経由）', () => {
   const ws = path.join(tmpBase, 'setup-link-ws');
   const git = gitInitRepoWithCommit(ws);

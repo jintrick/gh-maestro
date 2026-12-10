@@ -25,6 +25,10 @@ const ARTIFACTS = Object.freeze({
   REVIEW_MANAGER_GENERATION: 'reviewManagerGeneration',
   REVIEW_MANAGER_RETRY_COUNT: 'reviewManagerRetryCount',
   REVIEW_MANIFEST: 'reviewManifest',
+  // Review Manager フェーズ1が書く下書きと、その自己検査に使う入力記録（Issue #825）。
+  // どちらも Review Manager 専用 worktree 側にだけ作る。
+  REVIEW_MANIFEST_DRAFT: 'reviewManifestDraft',
+  REVIEW_MANIFEST_CHECK_CONTEXT: 'reviewManifestCheckContext',
   CYCLE_METRICS: 'cycleMetrics',
 });
 
@@ -135,6 +139,12 @@ function recordPath(workspace, params) {
     case ARTIFACTS.REVIEW_MANIFEST:
       candidate = path.join(base, 'review', 'manifest.json');
       break;
+    case ARTIFACTS.REVIEW_MANIFEST_DRAFT:
+      candidate = path.join(base, 'review', 'manifest.draft.json');
+      break;
+    case ARTIFACTS.REVIEW_MANIFEST_CHECK_CONTEXT:
+      candidate = path.join(base, 'review', 'manifest-check-context.json');
+      break;
     case ARTIFACTS.CYCLE_METRICS:
       if (params.ownerKind !== 'issue' || params.workerName !== undefined) {
         throw new Error('cycleMetrics records require an issue owner and no worker name');
@@ -145,7 +155,7 @@ function recordPath(workspace, params) {
       throw new Error(`invalid record artifact: ${JSON.stringify(params.artifact)}`);
   }
 
-  if (params.artifact.startsWith('reviewManager') || params.artifact === ARTIFACTS.REVIEW_MANIFEST) {
+  if (params.artifact.startsWith('reviewManager') || params.artifact.startsWith('reviewManifest')) {
     if (params.ownerKind !== 'pr' || params.workerName !== undefined) {
       throw new Error(`${params.artifact} records require a PR owner and no worker name`);
     }

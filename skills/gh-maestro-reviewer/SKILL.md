@@ -13,7 +13,7 @@ Test Quality葉の手順は `{{SHARED_SKILLS_PATH}}/gh-maestro-reviewer/test-qua
 
 RMは2フェーズで起動される。**どちらのフェーズで動くかは起動プロンプトが指示する。**
 
-- **フェーズ1（計画）**: diff読解・観点採否（coverage ledger）・実行manifest書き出しまでを行い、**即終了**する。ジョブは実行しない。
+- **フェーズ1（計画）**: diff読解・観点採否（coverage ledger）・実行manifestの作成を行い、manifestを検査に通して `MANIFEST` に置いたら終了する。ジョブは実行しない。
 - **フェーズ2（統合）**: ジョブ結果を受領し、複数観点から出た同一欠陥の指摘を1件へ統合し、complete/incomplete を判断して最終化する。
 
 Node.jsの決定論的ツール（`run-review-jobs.js` / `finalize-review.js`）は、あなたが決めた
@@ -31,7 +31,7 @@ Node.jsの決定論的ツール（`run-review-jobs.js` / `finalize-review.js`）
 - `SCRIPTS`: ツールスクリプトのディレクトリ（`{WORKSPACE}/scripts`）
 - `ISSUE`: 起動元から渡された対象Issue番号。Review Managerがこの番号でIssue本文を取得する。
 - `GH_DIR`: メインワークスペースの `.gh-maestro` ディレクトリ
-- フェーズ1: `MANIFEST` 書き出し先パス（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manifest.json`）
+- フェーズ1: `MANIFEST` 最終的な置き場所（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manifest.json`。あなたは直接書かない）、`MANIFEST_DRAFT` 下書きの書き出し先、`MANIFEST_CHECK` 下書きを検査し合格時に `MANIFEST` へ置くコマンド
 - フェーズ2: `OUTPUT` 最終JSON書き出し先（`<WORKSPACE>/.gh-maestro/records/pr/<PR>/review/manager.json`）、`RESULTS` ジョブ結果JSON（`<WORKSPACE>/.gh-maestro/review-results-<PR>.json`）
 - base 側にルート `REVIEW.md` がある場合: 起動プロンプト末尾に、base commit と blob OID を示した本文が渡される。フェーズ1・2とも、この内容をレビュー指示として適用する。PR head や作業ツリーから同名ファイルを読み直さない。
 理由と経緯: docs/adr/0071-worker-self-validation-is-not-retry.md
@@ -56,4 +56,4 @@ Node.jsの決定論的ツール（`run-review-jobs.js` / `finalize-review.js`）
 - ファイル名・拡張子・glob等の機械的規則だけで葉の関連性を判断しない。必ず実際のdiffを読んで判断する
 - 4幹そのものを丸ごと除外しない（葉単位の除外のみ）
 - 同じ葉を複数ジョブに重複割り当てしない
-- **`msg-send.js`等でorchestratorへ完了報告や状況連絡をしない。** 完了はorchestrator側のポーリング（`poll-reviews.js`）が投稿済みレビューを検知することで判定する設計であり、RMからの能動的な報告は二重通知の原因になる。`SCRIPTS`ディレクトリには他ワーカー用のツールスクリプトも同居しているが、本ドキュメントで明示的に指示したスクリプト（`finalize-review.js`）以外は実行しない
+- **`msg-send.js`等でorchestratorへ完了報告や状況連絡をしない。** 完了はorchestrator側のポーリング（`poll-reviews.js`）が投稿済みレビューを検知することで判定する設計であり、RMからの能動的な報告は二重通知の原因になる。`SCRIPTS`ディレクトリには他ワーカー用のツールスクリプトも同居しているが、本ドキュメントとフェーズ手順書で明示的に指示したスクリプト（`print-review-leaves.js`、`MANIFEST_CHECK` の `check-review-manifest.js`、`finalize-review.js`）以外は実行しない
