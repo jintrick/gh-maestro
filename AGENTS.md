@@ -87,7 +87,7 @@ gh-maestroは割り当て可能なモデル資源を、判断の価値に応じ�
 - ファイル名変更や1回のHTTP要求のような、単一の一時的なI/O操作への限定的な再試行は対象外である。禁止するのはエージェント作業を繰り返すループである。
 理由と経緯: docs/adr/0071-worker-self-validation-is-not-retry.md
 - 判断の背景と採用理由: `docs/adr/0006-no-headless-agent-retry.md`
-- coder が止まる条件と報告の形式は `skills/_partials/coder-workflow.md` の「止まって報告する」に置く。条件は、そのとき行おうとした操作か起きた事実で判定できるものにする。
+- coder が止まる条件と報告の形式は `skills/gh-maestro-coder/SKILL.md` の「止まって報告する」に置く。条件は、そのとき行おうとした操作か起きた事実で判定できるものにする。
 理由と経緯: docs/adr/0073-stop-is-correct-completion.md
 
 ## 停止を自動機構に委ねない
