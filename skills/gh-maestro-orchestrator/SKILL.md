@@ -236,6 +236,7 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 | 到着イベント・契機 | 一次対応 | 次の工程・処理先 |
 |---|---|---|
 | セッション開始、/gh-maestro起動 | plugin monitorがロードされたことを確認する。受信monitorを手動で張り直さない。 | 横断手続き「セッションの受信monitorとInbox Supervisor」および「中断中の作業の再開」 |
+| コンパクション直後（hookが手順書の再読込を指示する） | このスキルを読み込み直し、現在工程の手順書を開き直す。 | 横断手続き「コンパクション後の再開」 |
 | セッション開始時の$WORKSPACE/.gh-maestro/sync-failures/確認 | 失敗記録があれば、対象ファイルの確認と再同期という人間の次の操作を依頼する。 | 横断手続き「セッションの受信monitorとInbox Supervisor」 |
 | PLAN_REPORTED:<issue>:<planCommentId> | 計画URL報告のcarrierコメントは既読化済み。`msg-read.js --plan --issue <issue> --workspace $WORKSPACE` でpin済み計画を読む。 | 工程5。NEW_MESSAGEは重ねて出力されない。 |
 | NEW_MESSAGE:<issue>:<commentId> | `msg-read.js <commentId> --workspace $WORKSPACE` で本文を読む。plan-report以外の報告・障害を本文から判定する。 | 該当工程、PR/Review Manager通知、または障害対応。 |
@@ -288,6 +289,10 @@ PR監視・受信monitorの停止、slow state、worker-statusの復旧詳細は
 2. **該当工程の手順書を開いて続きを進める**:
    - 特定した現在工程に対応する手順書（`stage-1-requirements.md`〜`stage-9-retrospective.md`、トリアージ中なら `triage.md`、軽量 PR なら `lightweight-pr.md`、監視・Review Manager の復旧が必要なら `monitor-recovery.md`）を開いて読み、その工程の途中から再開する。
    - セッション開始時のリセットにより前セッションの PR 監視 target・worktree・ワーカープロセスは消えているため、PR の監視が引き続き必要な工程では `activate-pr-monitor.js` で target を再設定する（既にレビュー済みで再レビューが不要なら `--no-review-manager` を付け、軽量 PR なら `--no-review-manager --no-review-events` を付ける）。残っている確認・修正依頼・マージ依頼・後始末をその工程の規約どおりに進める。
+
+### コンパクション後の再開
+
+同じセッションでコンパクションが起きると、gh-maestro pluginのhook（scripts/orchestrator-compact-hook.js）が、/gh-maestroを実行したセッションに限って再読込を指示する。要約に残った記憶で手順を進めない。このスキルを読み込み直し、「中断中の作業の再開」の1で現在工程を読み取り、その工程の手順書を開き直して続ける。PR監視target・monitor・worktree・ワーカープロセスは残っているので、同2の再設定はしない。/gh-maestroの起動手順もやり直さない。セッション変数が要約から失われていたら、値を推測せず人間に示す。
 
 ### ワーカーの役割・モデル配分と起動
 

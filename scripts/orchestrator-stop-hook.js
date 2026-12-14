@@ -336,7 +336,7 @@ function main(argv = process.argv.slice(2), options = {}) {
 module.exports = {
   USAGE, SPEC, MARKER_FILE, MESSAGES_FILE, loadNotificationMessages, buildNotificationMessage, PENDING_FILE, NOTIFY_DELAY_MS, markerPath, pendingPath, readPendingToken,
   runCancelHook, markOrchestratorSession, readMarkedSessionId,
-  parseHookInput, runNotificationHook, main,
+  parseHookInput, resolveOrchestratorWorkspace, runNotificationHook, main,
 };
 
 if (require.main === module) {

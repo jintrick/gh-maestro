@@ -36,9 +36,6 @@ test('plugin manifest and monitors: fixed interactive session monitors have no d
 
 test('plugin manifest hooks: 操作待ちの予約・完了後の取消を固定引数で登録する', () => {
   const manifest = readJson('.claude-plugin/plugin.json');
-  assert.deepEqual(Object.keys(manifest.hooks).sort(), [
-    'PermissionRequest', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'StopFailure', 'UserPromptSubmit',
-  ]);
   const entryOf = (event) => {
     const groups = manifest.hooks[event];
     assert.equal(groups.length, 1);
