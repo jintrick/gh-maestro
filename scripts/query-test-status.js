@@ -30,13 +30,16 @@ Options:
 
 Output (stdout):
   成功時、テスト申告状態と照合に使った事実をJSON 1行で出力
-  status: GREEN / RED / STALE / NONE
+  status: GREEN / PARTIAL / RED / STALE / NONE
+    PARTIAL: fail は無いが、scope=full の層のどれかが一部のテストファイルに絞って実行された
+    （layers.<層>.testFiles）。全件の成功ではない
   provenance: test-runner / unknown / none
   scope: full / partial / aggregate / unknown / none
-  lint: complete/pass, complete/findings (with findingCount), unavailable, or missing
+  lint: complete/pass, complete/findings (with findingCount), unavailable, undefined, or missing
   typecheck: complete/pass, complete/fail (with exitCode), unavailable, undefined, or missing
   aggregate scope includes layers (with failedTests and otherFailedCount on failures), allLayersPresent, and allLayersComplete
   allLayersPresent / allLayersComplete はworkspaceのテスト層宣言（test.layers）と照らす。宣言を解決できないときは出力しない
+  allLayersComplete は、scope=full の層が絞り込み実行なら false
   aggregate scope: status は全層から決まる（層に fail が1つでもあれば、申告の結果行が pass でも RED）。申告コメントは同一コミットで層別に合成される
   exit 0 = 成功、exit 1 = 引数・GitHubアクセス・応答解釈のエラー`;
 

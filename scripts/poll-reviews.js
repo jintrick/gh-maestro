@@ -142,7 +142,9 @@ function reviewTerminalEvent(state, pr) {
 function formatTestStatusEvent(evaluation = {}) {
   const lint = evaluation.lint;
   let lintToken = 'missing';
-  if (lint && lint.status === 'complete') {
+  if (lint && lint.status === 'undefined') {
+    lintToken = 'undefined';
+  } else if (lint && lint.status === 'complete') {
     if (lint.outcome === 'findings') {
       const count = Number.isSafeInteger(lint.findingCount) ? lint.findingCount : 'unknown';
       lintToken = `complete/findings(${count})`;

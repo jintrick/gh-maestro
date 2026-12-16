@@ -274,3 +274,61 @@ test('mergeAggregateDeclarationBodies: 合成できない入力は newBody を�
   assert.equal(mergeAggregateDeclarationBodies(undefined, 'new'), 'new');
   assert.equal(mergeAggregateDeclarationBodies('plain', 'new'), 'new');
 });
+
+// ── full 層の絞り込み実行は全件成功と読まない（Issue #852） ────────────────
+
+test('full 層を絞って実行した pass は、slow が pass でも GREEN ではなく PARTIAL になる', () => {
+  const store = ghStore();
+  const narrowed = fullLayer({ testFiles: ['tests/a.test.js'] });
+  assert.equal(declare(store, aggregate({ full: narrowed, slow: slowLayer() }, LINT_PASS)).ok, true);
+
+  const q = status(store);
+  assert.equal(q.status, 'PARTIAL');
+  assert.deepEqual(q.layers.full.testFiles, ['tests/a.test.js']);
+  assert.equal(q.layers.slow.testFiles, undefined);
+  assert.equal(q.allLayersPresent, true);
+  assert.equal(q.allLayersComplete, false);
+});
+
+test('full 層を絞って実行した fail は RED のままで、失敗名は絞り込んだファイルに混ざらない', () => {
+  const store = ghStore();
+  const narrowed = fullLayer({
+    outcome: 'fail', pass: 2670, fail: 1, failedTests: ['x'], testFiles: ['tests/a.test.js'],
+  });
+  assert.equal(declare(store, aggregate({ full: narrowed, slow: slowLayer() }, LINT_PASS)).ok, true);
+
+  const q = status(store);
+  assert.equal(q.status, 'RED');
+  assert.deepEqual(q.layers.full.testFiles, ['tests/a.test.js']);
+  assert.deepEqual(q.layers.full.failedTests, ['x']);
+});
+
+test('絞り込んだファイルが表示上限を超えても PARTIAL になり、省いた件数を読める', () => {
+  const store = ghStore();
+  const files = ['a', 'b', 'c', 'd', 'e', 'f'].map(name => `tests/${name}.test.js`);
+  assert.equal(declare(store, aggregate({ full: fullLayer({ testFiles: files }) }, LINT_PASS)).ok, true);
+
+  const q = status(store, SHA, ['full']);
+  assert.equal(q.status, 'PARTIAL');
+  assert.deepEqual(q.layers.full.testFiles, files.slice(0, 5));
+  assert.equal(q.layers.full.otherTestFileCount, 1);
+});
+
+test('絞り込みの記録は slow の合成後も残り、同じ HEAD で full を全件実行し直すと GREEN になる', () => {
+  const store = ghStore();
+  assert.equal(declare(store, aggregate({ full: fullLayer({ testFiles: ['tests/a.test.js'] }) }, LINT_PASS)).ok, true);
+  assert.equal(declare(store, aggregate({ slow: slowLayer() })).ok, true);
+  assert.equal(status(store).status, 'PARTIAL');
+
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS)).ok, true);
+  const q = status(store);
+  assert.equal(q.status, 'GREEN');
+  assert.equal(q.allLayersComplete, true);
+});
+
+test('lint の未定義は、申告を書いて読み戻しても undefined のまま', () => {
+  const store = ghStore();
+  const lint = { status: 'undefined', testedContentHash: HASH };
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, lint)).ok, true);
+  assert.deepEqual(extractTestDeclaration(store.comments[0].body).lint, { status: 'undefined' });
+});

@@ -43,8 +43,13 @@ Usage:
 
 Arguments:
   layer                 宣言されたテスト層の名前
-  path                  通常は partial 層へ渡す相対テストファイル（任意）。--changed
-                        指定時は変更した相対ファイルとして mapping へ渡す
+  path                  partial 層へ渡す相対テストファイル、または full 層を絞って実行する
+                        相対テストファイル（任意）。full 層へ渡せるのは、その層の
+                        testFilePattern（無ければ defaultTestFiles）に一致するファイルだけです。
+                        絞って実行した full 層の結果は、fail が無くても申告の状態が GREEN では
+                        なく PARTIAL になります。--changed 指定時は変更した相対ファイルとして
+                        mapping へ渡す。対応するテストが無ければ full 層を全件実行し、
+                        full 層の結果として記録します
 
 Options:
   --workspace <path>   テスト層を読むworkspace（省略時は環境/CWDから解決）。
@@ -58,6 +63,7 @@ Output:
   宣言されたコマンドの出力をそのまま標準出力/標準エラーへ中継します。
   テスト結果と毎回側の lint 結果を、scope=full では package.json の typecheck 結果も、
   storage-layout.js の runtime root に worktree 単位の同じ成果物として保存します。
+  lint は未定義（package.json に lint スクリプトが無い）・指摘なし・指摘あり・起動不能を、
   typecheck は未定義・成功・失敗・起動不能を区別します。lint の指摘と型チェックの成否は
   テストの終了コードを変えません。
   任意の test.layers.<name>.dynamicConcurrency で起動時並列数を宣言できます。例:
@@ -251,6 +257,15 @@ function outputText(value) {
 }
 
 function runLint({ cwd, env, spawnSyncFn = spawnSync }) {
+  const definition = readNpmScriptDefinition(cwd, 'lint');
+  if (definition.status !== 'defined') {
+    return {
+      status: definition.status,
+      command: npmScriptCommand('lint'),
+      recordedAt: new Date().toISOString(),
+      ...(definition.reason ? { reason: definition.reason } : {}),
+    };
+  }
   const execution = runNpmScript({ script: 'lint', cwd, env, spawnSyncFn, envOverrides: { GH_MAESTRO_LINT_FORMAT: 'json' } });
   const command = execution.command;
   if (execution.error && execution.status === null) {
@@ -305,23 +320,23 @@ function runLint({ cwd, env, spawnSyncFn = spawnSync }) {
   };
 }
 
-function readTypecheckScript(cwd) {
+function readNpmScriptDefinition(cwd, script) {
   let packageJson;
   try {
     packageJson = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
   } catch (error) {
     if (error && error.code === 'ENOENT') return { status: 'undefined' };
-    return { status: 'unavailable', reason: `typecheck-package-json-unreadable: ${error.message}` };
+    return { status: 'unavailable', reason: `${script}-package-json-unreadable: ${error.message}` };
   }
   if (!packageJson || typeof packageJson !== 'object' || Array.isArray(packageJson)) {
-    return { status: 'unavailable', reason: 'typecheck-package-json-invalid' };
+    return { status: 'unavailable', reason: `${script}-package-json-invalid` };
   }
   if (!packageJson.scripts || typeof packageJson.scripts !== 'object' || Array.isArray(packageJson.scripts)
-      || !Object.prototype.hasOwnProperty.call(packageJson.scripts, 'typecheck')) {
+      || !Object.prototype.hasOwnProperty.call(packageJson.scripts, script)) {
     return { status: 'undefined' };
   }
-  if (typeof packageJson.scripts.typecheck !== 'string' || !packageJson.scripts.typecheck.trim()) {
-    return { status: 'unavailable', reason: 'typecheck-script-invalid' };
+  if (typeof packageJson.scripts[script] !== 'string' || !packageJson.scripts[script].trim()) {
+    return { status: 'unavailable', reason: `${script}-script-invalid` };
   }
   return { status: 'defined' };
 }
@@ -333,7 +348,7 @@ function runTypecheck({ cwd, env, spawnSyncFn = spawnSync, testedHead, testedCon
     ...(testedHead ? { testedHead } : {}),
     ...(testedContentHash ? { testedContentHash } : {}),
   };
-  const definition = readTypecheckScript(cwd);
+  const definition = readNpmScriptDefinition(cwd, 'typecheck');
   if (definition.status === 'undefined') return { status: 'undefined', command, recordedAt, ...target };
   if (definition.status === 'unavailable') return { status: 'unavailable', command, recordedAt, reason: definition.reason, exitCode: null, ...target };
   const execution = runNpmScript({ script: 'typecheck', cwd, env, spawnSyncFn });
@@ -356,7 +371,13 @@ function runTypecheck({ cwd, env, spawnSyncFn = spawnSync, testedHead, testedCon
 
 function configuredTestArgs(layer, testFiles, dynamicConcurrency) {
   if (testFiles.length > 0 && layer.scope !== 'partial') {
-    throw new Error('個別のテストファイル指定は partial 層でのみ使用できます');
+    // full 層の絞り込みは、その層が全件実行で対象にするファイルの範囲に限る。
+    // ここを緩めると、slow 層のテストファイルを full 層経由で実行できてしまう。
+    const patterns = layer.testFilePattern
+      ? [layer.testFilePattern]
+      : (Array.isArray(layer.defaultTestFiles) ? layer.defaultTestFiles : []);
+    const outside = testFiles.find(file => !patterns.some(pattern => matchesTestFilePattern(pattern, file)));
+    if (outside !== undefined) throw new Error(`この層に絞り込めないファイルです: ${outside}`);
   }
   const files = testFiles.length > 0
     ? testFiles
@@ -507,6 +528,8 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
     testConfig = null;
   }
   let selected = testConfig && testConfig.layers && testConfig.layers[layerName];
+  // 実際に実行する層の名前。--changed で full 層へ切り替えた場合は要求した層名と異なる。
+  let executedLayerName = layerName;
   if (!selected) {
     return {
       exitCode: 1,
@@ -532,6 +555,7 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
           throw new Error('変更に対応するテストがなく、利用可能な唯一のfull層も解決できません');
         }
         selected = fallback.layer;
+        executedLayerName = fallback.name;
         normalizedFiles = [];
       }
     } else {
@@ -664,6 +688,8 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
   }
   if (lintResult.status === 'complete') {
     writeStderrFn(`lint: ${lintResult.findingCount} finding(s)\n`);
+  } else if (lintResult.status === 'undefined') {
+    writeStderrFn('lint: undefined\n');
   } else {
     writeStderrFn(`lint: unavailable (${lintResult.reason})\n`);
   }
@@ -672,7 +698,7 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
   const summary = parseTapSummary(combinedOutput);
   const failedTests = parseTapFailuresFn(combinedOutput);
   // 失敗の中身（場所・エラー・期待値・実際値）は slow 層の成果物だけに残す。full 層の成果物とログは増やさない。
-  const failureDetails = layerName === 'slow'
+  const failureDetails = executedLayerName === 'slow'
     ? parseTapFailureDetailsFn(combinedOutput).slice(0, MAX_FAILURE_DETAILS)
     : [];
   // TAPの必須欄が揃っていても、framework固有の集計が成果物契約に収まらない場合は
@@ -685,7 +711,10 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
   const childExitCode = child && Number.isInteger(child.status) && child.status >= 0
     ? child.status : null;
   const recordedAt = new Date().toISOString();
-  const displayCommand = publicTestCommand(layerName, selected.scope);
+  const displayCommand = publicTestCommand(executedLayerName, selected.scope);
+  // full 層をファイル指定で実行したことは、申告が全件成功と区別するための記録。
+  const narrowedFields = selected.scope === 'full' && normalizedFiles.length > 0
+    ? { testFiles: normalizedFiles } : {};
   const runnerUnavailableReason = classifyRunnerUnavailable({
     child,
     childExitCode,
@@ -705,7 +734,8 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
       scope: selected.scope,
       status: 'complete',
       outcome,
-      layer: layerName,
+      layer: executedLayerName,
+      ...narrowedFields,
       command: displayCommand,
       recordedAt,
       executor: env.GH_MAESTRO_TEST_ACTOR || env.GH_MAESTRO_WORKER || 'local',
@@ -723,7 +753,8 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
       provenance: TEST_RESULT_PROVENANCE,
       scope: selected.scope,
       status: 'unavailable',
-      layer: layerName,
+      layer: executedLayerName,
+      ...narrowedFields,
       command: displayCommand,
       recordedAt,
       executor: env.GH_MAESTRO_TEST_ACTOR || env.GH_MAESTRO_WORKER || 'local',
@@ -738,9 +769,13 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
 
   let artifactWritten = false;
   try {
-    const validatedLint = lintResult.status === 'complete'
-      ? { ...lintResult, testedHead, testedContentHash }
-      : lintResult;
+    // complete と undefined は申告時に内容照合するため、対象の指紋を持たせる。
+    let validatedLint = lintResult;
+    if (lintResult.status === 'complete' || (lintResult.status === 'undefined' && testedContentHash)) {
+      validatedLint = { ...lintResult, testedHead, testedContentHash };
+    } else if (lintResult.status === 'undefined') {
+      validatedLint = { ...lintResult, status: 'unavailable', reason: 'content-snapshot-failed' };
+    }
     const lintValidation = validateLintResult(validatedLint);
     if (!lintValidation.ok) throw new Error(lintValidation.error);
     checks.lint = validatedLint;
