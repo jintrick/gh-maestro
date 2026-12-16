@@ -181,7 +181,7 @@ test('runLint: package.jsonの読み取り失敗はundefinedにせずunavailable
   assert.equal(result.status, 'unavailable');
 });
 
-test('runTests: lintスクリプトが無ければundefinedとして出力し、内容の指紋つきで成果物へ残す', () => {
+test('runTests: lintスクリプトが無ければundefinedとして、内容の指紋つきで成果物へ残す', () => {
   const cwd = tempWorktree();
   fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'x' } }));
   const fixture = runWithChild({
@@ -189,8 +189,6 @@ test('runTests: lintスクリプトが無ければundefinedとして出力し、
     child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
   });
 
-  assert.match(fixture.stderr, /lint: undefined/);
-  assert.doesNotMatch(fixture.stderr, /lint: unavailable/);
   assert.equal(fixture.lintResults[0].status, 'undefined');
   assert.equal(fixture.lintResults[0].testedContentHash, CONTENT_HASH);
 });
