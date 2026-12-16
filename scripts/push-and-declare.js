@@ -70,11 +70,14 @@ Arguments:
       申告表の無い実行は、所有マーカー付きの下書きを公開せず exit 3 で止まる（公開しない）
   7. 宣言された毎回側（scope=full）の層名を解決し、runtime root のテスト成果物を
      読んで解決したHEADに対するテスト結果を申告。必須層の結果が欠落・unavailable
-     の場合は申告を失敗として返す。同じ成果物に lint 実行記録が無い場合も、
-     古い記録として再実行を促し申告を失敗させる。lint の指摘自体は停止条件にしない。
+     の場合は申告を失敗として返す。同じ成果物に lint 実行記録が無い、または lint を
+     実行できなかった場合も、再実行を促し申告を失敗させる。lint の指摘と lint の未定義
+     （package.json に lint スクリプトが無い）は停止条件にしない。
      型チェック記録も必須とし、欠落時は再実行を促す。型チェックの失敗・起動不能・未定義は
      記録して申告し、停止条件にしない。
-     文書だけの変更は未実行の層だけを許容し、存在する成果物の照合は行う。
+     PR の差分全体（origin/$GH_MAESTRO_BASE_BRANCH...HEAD）が文書だけのときは、層・lint・
+     型チェックの結果を要求しない（存在する成果物の照合は行い、一致しなければ unknown と
+     申告する）。差分を判定できないときは文書だけとして扱わない。
      テスト層未宣言の場合は必須層を要求しない
 
 コミットメッセージは \`impl(issue-<N>): <Issueタイトル>\` で固定（モデル推論を挟まない）。
@@ -148,21 +151,33 @@ function isDocumentationPath(file) {
   return [...DOCUMENTATION_EXTENSIONS].some((extension) => lower.endsWith(extension));
 }
 
-function isDocumentationOnly(stagedFiles) {
-  return Array.isArray(stagedFiles)
-    && stagedFiles.length > 0
-    && stagedFiles.every(isDocumentationPath);
+/**
+ * PR の差分全体（基底ブランチとの merge base から HEAD まで）が文書だけかを返す。
+ * この push でステージしたファイルは見ない。コードを含む PR への文書だけの push を
+ * 素通りさせず、申告に失敗した後の再実行（ステージなし）でも同じ判定になるようにするため。
+ * 基底ブランチが不明、git が失敗、差分が空のときは、文書だけと判定できないので false。
+ */
+function isDocumentationOnlyPr({ worktree, env }) {
+  const base = String((env && env.GH_MAESTRO_BASE_BRANCH) || '').trim();
+  if (!base) return false;
+  // --no-renames: コードから文書への改名で、消えた側のパスを判定から落とさない。
+  const res = spawnSync('git', [
+    '-c', 'core.quotePath=false', 'diff', '--name-only', '--no-renames', `origin/${base}...HEAD`,
+  ], { cwd: worktree, encoding: 'utf8' });
+  if (!res || res.error || res.status !== 0) return false;
+  const files = String(res.stdout || '').split(/\r?\n/).filter(Boolean);
+  return files.length > 0 && files.every(isDocumentationPath);
 }
 
 /**
  * push後の申告で必須にする、宣言済みの毎回側層を解決する。
  * テスト結果の読み取り・内容照合は declare-test-result.js に委譲する。
  *
- * @param {{workspace:string, worktree:string, env:object, stagedFiles:string[]}} params
- * @returns {{ok:true, requiredLayers:string[], allowMissingRequiredLayers:boolean}|{ok:false, error:string}}
+ * @param {{workspace:string, worktree:string, env:object}} params
+ * @returns {{ok:true, requiredLayers:string[]}|{ok:false, error:string}}
  */
-function resolveRequiredTestLayers({ workspace, worktree, env, stagedFiles }, listTestLayersFn = listTestLayers) {
-  const allowMissingRequiredLayers = isDocumentationOnly(stagedFiles);
+function resolveRequiredTestLayers({ workspace, worktree, env }, listTestLayersFn = listTestLayers) {
+  if (isDocumentationOnlyPr({ worktree, env })) return { ok: true, requiredLayers: [] };
 
   let listed;
   try {
@@ -171,7 +186,7 @@ function resolveRequiredTestLayers({ workspace, worktree, env, stagedFiles }, li
     return { ok: false, error: `宣言されたテスト層を解決できません: ${error.message}` };
   }
   if (!listed || listed.exitCode === 2) {
-    return { ok: true, requiredLayers: [], allowMissingRequiredLayers };
+    return { ok: true, requiredLayers: [] };
   }
   if (listed.exitCode !== 0) {
     return { ok: false, error: `宣言されたテスト層を解決できません: ${listed.stderr || '(no stderr)'}` };
@@ -193,7 +208,6 @@ function resolveRequiredTestLayers({ workspace, worktree, env, stagedFiles }, li
   return {
     ok: true,
     requiredLayers: [...new Set(requiredLayers)],
-    allowMissingRequiredLayers,
   };
 }
 
@@ -364,7 +378,6 @@ function pushAndDeclare({ issue, workspace, worktree, env = process.env, declara
     workspace: ws,
     worktree,
     env,
-    stagedFiles,
   }, listTestLayersFn);
   if (!requiredLayersResult.ok) {
     return { exitCode: 3, stdout: '', stderr: `テスト結果の申告に失敗しました: ${requiredLayersResult.error}` };
@@ -467,7 +480,6 @@ function pushAndDeclare({ issue, workspace, worktree, env = process.env, declara
     workspace: ws,
     worktree,
     requiredLayers: requiredLayersResult.requiredLayers,
-    allowMissingRequiredLayers: requiredLayersResult.allowMissingRequiredLayers,
     requireLintResult: requiredLayersResult.requiredLayers.length > 0,
     requireTypecheckResult: requiredLayersResult.requiredLayers.length > 0,
   }, declareDeps);

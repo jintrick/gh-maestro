@@ -112,8 +112,10 @@ function runWithChild({ suite = 'full', layer, testFiles = [], changedFiles = []
 
 test('runLint: lintの指摘はcomplete/findingsとして記録し、起動結果を終了コードへ変換しない', () => {
   const calls = [];
+  const cwd = tempWorktree();
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { lint: 'node lint.js' } }));
   const result = runLint({
-    cwd: 'C:/worktree',
+    cwd,
     env: {},
     spawnSyncFn: (command, args, options) => {
       calls.push({ command, args, options });
@@ -151,8 +153,51 @@ test('runTypecheck: 成功・失敗・起動不能・未定義を共通npm起動
   assert.equal(absent.status, 'undefined');
 });
 
-test('runTests: lint結果をテスト層と同じ成果物へ保存し、指摘があってもrunner終了コードを変えない', () => {
+test('runLint: lintスクリプトもpackage.jsonも無ければ、npmを起動せずundefinedを返す', () => {
+  const spawnSyncFn = () => assert.fail('未定義のlintは起動しない');
+  const withoutScript = tempWorktree();
+  fs.writeFileSync(path.join(withoutScript, 'package.json'), JSON.stringify({ scripts: { test: 'x' } }));
+  assert.equal(runLint({ cwd: withoutScript, env: {}, spawnSyncFn }).status, 'undefined');
+  assert.equal(runLint({ cwd: tempWorktree(), env: {}, spawnSyncFn }).status, 'undefined');
+});
+
+for (const [name, content] of [
+  ['JSON構文エラー', '{'],
+  ['型不正', '[]'],
+  ['空のlintスクリプト', JSON.stringify({ scripts: { lint: '' } })],
+]) {
+  test(`runLint: package.jsonの${name}はundefinedにせずunavailableにする`, () => {
+    const cwd = tempWorktree();
+    fs.writeFileSync(path.join(cwd, 'package.json'), content);
+    const result = runLint({ cwd, env: {}, spawnSyncFn: () => assert.fail('起動しない') });
+    assert.equal(result.status, 'unavailable');
+  });
+}
+
+test('runLint: package.jsonの読み取り失敗はundefinedにせずunavailableにする', () => {
+  const cwd = tempWorktree();
+  fs.mkdirSync(path.join(cwd, 'package.json'));
+  const result = runLint({ cwd, env: {}, spawnSyncFn: () => assert.fail('起動しない') });
+  assert.equal(result.status, 'unavailable');
+});
+
+test('runTests: lintスクリプトが無ければundefinedとして、内容の指紋つきで成果物へ残す', () => {
+  const cwd = tempWorktree();
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'x' } }));
   const fixture = runWithChild({
+    cwd,
+    child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
+  });
+
+  assert.equal(fixture.lintResults[0].status, 'undefined');
+  assert.equal(fixture.lintResults[0].testedContentHash, CONTENT_HASH);
+});
+
+test('runTests: lint結果をテスト層と同じ成果物へ保存し、指摘があってもrunner終了コードを変えない', () => {
+  const cwd = tempWorktree();
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { lint: 'node lint.js' } }));
+  const fixture = runWithChild({
+    cwd,
     child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
     extraDeps: {
       lintSpawnSyncFn: () => ({
@@ -497,16 +542,72 @@ test('runTests: slow suiteの個別指定はtests/slow直下以外を起動し�
   }
 });
 
-test('runTests: full suiteへの個別ファイル指定は起動しない', () => {
+test('runTests: full層の対象外のテストファイル（slow）は、full層への指定でも起動しない', () => {
   let spawned = false;
   const result = runTests(
-    { suite: 'full', testFiles: ['tests/slow/process-lifecycle.test.js'], cwd: tempWorktree(), env: {} },
+    { suite: 'full', testFiles: ['tests/slow/process-lifecycle.test.js'], cwd: tempWorktree(), homedir: tempWorktree(), env: {} },
     { spawnSyncFn: () => { spawned = true; return { status: 0 }; } },
   );
   assert.equal(result.exitCode, 1);
   assert.equal(result.artifact, null);
   assert.equal(spawned, false);
-  assert.match(result.stderr, /partial 層/);
+  assert.match(result.stderr, /tests\/slow\/process-lifecycle\.test\.js/);
+});
+
+test('runTests: 対象ファイルの範囲を宣言していないfull層は、ファイル指定では起動しない', () => {
+  let spawned = false;
+  const result = runTests(
+    { suite: 'full', testFiles: ['tests/a.test.js'], cwd: tempWorktree(), env: {} },
+    {
+      resolveTestConfigFn: () => ({ layers: { full: { scope: 'full', command: ['r'] } } }),
+      spawnSyncFn: () => { spawned = true; return { status: 0 }; },
+    },
+  );
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.artifact, null);
+  assert.equal(spawned, false);
+});
+
+test('runTests: full層をファイル指定で実行すると、そのファイルだけをrunnerへ渡し、成果物に記録する', () => {
+  const fixture = runWithChild({
+    testFiles: ['tests/a.test.js'],
+    child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
+    extraDeps: {
+      resolveTestConfigFn: () => ({
+        layers: { full: { scope: 'full', command: ['r'], defaultTestFiles: ['tests/*.test.js'] } },
+      }),
+    },
+  });
+
+  assert.equal(fixture.result.exitCode, 0);
+  assert.deepEqual(fixture.calls.find(call => call.type === 'spawn').args, ['tests/a.test.js']);
+  assert.equal(fixture.artifacts[0].scope, 'full');
+  assert.deepEqual(fixture.artifacts[0].testFiles, ['tests/a.test.js']);
+});
+
+test('runTests: --changedに対応するテストが無ければ、full層を実行してfull層の名前で記録する', () => {
+  const fixture = runWithChild({
+    suite: 'integration',
+    changedFiles: ['docs/x.md'],
+    child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
+    extraDeps: {
+      resolveTestConfigFn: () => ({
+        layers: {
+          unit: { scope: 'full', command: ['u'] },
+          integration: {
+            scope: 'partial', command: ['i'],
+            mapping: [{ changed: 'src/<name>.js', test: 'it/<name>.test.js' }],
+          },
+        },
+      }),
+    },
+  });
+
+  assert.equal(fixture.result.exitCode, 0);
+  assert.equal(fixture.calls.find(call => call.type === 'spawn').command, 'u');
+  assert.equal(fixture.artifacts[0].layer, 'unit');
+  assert.equal(fixture.artifacts[0].scope, 'full');
+  assert.equal(fixture.artifacts[0].testFiles, undefined);
 });
 
 test('runTests: summaryが欠落しても終了コード0なら件数なしのpass成果物を作る', () => {

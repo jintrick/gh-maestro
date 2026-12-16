@@ -5,7 +5,6 @@
 // に生成した成果物だけから取得する。対象コミットも手入力せず、実行時のHEADを使う。
 // 成果物が無い・壊れている場合は通常の単体申告では unknown へ縮退する。
 // push-and-declare.js から必須層を渡された場合だけ、照合後に層の欠落をエラーとして返す。
-// 文書だけの変更は未実行の層だけを呼び出し側が許容できるが、存在する結果の照合は省略しない。
 //
 // Usage:
 //   node declare-test-result.js --pr <PR> [--repo <owner/repo>] [--workspace <path>]
@@ -138,6 +137,7 @@ function aggregateResultForCommit(result, commitSha, commitContentHash) {
     }];
   }));
   const lint = result.lint;
+  // lint が undefined（スクリプト未定義）の記録も指紋を持ち、complete と同じく照合する。
   const lintContentMatches = lint && typeof lint.testedContentHash === 'string'
     && lint.testedContentHash === commitContentHash;
   const checkedLint = lint
@@ -183,7 +183,7 @@ function requiredLintError(testResult, artifactRead, requireLintResult) {
   if (testResult.lint.reason === 'lint-result-missing') {
     return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
   }
-  if (testResult.lint.status !== 'complete') {
+  if (testResult.lint.status !== 'complete' && testResult.lint.status !== 'undefined') {
     const reason = testResult.lint.reason || 'lint-result-unavailable';
     return `lint結果を利用できません。run-tests.js を再実行してから申告してください (${reason})`;
   }
@@ -222,21 +222,15 @@ function staticCheckLabel(result, kind) {
  *
  * @param {object} testResult
  * @param {string[]} requiredLayers
- * @param {{allowMissingRequiredLayers?:boolean}} [options]
  * @returns {string[]} 欠落・unavailableな層名
  */
-function missingRequiredLayers(testResult, requiredLayers, options = {}) {
+function missingRequiredLayers(testResult, requiredLayers) {
   if (!Array.isArray(requiredLayers) || requiredLayers.length === 0) return [];
   const names = [...new Set(requiredLayers.filter((name) => typeof name === 'string' && name.trim()))];
   if (names.length === 0) return [];
-  const allowMissingRequiredLayers = options.allowMissingRequiredLayers === true;
 
   if (testResult && testResult.scope === 'aggregate' && testResult.layers) {
-    return names.filter((name) => {
-      const layerExists = Object.prototype.hasOwnProperty.call(testResult.layers, name);
-      if (!layerExists && allowMissingRequiredLayers) return false;
-      return aggregateLayerStatus(testResult.layers[name]) === 'unknown';
-    });
+    return names.filter(name => aggregateLayerStatus(testResult.layers[name]) === 'unknown');
   }
 
   // 旧形式の単一成果物は層名を持たないため、full層が1つだけ要求される場合だけ
@@ -245,12 +239,6 @@ function missingRequiredLayers(testResult, requiredLayers, options = {}) {
       && testResult
       && testResult.scope === 'full'
       && isKnownTestResult(testResult)) {
-    return [];
-  }
-  if (allowMissingRequiredLayers
-      && testResult
-      && testResult.scope === 'unknown'
-      && testResult.reason === 'missing') {
     return [];
   }
   return names;
@@ -363,6 +351,13 @@ function buildCommentBody({ commit, testResult, worktree }) {
         ? String(layer.executionLogPath).split(/[\\/]/).filter(Boolean).pop() || ''
         : '';
       const record = recordName ? `, 実行記録: \`${recordName}\`` : '';
+      let narrowedSuffix = '';
+      if (Array.isArray(layer.testFiles) && layer.testFiles.length > 0) {
+        const MAX_TEST_FILES = 5;
+        const shown = layer.testFiles.slice(0, MAX_TEST_FILES);
+        const overflow = layer.testFiles.length - MAX_TEST_FILES;
+        narrowedSuffix = `, 絞り込み実行: ${shown.map(f => `\`${String(f).replaceAll('`', "'")}\``).join(', ')}${overflow > 0 ? `（他${overflow}件）` : ''}`;
+      }
       const command = status === 'unknown' ? `, command: \`${publicTestCommand(name, layer && layer.scope)}\`` : '';
       const reason = status === 'unknown' && layer.reason ? `, reason: ${publicTestReason(layer.reason)}` : '';
       let failuresSuffix = '';
@@ -373,7 +368,7 @@ function buildCommentBody({ commit, testResult, worktree }) {
         const overflowText = overflow > 0 ? `（他${overflow}件）` : '';
         failuresSuffix = `, 失敗: ${shown.map(t => `\`${String(t).replaceAll('`', "'")}\``).join(', ')}${overflowText}`;
       }
-      lines.push(`  - **${name}**: ${status}${countSuffix}${count}${executor}${scope}${record}${concurrencySuffix}${command}${reason}${failuresSuffix}`);
+      lines.push(`  - **${name}**: ${status}${countSuffix}${count}${executor}${scope}${record}${concurrencySuffix}${narrowedSuffix}${command}${reason}${failuresSuffix}`);
       if (status === 'fail') lines.push(...failureDetailLines(layer, recordName, worktree));
     }
     return lines.join('\n');
@@ -441,7 +436,6 @@ function verifyMergedLayers(listFn, repo, prNum, commentId, writtenBody) {
  * PR にテスト結果コメントがあれば更新、なければ新規投稿する。
  *
  * @param {{pr:string, repo?:string, workspace?:string, worktree?:string, headSha?:string, requiredLayers?:string[]}} params
- * @param {boolean} [params.allowMissingRequiredLayers] 文書だけの変更で、未実行の層を許容する
  * @param {object} [deps] テスト用の依存注入
  * @param {function} [deps.ghRepoViewFn]
  * @param {function} [deps.ghListCommentsFn]
@@ -460,7 +454,6 @@ function declareTestResult(params = {}, deps = {}) {
     worktree = process.cwd(),
     headSha,
     requiredLayers = [],
-    allowMissingRequiredLayers = false,
     requireLintResult = false,
     requireTypecheckResult = false,
   } = params;
@@ -509,7 +502,6 @@ function declareTestResult(params = {}, deps = {}) {
 
   // 通常の単体申告では成果物の失敗を unknown の本文へ変換する。必須層を指定した
   // push-and-declare 経路では、この照合後に欠落・unavailableを申告前に拒否する。
-  // 文書だけの変更で未実行を許容する場合も、存在する成果物の照合結果は拒否判定に使う。
   let artifactRead;
   try {
     artifactRead = readTestResultFn(cwd);
@@ -545,7 +537,7 @@ function declareTestResult(params = {}, deps = {}) {
     return { ok: false, error: lintError };
   }
 
-  const missingLayers = missingRequiredLayers(testResult, requiredLayers, { allowMissingRequiredLayers });
+  const missingLayers = missingRequiredLayers(testResult, requiredLayers);
   if (missingLayers.length > 0) {
     return {
       ok: false,

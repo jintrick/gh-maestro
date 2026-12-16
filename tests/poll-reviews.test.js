@@ -140,12 +140,13 @@ test('formatTestStatusEvent: provenance/scope をTEST_STATUS通知へ含める',
   );
 });
 
-test('formatTestStatusEvent: lintの4状態を既存TEST_STATUSへ含める', () => {
+test('formatTestStatusEvent: lintの各状態を既存TEST_STATUSへ含める', () => {
   const cases = [
     [{ status: 'complete', outcome: 'pass', findingCount: 0 }, 'lint=complete/pass'],
     [{ status: 'complete', outcome: 'findings', findingCount: 3 }, 'lint=complete/findings(3)'],
     [{ status: 'unavailable', reason: 'lint-output-invalid' }, 'lint=unavailable/lint-output-invalid'],
     [{ status: 'missing', reason: 'lint-result-missing' }, 'lint=missing'],
+    [{ status: 'undefined' }, 'lint=undefined'],
   ];
   for (const [lint, token] of cases) {
     assert.match(formatTestStatusEvent({

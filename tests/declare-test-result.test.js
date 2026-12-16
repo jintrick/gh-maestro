@@ -466,28 +466,6 @@ test('declareTestResult: JSON破損と型不正は旧形式とは別の失敗種
   assert.notEqual(invalidJson.error, invalidShape.error);
 });
 
-test('declareTestResult: 未実行許容時も欠落だけを許容し、内容不一致は拒否する', () => {
-  const missing = declareTestResult(
-    {
-      pr: '42', repo: 'owner/repo', headSha: SHA,
-      requiredLayers: ['full'], allowMissingRequiredLayers: true,
-    },
-    baseDeps({ readTestResultFn: () => ({ ok: false, kind: 'missing', reason: 'missing' }) }),
-  );
-  assert.equal(missing.ok, true);
-  assert.equal(missing.scope, 'unknown');
-
-  const mismatched = declareTestResult(
-    {
-      pr: '42', repo: 'owner/repo', headSha: SHA,
-      requiredLayers: ['full'], allowMissingRequiredLayers: true,
-    },
-    baseDeps({ commitContentHashFn: () => 'b'.repeat(64) }),
-  );
-  assert.equal(mismatched.ok, false);
-  assert.match(mismatched.error, /必須テスト層の結果が揃っていません.*full/);
-});
-
 test('declareTestResult: 必須層指定時は既存の内容照合でunavailableになった結果を拒否する', () => {
   const result = declareTestResult(
     { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },

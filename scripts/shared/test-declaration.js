@@ -96,6 +96,7 @@ function parseLintDeclaration(body) {
       ...(findingCount === undefined ? {} : { findingCount }),
     };
   }
+  if (status === 'undefined') return { status: 'undefined' };
   if (status === 'missing' || (status === 'unknown' && reason === 'lint-result-missing')) {
     return missingLintResult(reason || 'lint-result-missing');
   }
@@ -155,6 +156,15 @@ function parseAggregateLayerLine(line, provenance) {
     }
     : undefined;
 
+  // 絞り込み実行の記録は metaLine（失敗名より前）からだけ読む。失敗したテスト名を取り違えない。
+  let testFiles;
+  let otherTestFileCount = 0;
+  const narrowedMatch = metaLine.match(/,\s*絞り込み実行\s*:\s*((?:`[^`]+`(?:,\s*)?)+)(?:[（(]他(\d+)件[）)])?/);
+  if (narrowedMatch) {
+    testFiles = [...narrowedMatch[1].matchAll(/`([^`]+)`/g)].map(match => match[1]);
+    otherTestFileCount = narrowedMatch[2] ? parseInt(narrowedMatch[2], 10) : 0;
+  }
+
   let failedTests;
   let otherFailedCount = 0;
   if (failurePart) {
@@ -183,7 +193,13 @@ function parseAggregateLayerLine(line, provenance) {
     ...(reasonMatch ? { reason: reasonMatch[1].trim() } : {}),
     ...(dynamicConcurrency ? { dynamicConcurrency } : {}),
     ...(failedTests !== undefined ? { failedTests, otherFailedCount } : {}),
+    ...(testFiles !== undefined ? { testFiles, otherTestFileCount } : {}),
   };
+}
+
+// scope=full の層を、一部のテストファイルに絞って実行した記録か。
+function isNarrowedFullLayer(layer) {
+  return Boolean(layer && layer.scope === FULL_SCOPE && Array.isArray(layer.testFiles));
 }
 
 function parseAggregateLayers(body, provenance) {
@@ -197,7 +213,8 @@ function parseAggregateLayers(body, provenance) {
 }
 
 /**
- * aggregate 申告の層が、プロジェクトが宣言した層をすべて含み、すべて結果を持つかを返す。
+ * aggregate 申告の層が、プロジェクトが宣言した層をすべて含み、すべて全件を実行した結果を
+ * 持つか（partial 層は宣言どおりの範囲）を返す。
  * そろうべき層はプロジェクトごとに違う（full だけの宣言もある）ため、申告本文からは決めず、
  * 呼び出し元がテスト層の宣言から渡す。
  * @param {object} layers
@@ -209,7 +226,8 @@ function layerCompleteness(layers, expectedLayers) {
   const allLayersPresent = expectedLayers.every(has);
   const allLayersComplete = allLayersPresent && expectedLayers.every((name) => {
     const layer = layers[name];
-    return layer && (layer.outcome === 'pass' || layer.outcome === 'fail');
+    return layer && (layer.outcome === 'pass' || layer.outcome === 'fail')
+      && !isNarrowedFullLayer(layer);
   });
   return { allLayersPresent, allLayersComplete };
 }
@@ -359,12 +377,14 @@ function declarationTypecheck(declaration) {
  * テスト申告の事実とPRのheadShaを突き合わせてステータスを判定する純粋関数。
  * provenance/scope はステータスとは独立した事実として常に返す。したがって、旧 v1 の
  * fail=0 は GREEN でも scope=unknown となり、v2 full の GREEN と区別できる。
+ * fail が無く、scope=full の層が一部のテストファイルに絞った実行で pass した場合は、
+ * 全件成功ではないため GREEN ではなく PARTIAL を返す。
  *
  * @param {{commit:string, outcome?:'pass'|'fail', fail?:number, pass?:number, provenance?:string, scope?:string, lint?:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}|null} declaration
  * @param {string} headSha PRの現在のHEADコミットSHA
  * @param {{expectedLayers?:string[]}} [options] expectedLayers はプロジェクトが宣言したテスト層名。
  *   渡したときだけ aggregate の allLayersPresent / allLayersComplete を返す。
- * @returns {{status:'GREEN'|'RED'|'STALE'|'NONE', declaredSha?:string, headSha?:string, fail?:number, pass?:number, provenance:string, scope:string, lint:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}}
+ * @returns {{status:'GREEN'|'PARTIAL'|'RED'|'STALE'|'NONE', declaredSha?:string, headSha?:string, fail?:number, pass?:number, provenance:string, scope:string, lint:object, layers?:object, allLayersPresent?:boolean, allLayersComplete?:boolean}}
  */
 function evaluateTestDeclaration(declaration, headSha, options = {}) {
   const cleanHead = cleanHeadSha(headSha);
@@ -406,6 +426,10 @@ function evaluateTestDeclaration(declaration, headSha, options = {}) {
   if (declaration.scope === AGGREGATE_SCOPE && declaration.layers
       && Object.values(declaration.layers).some(layer => layer && layer.outcome === 'fail')) {
     return { status: 'RED', ...result };
+  }
+  if (declaration.scope === AGGREGATE_SCOPE && declaration.layers && declaration.outcome !== 'fail'
+      && Object.values(declaration.layers).some(layer => isNarrowedFullLayer(layer) && layer.outcome === 'pass')) {
+    return { status: 'PARTIAL', ...result };
   }
   if (declaration.outcome === 'pass' || declaration.outcome === 'fail') {
     return { status: declaration.outcome === 'pass' ? 'GREEN' : 'RED', ...result };

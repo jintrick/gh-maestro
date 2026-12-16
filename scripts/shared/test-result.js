@@ -23,7 +23,7 @@ const TEST_RESULT_LOCK_FILE_NAME = `${TEST_RESULT_FILE_NAME}.lock`;
 const TEST_RESULT_SCOPES = Object.freeze(new Set(['full', 'partial']));
 const TEST_RESULT_STATUSES = Object.freeze(new Set(['complete', 'unavailable']));
 const TEST_RESULT_OUTCOMES = Object.freeze(new Set(['pass', 'fail']));
-const LINT_RESULT_STATUSES = Object.freeze(new Set(['complete', 'unavailable']));
+const LINT_RESULT_STATUSES = Object.freeze(new Set(['complete', 'unavailable', 'undefined']));
 const LINT_RESULT_OUTCOMES = Object.freeze(new Set(['pass', 'findings']));
 const STATIC_CHECK_STATUSES = Object.freeze(new Set(['complete', 'unavailable', 'undefined']));
 const STATIC_CHECK_OUTCOMES = Object.freeze(new Set(['pass', 'fail']));
@@ -366,6 +366,12 @@ function validateResultFields(value, fieldPrefix, { requireLayer = false } = {})
       return { ok: false, error: `${fieldPrefix} failedTests must be an array of strings` };
     }
   }
+  if (value.testFiles !== undefined) {
+    if (!Array.isArray(value.testFiles) || value.testFiles.length === 0
+        || value.testFiles.some(file => typeof file !== 'string' || !file.trim())) {
+      return { ok: false, error: `${fieldPrefix} testFiles must be a non-empty array of strings` };
+    }
+  }
   if (value.failureDetails !== undefined) {
     const details = validateFailureDetails(value.failureDetails);
     if (!details.ok) return { ok: false, error: `${fieldPrefix} ${details.error}` };
@@ -408,6 +414,11 @@ function validateLintResult(value, fieldPrefix = 'lint result') {
     if (typeof value.outcome !== 'string' || !LINT_RESULT_OUTCOMES.has(value.outcome)) return { ok: false, error: `${fieldPrefix} complete outcome is invalid` };
     if (!Number.isSafeInteger(value.findingCount) || value.findingCount < 0) return { ok: false, error: `${fieldPrefix} findingCount is invalid` };
     if (typeof value.testedContentHash !== 'string' || !TEST_CONTENT_HASH_RE.test(value.testedContentHash)) return { ok: false, error: `${fieldPrefix} complete must include a testedContentHash` };
+  } else if (value.status === 'undefined') {
+    for (const field of ['outcome', 'findingCount', 'reason']) {
+      if (value[field] !== undefined) return { ok: false, error: `${fieldPrefix} undefined cannot have ${field}` };
+    }
+    if (typeof value.testedContentHash !== 'string' || !TEST_CONTENT_HASH_RE.test(value.testedContentHash)) return { ok: false, error: `${fieldPrefix} undefined must include a testedContentHash` };
   } else if (typeof value.reason !== 'string' || !value.reason.trim()) {
     return { ok: false, error: `${fieldPrefix} unavailable must include a reason` };
   }
@@ -592,6 +603,7 @@ function layerForRead(layer) {
     ...Object.fromEntries(TAP_COUNT_FIELDS.filter(field => Object.prototype.hasOwnProperty.call(layer, field)).map(field => [field, layer[field]])),
     ...(Array.isArray(layer.failedTests) ? { failedTests: layer.failedTests } : {}),
     ...(Array.isArray(layer.failureDetails) ? { failureDetails: layer.failureDetails } : {}),
+    ...(Array.isArray(layer.testFiles) ? { testFiles: layer.testFiles } : {}),
     command: layer.command,
     recordedAt: layer.recordedAt,
     testedHead: layer.testedHead || undefined,
