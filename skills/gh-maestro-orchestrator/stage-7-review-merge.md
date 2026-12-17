@@ -29,6 +29,8 @@ node "{{SCRIPTS_PATH}}/poll-pr-monitor.js" --plugin-monitor --workspace "$WORKSP
 
 Review Managerの完了、通常経路のslow層結果、GitHub checks、テスト申告を利用可能なHEADと照合する。通知が揃わない場合は受け取った事実を保持し、自動再実行・自動診断を行わない。必要な結果を確認するまでコーダーのrollbackやworktree削除へ進まない。軽量PRではslow層とGitHub checksを待たない。
 
+slow 層が失敗した場合、orchestrator が対象 HEAD の失敗詳細、ログ、差分を調べて解決策を決める。解決策が決まるまで coder への修正依頼を保留し、決定後は具体的な実装を依頼する。レビュー指摘が先に届いた場合も slow の原因調査を coder に依頼しない。
+
 レビュー指摘が届いたら7-[3/6]、findingsが0件なら7-[3/6]をスキップする。修正pushがあれば7-[4/6]で選んだ対応（再レビュー・事実確認・なし）を完了してから7-[5/6]へ進む。PRが閉じられた場合は通知表に従い、監視が新しいPR検出へ戻ったことを確認してPR_DETECTEDを待つ。起動シグナルの欠落やReview Managerのクラッシュは7-[2/6]で扱う。
 
 #### 7-[2/6] PR監視・Review Managerの再起動【任意】

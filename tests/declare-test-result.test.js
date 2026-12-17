@@ -2,6 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   TEST_RESULT_MARKER,
@@ -38,6 +41,37 @@ function baseDeps(overrides = {}) {
     ...overrides,
   };
 }
+
+test('設定の欠落と破損を区別し、申告を投稿する', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-maestro-declaration-config-'));
+  try {
+    const cases = [
+      ['missing', null, false],
+      ['json', '{', true],
+      ['type', JSON.stringify({ test: { layers: [] } }), true],
+      ['read', 'directory', true],
+      ['declared', JSON.stringify({ test: { layers: { every: { scope: 'full', command: ['runner'] } } } }), false],
+    ];
+    for (const [name, content, invalid] of cases) {
+      const workspace = path.join(root, name);
+      const directory = path.join(workspace, '.gh-maestro');
+      fs.mkdirSync(directory, { recursive: true });
+      const config = path.join(directory, 'config.json');
+      if (content === 'directory') fs.mkdirSync(config);
+      else if (content !== null) fs.writeFileSync(config, content);
+      let body;
+      const result = declareTestResult({ pr: '42', repo: 'owner/repo', headSha: SHA, workspace }, baseDeps({
+        readTestResultFn: () => ({ ok: false, reason: 'missing' }),
+        ghCreateCommentFn: (_pr, _repo, value) => { body = value; return githubResult('https://example.test/1'); },
+      }));
+      assert.equal(result.ok, true, name);
+      assert.equal(body.includes('判定不能'), invalid, name);
+      assert.equal(body.includes('every'), name === 'declared', name);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('buildCommentBody: ランナー由来の full 結果だけを値付きで出力する', () => {
   const body = buildCommentBody({ commit: SHA, testResult: RESULT });
@@ -763,14 +797,19 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
     };
   }
   const largeArtifact = { provenance: 'test-runner', scope: 'aggregate', layers };
-  const expectedBody = buildCommentBody({ commit: SHA, testResult: largeArtifact });
-  assert.ok(Buffer.byteLength(expectedBody, 'utf8') > 32768, `テスト前提: 32KB超 (${Buffer.byteLength(expectedBody, 'utf8')} bytes)`);
-
+  let createdBody;
   for (const mode of ['create', 'update']) {
     const calls = [];
     const existingComments = mode === 'update'
-      ? [{ id: 777, body: expectedBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-777' }]
+      ? [{ id: 777, body: createdBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-777' }]
       : [];
+    const updatedArtifact = mode === 'update' ? {
+      ...largeArtifact,
+      layers: { ...layers, 'layer-319-日本語テスト層': {
+        ...layers['layer-319-日本語テスト層'], outcome: 'fail', pass: 9, fail: 1,
+        failedTests: ['更新後の固有の失敗'],
+      } },
+    } : largeArtifact;
     const fresh = loadDeclareTestResultWithSpawn((cmd, args, opts) => {
       calls.push({ cmd, args, opts });
       if (args[1] === '--method' && args[2] === 'GET') {
@@ -783,7 +822,7 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
       { pr: '42', repo: 'owner/repo', headSha: SHA },
       {
         gitHeadFn: () => SHA,
-        readTestResultFn: () => ({ ok: true, result: largeArtifact }),
+        readTestResultFn: () => ({ ok: true, result: updatedArtifact }),
         commitContentHashFn: () => CONTENT_HASH,
       },
     );
@@ -798,7 +837,15 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
     assert.deepEqual(writeCall.args, expectedArgs);
     assert.ok(writeCall.args.join(' ').length < 256, 'argv に長文本文を含めない');
     assert.equal(writeCall.opts.encoding, 'utf8');
-    assert.equal(writeCall.opts.input, expectedBody);
+    assert.ok(Buffer.byteLength(writeCall.opts.input, 'utf8') > 32768);
+    assert.ok(writeCall.opts.input.includes('layer-319-日本語テスト層'));
+    assert.ok(writeCall.opts.input.includes(SHA));
+    if (mode === 'create') {
+      createdBody = writeCall.opts.input;
+      assert.ok(!createdBody.includes('更新後の固有の失敗'));
+    } else {
+      assert.ok(writeCall.opts.input.includes('更新後の固有の失敗'));
+    }
   }
 });
 

@@ -4,7 +4,7 @@
 // fail/pass はコマンドラインから受け取らず、同じ worktree で test runner が runtime root
 // に生成した成果物だけから取得する。対象コミットも手入力せず、実行時のHEADを使う。
 // 成果物が無い・壊れている場合は通常の単体申告では unknown へ縮退する。
-// push-and-declare.js から必須層を渡された場合だけ、照合後に層の欠落をエラーとして返す。
+// 必須層を明示された場合だけ、照合後に層の欠落をエラーとして返す。
 //
 // Usage:
 //   node declare-test-result.js --pr <PR> [--repo <owner/repo>] [--workspace <path>]
@@ -12,7 +12,7 @@
 'use strict';
 
 const { parseFlags, resolveWorkspace } = require('./shared/workspace');
-const { declaredTestLayerNames } = require('./shared/resolve-config');
+const { resolveTestConfig, getTestLayerDeclarationStatus } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { resolveGitHead } = require('./shared/git-head');
 const { listComments, createComment, updateComment, ghErrorDetail, parseCommentsResponse } = require('./shared/gh-comments');
@@ -27,6 +27,7 @@ const {
   TEST_RESULT_MARKER,
   hasTestDeclarationMarker,
   extractTestDeclaration,
+  layerCompleteness,
   mergeAggregateDeclarationBodies,
 } = require('./shared/test-declaration');
 
@@ -48,6 +49,7 @@ Options:
      のときだけ）を既存コメントから引き継いで合成し、結果行は全層から再計算する。
      更新後に1回読み直し、引き継いだ層が欠落していたらエラーにする（再試行はしない）
   4. 成果物が欠落・破損している場合は通常経路では unknown として申告する
+  5. 宣言された full 層に全件記録が無ければ層を示す。設定を解決できない場合は判定不能とする
 
 Output (stdout):
   投稿または更新されたコメントの URL を1行出力
@@ -465,7 +467,7 @@ function declareTestResult(params = {}, deps = {}) {
     gitHeadFn = resolveGitHead,
     readTestResultFn = readTestResultArtifact,
     commitContentHashFn = calculateCommitContentHash,
-    declaredLayersFn = defaultDeclaredLayers,
+    testConfigFn = defaultTestConfig,
   } = deps;
 
   // API利用者が旧形式の数字やSHAを渡しても、それを申告へ流さない。CLIでは parseFlags
@@ -568,6 +570,8 @@ function declareTestResult(params = {}, deps = {}) {
   if (!comments) return { ok: false, error: 'コメント一覧のJSON形式が不正です' };
 
   const ownBody = buildCommentBody({ commit: trimmedHead, testResult, worktree: cwd });
+  let testConfig;
+  try { testConfig = testConfigFn(workspace); } catch { testConfig = null; }
 
   // 4. 既存の申告コメント検索（最新のコメントを対象にするため末尾から検索）
   const existingComment = [...comments].reverse()
@@ -579,16 +583,17 @@ function declareTestResult(params = {}, deps = {}) {
     // 合成できない既存コメント（別コミット・v1・壊れた本文）は従来どおり置換する。
     // 宣言から外れた層（例: slow を宣言しないプロジェクトに残った slow の unavailable 行）は
     // 合成で持ち越さない。宣言を解決できないときは既存の層をすべて残す。
-    const fullBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody, {
-      declaredLayers: declaredLayersFn(workspace) || undefined,
+    const mergedBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody, {
+      declaredLayers: testConfig && testConfig.layers ? Object.keys(testConfig.layers) : undefined,
     });
+    const fullBody = addFullRunNotice(mergedBody, testConfig);
     const updateRes = ghUpdateCommentFn(existingComment.id, targetRepo, fullBody);
     if (!updateRes || updateRes.status !== 0) {
       return { ok: false, error: `申告コメントの更新に失敗しました: ${ghErrorDetail(updateRes)}` };
     }
     // GET→PATCH の間に別の書き手が更新していた場合、その層を上書きして消している。
     // 再試行はせず（ADR 0006）、書き込み後に1回だけ読み直して欠落を失敗として報告する。
-    const lostLayers = fullBody === ownBody ? [] : verifyMergedLayers(ghListCommentsFn, targetRepo, prNum, existingComment.id, fullBody);
+    const lostLayers = mergedBody === ownBody ? [] : verifyMergedLayers(ghListCommentsFn, targetRepo, prNum, existingComment.id, fullBody);
     if (lostLayers.length > 0) {
       return {
         ok: false,
@@ -605,7 +610,7 @@ function declareTestResult(params = {}, deps = {}) {
     return { ok: true, url, action: 'updated', provenance: testResult.provenance, scope: testResult.scope };
   }
 
-  const createRes = ghCreateCommentFn(String(prNum), targetRepo, ownBody);
+  const createRes = ghCreateCommentFn(String(prNum), targetRepo, addFullRunNotice(ownBody, testConfig));
   if (!createRes || createRes.status !== 0) {
     return { ok: false, error: `申告コメントの投稿に失敗しました: ${ghErrorDetail(createRes)}` };
   }
@@ -624,13 +629,38 @@ function declareTestResult(params = {}, deps = {}) {
  * @param {string|undefined} workspace
  * @returns {string[]|null}
  */
-function defaultDeclaredLayers(workspace) {
+function defaultTestConfig(workspace) {
   try {
     const resolved = resolveWorkspace(workspace);
-    return resolved ? declaredTestLayerNames({ workspace: resolved }) : null;
+    if (!resolved) return null;
+    const status = getTestLayerDeclarationStatus({ workspace: resolved });
+    if (status === 'invalid') return null;
+    const config = resolveTestConfig({ workspace: resolved });
+    if (!config || (status === 'declared') !== (config.source === 'declared')) return null;
+    return config;
   } catch {
     return null;
   }
+}
+
+function addFullRunNotice(body, config) {
+  const reference = '個別実行の有無と対象は同じHEADの申告表を参照してください。';
+  if (!config || !config.layers) {
+    return `${body}\n- テスト層の設定を解決できず、全件実行の有無は判定不能です。${reference}`;
+  }
+  if (config.source !== 'declared') return body;
+  const fullNames = Object.entries(config.layers)
+    .filter(([, layer]) => layer && layer.scope === 'full')
+    .map(([name]) => name);
+  const declaration = extractTestDeclaration(body);
+  const layers = declaration && declaration.layers ? declaration.layers : {};
+  const missing = fullNames.filter(name => {
+    const layer = layers[name];
+    return !layer || layer.scope !== 'full' || !layerCompleteness(layers, [name]).allLayersComplete;
+  });
+  return missing.length
+    ? `${body}\n- 全件実行の記録なし: ${missing.join(', ')}。${reference}`
+    : body;
 }
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────

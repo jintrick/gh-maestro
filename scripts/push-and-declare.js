@@ -31,7 +31,6 @@ const { listPrsByBranch, parsePrListResponse } = require('./shared/gh-pr');
 const { createPr } = require('./gh-create-pr');
 const { declareTestResult } = require('./declare-test-result');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
-const { listTestLayers } = require('./run-tests');
 const { upsertDeclarationComment, readPrDeclarationEvidence, DRAFT_OWNER_MARKER } = require('./shared/pr-declaration');
 
 const USAGE = `push-and-declare.js — ステージング・コミット・push・PR取得/作成・テスト結果申告を一つの操作にまとめる
@@ -45,7 +44,7 @@ Arguments:
                               CWD上方探索で解決）
   --declaration-file <path>   テスト申告表のファイル（UTF-8。空は不可）。毎回、push のたびに付ける。
                               表は PR の差分全体のテストについて書く（追加・書き直し・削除・統合のどれも含む）。
-                              PR の差分にテストの変更が無い回は、表の代わりに「テストの変更なし」と書く。
+                              テスト変更の有無に加え、今回の実行範囲と成否を記す。全件未実行ならその事実を書く。
                               指定時、対象コミット（HEAD）の申告表を PR コメントとして投稿する（同じHEADの
                               コメントは更新する）。PR本文には触れない。レビューは自分がレビューする HEAD と
                               一致する申告表だけを使う。指定が無い回は申告表を投稿しない（push は止めない）。
@@ -68,17 +67,9 @@ Arguments:
       確認できた場合だけ行う。確認できなければ exit 3 で下書きのまま残す（poll-pr は検出しない）。
       所有マーカーの無い下書き（人間が作ったもの）には触れない。
       申告表の無い実行は、所有マーカー付きの下書きを公開せず exit 3 で止まる（公開しない）
-  7. 宣言された毎回側（scope=full）の層名を解決し、runtime root のテスト成果物を
-     読んで解決したHEADに対するテスト結果を申告。必須層の結果が欠落・unavailable
-     の場合は申告を失敗として返す。同じ成果物に lint 実行記録が無い、または lint を
-     実行できなかった場合も、再実行を促し申告を失敗させる。lint の指摘と lint の未定義
-     （package.json に lint スクリプトが無い）は停止条件にしない。
-     型チェック記録も必須とし、欠落時は再実行を促す。型チェックの失敗・起動不能・未定義は
-     記録して申告し、停止条件にしない。
-     PR の差分全体（origin/$GH_MAESTRO_BASE_BRANCH...HEAD）が文書だけのときは、層・lint・
-     型チェックの結果を要求しない（存在する成果物の照合は行い、一致しなければ unknown と
-     申告する）。差分を判定できないときは文書だけとして扱わない。
-     テスト層未宣言の場合は必須層を要求しない
+  7. runtime root の成果物から対象HEADのテスト結果を申告する。
+     成果物が無い、古い、破損している場合も不明として申告する。
+     申告表には今回の実行範囲と成否を記載する。
 
 コミットメッセージは \`impl(issue-<N>): <Issueタイトル>\` で固定（モデル推論を挟まない）。
 素の git commit / git push / gh pr create を直接実行しないこと（このスクリプトが一括で行う）。
@@ -91,7 +82,7 @@ Output (stdout):
   0 = 終状態に到達（テストが赤でも0）
   1 = 用途エラー（引数不正・ブランチ名不一致・テスト実行中。副作用ゼロ）
   2 = 申告に到達する前の失敗（push失敗等。リモート未変更）
-  3 = pushは成功したが申告に到達しなかった、または必須テスト層の結果が揃わない
+  3 = pushは成功したが申告に到達しなかった
       （リモートは進んだ。再実行で回復）`;
 
 const SPEC = {
@@ -140,77 +131,6 @@ function errText(r) {
   return (r.error && r.error.message) || 'unknown error';
 }
 
-const DOCUMENTATION_EXTENSIONS = Object.freeze(new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']));
-
-function isDocumentationPath(file) {
-  if (typeof file !== 'string' || !file.trim()) return false;
-  const normalized = file.replaceAll('\\', '/');
-  const lower = normalized.toLowerCase();
-  const base = lower.slice(lower.lastIndexOf('/') + 1);
-  if (/^(?:readme|agents|glossary)(?:\.[^/]*)?$/.test(base)) return true;
-  return [...DOCUMENTATION_EXTENSIONS].some((extension) => lower.endsWith(extension));
-}
-
-/**
- * PR の差分全体（基底ブランチとの merge base から HEAD まで）が文書だけかを返す。
- * この push でステージしたファイルは見ない。コードを含む PR への文書だけの push を
- * 素通りさせず、申告に失敗した後の再実行（ステージなし）でも同じ判定になるようにするため。
- * 基底ブランチが不明、git が失敗、差分が空のときは、文書だけと判定できないので false。
- */
-function isDocumentationOnlyPr({ worktree, env }) {
-  const base = String((env && env.GH_MAESTRO_BASE_BRANCH) || '').trim();
-  if (!base) return false;
-  // --no-renames: コードから文書への改名で、消えた側のパスを判定から落とさない。
-  const res = spawnSync('git', [
-    '-c', 'core.quotePath=false', 'diff', '--name-only', '--no-renames', `origin/${base}...HEAD`,
-  ], { cwd: worktree, encoding: 'utf8' });
-  if (!res || res.error || res.status !== 0) return false;
-  const files = String(res.stdout || '').split(/\r?\n/).filter(Boolean);
-  return files.length > 0 && files.every(isDocumentationPath);
-}
-
-/**
- * push後の申告で必須にする、宣言済みの毎回側層を解決する。
- * テスト結果の読み取り・内容照合は declare-test-result.js に委譲する。
- *
- * @param {{workspace:string, worktree:string, env:object}} params
- * @returns {{ok:true, requiredLayers:string[]}|{ok:false, error:string}}
- */
-function resolveRequiredTestLayers({ workspace, worktree, env }, listTestLayersFn = listTestLayers) {
-  if (isDocumentationOnlyPr({ worktree, env })) return { ok: true, requiredLayers: [] };
-
-  let listed;
-  try {
-    listed = listTestLayersFn({ cwd: worktree, workspace, env });
-  } catch (error) {
-    return { ok: false, error: `宣言されたテスト層を解決できません: ${error.message}` };
-  }
-  if (!listed || listed.exitCode === 2) {
-    return { ok: true, requiredLayers: [] };
-  }
-  if (listed.exitCode !== 0) {
-    return { ok: false, error: `宣言されたテスト層を解決できません: ${listed.stderr || '(no stderr)'}` };
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(String(listed.stdout || ''));
-  } catch (error) {
-    return { ok: false, error: `宣言されたテスト層のJSONを解釈できません: ${error.message}` };
-  }
-  if (!parsed || parsed.status !== 'declared' || !Array.isArray(parsed.layers)) {
-    return { ok: false, error: '宣言されたテスト層の一覧が不正です' };
-  }
-
-  const requiredLayers = parsed.layers
-    .filter((layer) => layer && layer.scope === 'full' && typeof layer.name === 'string' && layer.name.trim())
-    .map((layer) => layer.name.trim());
-  return {
-    ok: true,
-    requiredLayers: [...new Set(requiredLayers)],
-  };
-}
-
 /**
  * 収束型の単一入口。終状態に到達するまで各段を「まだ満たされていなければ実行」で進める。
  * 申告段が成功するまで exit 0 を返さない（最重要不変条件）。
@@ -224,13 +144,11 @@ function resolveRequiredTestLayers({ workspace, worktree, env }, listTestLayersF
  * @param {object} [deps]                 テスト用の依存注入
  * @param {Function} [deps.declareTestResultFn]
  * @param {Function} [deps.commitContentHashFn]
- * @param {Function} [deps.listTestLayersFn]
  * @returns {{ exitCode: number, stdout: string, stderr: string }}
  */
 function pushAndDeclare({ issue, workspace, worktree, env = process.env, declaration }, deps = {}) {
   const declareTestResultFn = deps.declareTestResultFn || declareTestResult;
   const recordCycleEventFn = deps.recordCycleEventFn || recordCycleEvent;
-  const listTestLayersFn = deps.listTestLayersFn || listTestLayers;
   const declareDeps = deps.commitContentHashFn
     ? { commitContentHashFn: deps.commitContentHashFn }
     : undefined;
@@ -374,15 +292,6 @@ function pushAndDeclare({ issue, workspace, worktree, env = process.env, declara
     return { exitCode: 3, stdout: '', stderr: `HEADの解決に失敗しました: ${e.message}` };
   }
 
-  const requiredLayersResult = resolveRequiredTestLayers({
-    workspace: ws,
-    worktree,
-    env,
-  }, listTestLayersFn);
-  if (!requiredLayersResult.ok) {
-    return { exitCode: 3, stdout: '', stderr: `テスト結果の申告に失敗しました: ${requiredLayersResult.error}` };
-  }
-
   // ── PR段（get-or-create。初回か修正かをコーダーは判定しない） ─────────────────
   const prListRes = listPrsByBranch(repo, branch, {
     state: 'OPEN',
@@ -479,9 +388,6 @@ function pushAndDeclare({ issue, workspace, worktree, env = process.env, declara
     repo,
     workspace: ws,
     worktree,
-    requiredLayers: requiredLayersResult.requiredLayers,
-    requireLintResult: requiredLayersResult.requiredLayers.length > 0,
-    requireTypecheckResult: requiredLayersResult.requiredLayers.length > 0,
   }, declareDeps);
   if (!declResult.ok) {
     return { exitCode: 3, stdout: '', stderr: `テスト結果の申告に失敗しました: ${declResult.error}` };

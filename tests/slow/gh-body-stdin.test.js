@@ -76,8 +76,6 @@ test('slow: declare-test-result.js は実プロセス境界で 32KB超の日本�
       };
     }
     const artifact = { provenance: 'test-runner', scope: 'aggregate', layers };
-    const expectedBody = buildCommentBody({ commit: SHA, testResult: artifact });
-    assert.ok(Buffer.byteLength(expectedBody, 'utf8') > 65536, 'テスト前提: 64KB超の日本語本文');
 
     const fakeGh = createFakeGh({
       binDir: path.join(dir, 'bin'),
@@ -112,16 +110,27 @@ test('slow: declare-test-result.js は実プロセス境界で 32KB超の日本�
         },
       );
       assert.equal(created.ok, true, created.error);
+      const createdBody = readRecordedBodies(stateFile)[0].body;
+      const updatedArtifact = {
+        ...artifact,
+        layers: {
+          ...layers,
+          'layer-599-日本語テスト層': {
+            ...layers['layer-599-日本語テスト層'], outcome: 'fail', pass: 9, fail: 1,
+            failedTests: ['更新後の固有の失敗'],
+          },
+        },
+      };
 
       const updated = declareTestResult(
         { pr: '42', repo: 'owner/repo', headSha: SHA },
         {
           gitHeadFn: () => SHA,
-          readTestResultFn: () => ({ ok: true, result: artifact }),
+          readTestResultFn: () => ({ ok: true, result: updatedArtifact }),
           commitContentHashFn: () => HASH,
           ghListCommentsFn: () => ({
             status: 0,
-            stdout: JSON.stringify([{ id: 10, body: expectedBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-10' }]),
+            stdout: JSON.stringify([{ id: 10, body: createdBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-10' }]),
             stderr: '',
           }),
         },
@@ -131,8 +140,13 @@ test('slow: declare-test-result.js は実プロセス境界で 32KB超の日本�
 
     const recorded = readRecordedBodies(stateFile);
     assert.deepEqual(recorded.map(r => r.op), ['create', 'update']);
-    assert.equal(recorded[0].body, expectedBody);
-    assert.equal(recorded[1].body, expectedBody);
+    for (const entry of recorded) {
+      assert.ok(Buffer.byteLength(entry.body, 'utf8') > 65536);
+      assert.ok(entry.body.includes(SHA));
+      assert.ok(entry.body.includes('layer-599-日本語テスト層'));
+    }
+    assert.ok(!recorded[0].body.includes('更新後の固有の失敗'));
+    assert.ok(recorded[1].body.includes('更新後の固有の失敗'));
   });
 });
 

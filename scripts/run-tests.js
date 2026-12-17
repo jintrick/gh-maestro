@@ -43,13 +43,9 @@ Usage:
 
 Arguments:
   layer                 宣言されたテスト層の名前
-  path                  partial 層へ渡す相対テストファイル、または full 層を絞って実行する
-                        相対テストファイル（任意）。full 層へ渡せるのは、その層の
-                        testFilePattern（無ければ defaultTestFiles）に一致するファイルだけです。
-                        絞って実行した full 層の結果は、fail が無くても申告の状態が GREEN では
-                        なく PARTIAL になります。--changed 指定時は変更した相対ファイルとして
-                        mapping へ渡す。対応するテストが無ければ full 層を全件実行し、
-                        full 層の結果として記録します
+  path                  partial 層へ渡す相対テストファイル（任意）。--changed 指定時は
+                        変更ファイルとして mapping へ渡し、対応が無ければ実行しません。
+                        full 層は全件実行専用です。個別テストはプロジェクトのランナーを直接使います
 
 Options:
   --workspace <path>   テスト層を読むworkspace（省略時は環境/CWDから解決）。
@@ -170,14 +166,6 @@ function mapChangedFilesToTests(changedFiles, mapping) {
     }
   }
   return { ok: true, files };
-}
-
-function findFullLayer(testConfig) {
-  const candidates = Object.entries(testConfig?.layers || {})
-    .filter(([, layer]) => layer && layer.scope === 'full');
-  return candidates.length === 1
-    ? { name: candidates[0][0], layer: candidates[0][1] }
-    : null;
 }
 
 const STARTUP_FAILURE_PATTERNS = Object.freeze([
@@ -370,15 +358,6 @@ function runTypecheck({ cwd, env, spawnSyncFn = spawnSync, testedHead, testedCon
 }
 
 function configuredTestArgs(layer, testFiles, dynamicConcurrency) {
-  if (testFiles.length > 0 && layer.scope !== 'partial') {
-    // full 層の絞り込みは、その層が全件実行で対象にするファイルの範囲に限る。
-    // ここを緩めると、slow 層のテストファイルを full 層経由で実行できてしまう。
-    const patterns = layer.testFilePattern
-      ? [layer.testFilePattern]
-      : (Array.isArray(layer.defaultTestFiles) ? layer.defaultTestFiles : []);
-    const outside = testFiles.find(file => !patterns.some(pattern => matchesTestFilePattern(pattern, file)));
-    if (outside !== undefined) throw new Error(`この層に絞り込めないファイルです: ${outside}`);
-  }
   const files = testFiles.length > 0
     ? testFiles
     : (Array.isArray(layer.defaultTestFiles) ? layer.defaultTestFiles : []);
@@ -481,7 +460,7 @@ function listTestLayers({ cwd = process.cwd(), workspace, homedir, env = process
  * @param {Function} [deps.lintSpawnSyncFn]
  * @returns {{exitCode:number, artifact:object|null, artifactWritten:boolean, stdout:string, stderr:string}}
  */
-function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = process.cwd(), workspace, env = process.env, homedir } = {}, deps = {}) {
+function runTests({ suite, layer, testFiles = [], changedFiles = [], changed = false, cwd = process.cwd(), workspace, env = process.env, homedir } = {}, deps = {}) {
   const layerName = layer || suite;
   const authorizationError = authorizeLayerExecution(layerName, env);
   if (authorizationError) {
@@ -527,9 +506,8 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
   } catch {
     testConfig = null;
   }
-  let selected = testConfig && testConfig.layers && testConfig.layers[layerName];
-  // 実際に実行する層の名前。--changed で full 層へ切り替えた場合は要求した層名と異なる。
-  let executedLayerName = layerName;
+  const selected = testConfig && testConfig.layers && testConfig.layers[layerName];
+  const executedLayerName = layerName;
   if (!selected) {
     return {
       exitCode: 1,
@@ -542,7 +520,11 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
 
   let normalizedFiles;
   try {
-    if (testFiles.length === 0 && changedFiles.length > 0 && selected.scope === 'partial') {
+    if (selected.scope === 'full' && (testFiles.length > 0 || changed || changedFiles.length > 0)) {
+      throw new Error('full 層は全件実行専用です。個別テストはプロジェクトのランナーを直接使ってください');
+    }
+    if (changed || changedFiles.length > 0) {
+      if (changedFiles.length === 0) throw new Error('--changed には変更ファイルが必要です');
       const mapped = mapChangedFilesToTests(changedFiles, selected.mapping);
       if (!mapped.ok) throw new Error(mapped.error);
       if (mapped.files.length > 0) {
@@ -550,13 +532,7 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
         if (!normalizedMapped.ok) throw new Error(normalizedMapped.error);
         normalizedFiles = normalizedMapped.files;
       } else {
-        const fallback = findFullLayer(testConfig);
-        if (!fallback) {
-          throw new Error('変更に対応するテストがなく、利用可能な唯一のfull層も解決できません');
-        }
-        selected = fallback.layer;
-        executedLayerName = fallback.name;
-        normalizedFiles = [];
+        return { exitCode: 0, artifact: null, artifactWritten: false, stdout: '変更に対応するテストはありません', stderr: '' };
       }
     } else {
       const normalized = normalizeTestFiles(testFiles, selected);
@@ -712,9 +688,6 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
     ? child.status : null;
   const recordedAt = new Date().toISOString();
   const displayCommand = publicTestCommand(executedLayerName, selected.scope);
-  // full 層をファイル指定で実行したことは、申告が全件成功と区別するための記録。
-  const narrowedFields = selected.scope === 'full' && normalizedFiles.length > 0
-    ? { testFiles: normalizedFiles } : {};
   const runnerUnavailableReason = classifyRunnerUnavailable({
     child,
     childExitCode,
@@ -735,7 +708,6 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
       status: 'complete',
       outcome,
       layer: executedLayerName,
-      ...narrowedFields,
       command: displayCommand,
       recordedAt,
       executor: env.GH_MAESTRO_TEST_ACTOR || env.GH_MAESTRO_WORKER || 'local',
@@ -754,7 +726,6 @@ function runTests({ suite, layer, testFiles = [], changedFiles = [], cwd = proce
       scope: selected.scope,
       status: 'unavailable',
       layer: executedLayerName,
-      ...narrowedFields,
       command: displayCommand,
       recordedAt,
       executor: env.GH_MAESTRO_TEST_ACTOR || env.GH_MAESTRO_WORKER || 'local',
@@ -849,13 +820,14 @@ function main(argv, deps = {}) {
     suite: rest[0],
     testFiles: values['--changed'] ? [] : rest.slice(1),
     changedFiles: values['--changed'] ? rest.slice(1) : [],
+    changed: Boolean(values['--changed']),
     workspace: values['--workspace'],
     cwd: process.cwd(),
     env: process.env,
   }, deps);
   return {
     exitCode: result.exitCode,
-    stdout: '',
+    stdout: result.stdout || '',
     stderr: result.artifact === null ? result.stderr : '',
   };
 }

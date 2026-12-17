@@ -63,7 +63,7 @@ function declare(store, artifact, headSha = SHA, extraDeps = {}) {
       gitHeadFn: () => headSha,
       readTestResultFn: () => ({ ok: true, result: artifact }),
       commitContentHashFn: () => HASH,
-      declaredLayersFn: () => ['full', 'slow'],
+      testConfigFn: () => ({ source: 'declared', layers: { full: { scope: 'full' }, slow: { scope: 'partial' } } }),
       ...store.deps,
       ...extraDeps,
     },
@@ -85,13 +85,42 @@ function status(store, headSha = SHA, declaredLayers = ['full', 'slow']) {
   });
 }
 
+test('任意名の full 層が未実行なら slow 申告後も対象層が示される', () => {
+  const store = ghStore();
+  const testConfigFn = () => ({ source: 'declared', layers: { every: { scope: 'full' }, slow: { scope: 'partial' } } });
+  assert.equal(declare(store, aggregate({ slow: slowLayer() }), SHA, { testConfigFn }).ok, true);
+  assert.match(store.comments[0].body, /全件実行の記録なし[^\n]*every/);
+  assert.equal(declare(store, aggregate({ slow: slowLayer() }), SHA, { testConfigFn }).ok, true);
+  assert.match(store.comments[0].body, /全件実行の記録なし[^\n]*every/);
+  const every = { ...fullLayer(), layer: 'every' };
+  assert.equal(declare(store, aggregate({ every }), SHA, { testConfigFn }).ok, true);
+  assert.doesNotMatch(store.comments[0].body, /全件実行の記録なし/);
+});
+
+test('旧形式の絞り込み記録は全件実行の記録にならない', () => {
+  const store = ghStore();
+  const testConfigFn = () => ({ source: 'declared', layers: { every: { scope: 'full' } } });
+  const every = { ...fullLayer(), layer: 'every', testFiles: ['tests/a.test.js'] };
+  assert.equal(declare(store, aggregate({ every }), SHA, { testConfigFn }).ok, true);
+  assert.match(store.comments[0].body, /全件実行の記録なし[^\n]*every/);
+});
+
+test('任意名の full 層が失敗しても全件実行の記録は残る', () => {
+  const store = ghStore();
+  const testConfigFn = () => ({ source: 'declared', layers: { every: { scope: 'full' } } });
+  const every = { ...fullLayer({ outcome: 'fail', pass: 2670, fail: 1 }), layer: 'every' };
+  assert.equal(declare(store, aggregate({ every }), SHA, { testConfigFn }).ok, true);
+  assert.doesNotMatch(store.comments[0].body, /全件実行の記録なし/);
+  assert.equal(status(store, SHA, ['every']).status, 'RED');
+});
+
 // ── 宣言から外れた層は合成で持ち越さない ──────────────────────────────────
 
 test('slow を宣言しないプロジェクトでは、既存申告に残った slow の unavailable 行を捨て、full の結果で GREEN になる', () => {
   const store = ghStore();
   const unavailableSlow = slowLayer({ status: 'unavailable', outcome: undefined, reason: 'runner-abnormal-exit' });
   assert.equal(declare(store, aggregate({ slow: unavailableSlow })).ok, true);
-  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { declaredLayersFn: () => ['full'] }).ok, true);
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { testConfigFn: () => ({ source: 'declared', layers: { full: { scope: 'full' } } }) }).ok, true);
 
   const q = status(store, SHA, ['full']);
   assert.equal(q.status, 'GREEN');
@@ -103,7 +132,7 @@ test('テスト層の宣言を解決できないときは、既存申告の層�
   const store = ghStore();
   const unavailableSlow = slowLayer({ status: 'unavailable', outcome: undefined, reason: 'runner-abnormal-exit' });
   assert.equal(declare(store, aggregate({ slow: unavailableSlow })).ok, true);
-  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { declaredLayersFn: () => null }).ok, true);
+  assert.equal(declare(store, aggregate({ full: fullLayer() }, LINT_PASS), SHA, { testConfigFn: () => null }).ok, true);
 
   const q = status(store);
   assert.deepEqual(Object.keys(q.layers), ['full', 'slow']);
