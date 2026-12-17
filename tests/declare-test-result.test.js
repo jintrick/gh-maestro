@@ -2,6 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   TEST_RESULT_MARKER,
@@ -39,6 +42,39 @@ function baseDeps(overrides = {}) {
   };
 }
 
+test('設定の欠落と破損を区別し、申告を投稿する', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-maestro-declaration-config-'));
+  try {
+    const cases = [
+      ['missing', null, false],
+      ['json', '{', true],
+      ['type', JSON.stringify({ test: { layers: [] } }), true],
+      ['read', 'directory', true],
+      ['declared', JSON.stringify({ test: { layers: { every: { scope: 'full', command: ['runner'] } } } }), false],
+    ];
+    let baselineBody;
+    for (const [name, content, invalid] of cases) {
+      const workspace = path.join(root, name);
+      const directory = path.join(workspace, '.gh-maestro');
+      fs.mkdirSync(directory, { recursive: true });
+      const config = path.join(directory, 'config.json');
+      if (content === 'directory') fs.mkdirSync(config);
+      else if (content !== null) fs.writeFileSync(config, content);
+      let body;
+      const result = declareTestResult({ pr: '42', repo: 'owner/repo', headSha: SHA, workspace }, baseDeps({
+        readTestResultFn: () => ({ ok: false, reason: 'missing' }),
+        ghCreateCommentFn: (_pr, _repo, value) => { body = value; return githubResult('https://example.test/1'); },
+      }));
+      assert.equal(result.ok, true, name);
+      if (name === 'missing') baselineBody = body;
+      else if (invalid) assert.ok(body.length > baselineBody.length, name);
+      assert.equal(body.includes('every'), name === 'declared', name);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('buildCommentBody: ランナー由来の full 結果だけを値付きで出力する', () => {
   const body = buildCommentBody({ commit: SHA, testResult: RESULT });
   assert.ok(body.includes(MARKER));
@@ -63,18 +99,23 @@ test('buildCommentBody: typecheck失敗をlint行を保って申告する', () =
   assert.match(body, /- \*\*typecheck\*\*: fail \(exit code: 2\)/);
 });
 
-test('declareTestResult: typecheck失敗は記録して申告し、必須記録の存在だけを検証する', () => {
+test('declareTestResult: typecheck失敗を記録して申告する', () => {
   const testResult = {
     provenance: 'test-runner', scope: 'aggregate',
     layers: { full: { layer: 'full', scope: 'full', status: 'complete', outcome: 'pass', testedContentHash: CONTENT_HASH } },
     lint: { status: 'complete', outcome: 'pass', findingCount: 0, command: 'npm run lint', recordedAt: 'now', testedContentHash: CONTENT_HASH },
     typecheck: { status: 'complete', outcome: 'fail', exitCode: 2, command: 'npm run typecheck', recordedAt: 'now', testedContentHash: CONTENT_HASH },
   };
+  let body;
   const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'], requireTypecheckResult: true },
-    baseDeps({ readTestResultFn: () => ({ ok: true, result: testResult }) }),
+    { pr: '42', repo: 'owner/repo', headSha: SHA },
+    baseDeps({
+      readTestResultFn: () => ({ ok: true, result: testResult }),
+      ghCreateCommentFn: (_pr, _repo, value) => { body = value; return githubResult('https://example.test/1'); },
+    }),
   );
   assert.equal(result.ok, true);
+  assert.match(body, /typecheck\*\*: fail/);
 });
 
 test('buildCommentBody: fail > 0 は runner の値から fail として出力する', () => {
@@ -395,103 +436,10 @@ test('declareTestResult: 成果物の欠落・破損でも unknown を投稿し�
   assert.doesNotMatch(createdBody, /fail: \d/);
 });
 
-test('declareTestResult: 必須層指定時は成果物の欠落を申告前に拒否する', () => {
-  let listed = false;
-  const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },
-    baseDeps({
-      readTestResultFn: () => ({ ok: false, kind: 'missing', reason: 'missing' }),
-      ghListCommentsFn: () => { listed = true; return { status: 0, stdout: '[]' }; },
-    }),
-  );
-
-  assert.equal(result.ok, false);
-  assert.match(result.error, /必須テスト層の結果が揃っていません.*full/);
-  assert.equal(listed, false, '不足した成果物ではGitHubコメントを取得しない');
-});
-
-test('declareTestResult: lint記録のない旧形式成果物は古いものとして再実行を促す', () => {
-  const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requireLintResult: true },
-    baseDeps({
-      readTestResultFn: () => ({ ok: true, result: {
-        provenance: 'test-runner',
-        scope: 'aggregate',
-        layers: {
-          full: {
-            layer: 'full', scope: 'full', status: 'complete', outcome: 'pass',
-            testedContentHash: CONTENT_HASH,
-          },
-        },
-      } }),
-    }),
-  );
-
-  assert.equal(result.ok, false);
-  assert.match(result.error, /古い/);
-  assert.match(result.error, /run-tests\.js を再実行/);
-  assert.match(result.error, /lint-result-missing/);
-});
-
-test('declareTestResult: typecheck記録のない旧形式成果物は再実行を促す', () => {
-  const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'], requireTypecheckResult: true },
-    baseDeps({ readTestResultFn: () => ({ ok: true, result: {
-      provenance: 'test-runner', scope: 'aggregate',
-      layers: { full: { layer: 'full', scope: 'full', status: 'complete', outcome: 'pass', testedContentHash: CONTENT_HASH } },
-      lint: { status: 'complete', outcome: 'pass', findingCount: 0, testedContentHash: CONTENT_HASH },
-    } }) }),
-  );
-  assert.equal(result.ok, false);
-  assert.match(result.error, /typecheck-result-missing/);
-  assert.match(result.error, /run-tests\.js を再実行/);
-});
-
-test('declareTestResult: JSON破損と型不正は旧形式とは別の失敗種別で拒否する', () => {
-  const invalidJson = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requireLintResult: true },
-    baseDeps({ readTestResultFn: () => ({ ok: false, kind: 'invalid', reason: 'invalid-json' }) }),
-  );
-  const invalidShape = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requireLintResult: true },
-    baseDeps({ readTestResultFn: () => ({ ok: false, kind: 'invalid', reason: 'invalid-artifact' }) }),
-  );
-
-  assert.equal(invalidJson.ok, false);
-  assert.match(invalidJson.error, /JSONが壊れています/);
-  assert.match(invalidJson.error, /invalid-json/);
-  assert.equal(invalidShape.ok, false);
-  assert.match(invalidShape.error, /型または構造が不正/);
-  assert.match(invalidShape.error, /invalid-artifact/);
-  assert.notEqual(invalidJson.error, invalidShape.error);
-});
-
-test('declareTestResult: 必須層指定時は既存の内容照合でunavailableになった結果を拒否する', () => {
-  const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },
-    baseDeps({
-      readTestResultFn: () => ({ ok: true, result: {
-        provenance: 'test-runner',
-        scope: 'aggregate',
-        layers: {
-          full: {
-            layer: 'full', scope: 'full', status: 'complete', outcome: 'pass',
-            testedContentHash: CONTENT_HASH,
-          },
-        },
-      } }),
-      commitContentHashFn: () => 'b'.repeat(64),
-    }),
-  );
-
-  assert.equal(result.ok, false);
-  assert.match(result.error, /必須テスト層の結果が揃っていません.*full/);
-});
-
 test('declareTestResult: aggregateはテスト時のHEADが異なっても内容指紋一致で受理する', () => {
   let createdBody = null;
   const result = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },
+    { pr: '42', repo: 'owner/repo', headSha: SHA },
     baseDeps({
       readTestResultFn: () => ({ ok: true, result: {
         provenance: 'test-runner',
@@ -513,43 +461,6 @@ test('declareTestResult: aggregateはテスト時のHEADが異なっても内容
 
   assert.equal(result.ok, true);
   assert.match(createdBody, /\*\*full\*\*: pass/);
-});
-
-test('declareTestResult: 必須aggregate層の欠落を拒否し、completeなfailは受理する', () => {
-  const incomplete = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },
-    baseDeps({
-      readTestResultFn: () => ({ ok: true, result: {
-        provenance: 'test-runner',
-        scope: 'aggregate',
-        layers: {
-          slow: {
-            layer: 'slow', scope: 'partial', status: 'complete', outcome: 'pass',
-            testedContentHash: CONTENT_HASH,
-          },
-        },
-      } }),
-    }),
-  );
-  assert.equal(incomplete.ok, false);
-  assert.match(incomplete.error, /必須テスト層の結果が揃っていません.*full/);
-
-  const completeFail = declareTestResult(
-    { pr: '42', repo: 'owner/repo', headSha: SHA, requiredLayers: ['full'] },
-    baseDeps({
-      readTestResultFn: () => ({ ok: true, result: {
-        provenance: 'test-runner',
-        scope: 'aggregate',
-        layers: {
-          full: {
-            layer: 'full', scope: 'full', status: 'complete', outcome: 'fail',
-            testedContentHash: CONTENT_HASH,
-          },
-        },
-      } }),
-    }),
-  );
-  assert.equal(completeFail.ok, true);
 });
 
 test('declareTestResult: テスト対象の内容と申告先コミットが不一致ならunknownで継続する', () => {
@@ -763,14 +674,19 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
     };
   }
   const largeArtifact = { provenance: 'test-runner', scope: 'aggregate', layers };
-  const expectedBody = buildCommentBody({ commit: SHA, testResult: largeArtifact });
-  assert.ok(Buffer.byteLength(expectedBody, 'utf8') > 32768, `テスト前提: 32KB超 (${Buffer.byteLength(expectedBody, 'utf8')} bytes)`);
-
+  let createdBody;
   for (const mode of ['create', 'update']) {
     const calls = [];
     const existingComments = mode === 'update'
-      ? [{ id: 777, body: expectedBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-777' }]
+      ? [{ id: 777, body: createdBody, html_url: 'https://github.com/owner/repo/pull/42#issuecomment-777' }]
       : [];
+    const updatedArtifact = mode === 'update' ? {
+      ...largeArtifact,
+      layers: { ...layers, 'layer-319-日本語テスト層': {
+        ...layers['layer-319-日本語テスト層'], outcome: 'fail', pass: 9, fail: 1,
+        failedTests: ['更新後の固有の失敗'],
+      } },
+    } : largeArtifact;
     const fresh = loadDeclareTestResultWithSpawn((cmd, args, opts) => {
       calls.push({ cmd, args, opts });
       if (args[1] === '--method' && args[2] === 'GET') {
@@ -783,7 +699,7 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
       { pr: '42', repo: 'owner/repo', headSha: SHA },
       {
         gitHeadFn: () => SHA,
-        readTestResultFn: () => ({ ok: true, result: largeArtifact }),
+        readTestResultFn: () => ({ ok: true, result: updatedArtifact }),
         commitContentHashFn: () => CONTENT_HASH,
       },
     );
@@ -798,7 +714,15 @@ test('declareTestResult: 既定実装は 32KB超の日本語を含む本文で�
     assert.deepEqual(writeCall.args, expectedArgs);
     assert.ok(writeCall.args.join(' ').length < 256, 'argv に長文本文を含めない');
     assert.equal(writeCall.opts.encoding, 'utf8');
-    assert.equal(writeCall.opts.input, expectedBody);
+    assert.ok(Buffer.byteLength(writeCall.opts.input, 'utf8') > 32768);
+    assert.ok(writeCall.opts.input.includes('layer-319-日本語テスト層'));
+    assert.ok(writeCall.opts.input.includes(SHA));
+    if (mode === 'create') {
+      createdBody = writeCall.opts.input;
+      assert.ok(!createdBody.includes('更新後の固有の失敗'));
+    } else {
+      assert.ok(writeCall.opts.input.includes('更新後の固有の失敗'));
+    }
   }
 });
 

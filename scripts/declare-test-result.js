@@ -4,15 +4,14 @@
 // fail/pass はコマンドラインから受け取らず、同じ worktree で test runner が runtime root
 // に生成した成果物だけから取得する。対象コミットも手入力せず、実行時のHEADを使う。
 // 成果物が無い・壊れている場合は通常の単体申告では unknown へ縮退する。
-// push-and-declare.js から必須層を渡された場合だけ、照合後に層の欠落をエラーとして返す。
 //
 // Usage:
 //   node declare-test-result.js --pr <PR> [--repo <owner/repo>] [--workspace <path>]
 
 'use strict';
 
-const { parseFlags, resolveWorkspace } = require('./shared/workspace');
-const { declaredTestLayerNames } = require('./shared/resolve-config');
+const { parseFlags } = require('./shared/workspace');
+const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { resolveGitHead } = require('./shared/git-head');
 const { listComments, createComment, updateComment, ghErrorDetail, parseCommentsResponse } = require('./shared/gh-comments');
@@ -27,6 +26,7 @@ const {
   TEST_RESULT_MARKER,
   hasTestDeclarationMarker,
   extractTestDeclaration,
+  missingFullLayers,
   mergeAggregateDeclarationBodies,
 } = require('./shared/test-declaration');
 
@@ -48,6 +48,7 @@ Options:
      のときだけ）を既存コメントから引き継いで合成し、結果行は全層から再計算する。
      更新後に1回読み直し、引き継いだ層が欠落していたらエラーにする（再試行はしない）
   4. 成果物が欠落・破損している場合は通常経路では unknown として申告する
+  5. 宣言された full 層に全件記録が無ければ層を示す。設定を解決できない場合は判定不能とする
 
 Output (stdout):
   投稿または更新されたコメントの URL を1行出力
@@ -163,47 +164,6 @@ function aggregateResultForCommit(result, commitSha, commitContentHash) {
   };
 }
 
-function requiredLintError(testResult, artifactRead, requireLintResult) {
-  if (!requireLintResult) return null;
-  if (!artifactRead || !artifactRead.ok) {
-    if (artifactRead && artifactRead.reason === 'missing') {
-      return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-    }
-    if (artifactRead && artifactRead.reason === 'invalid-json') {
-      return 'テスト成果物のJSONが壊れています。成果物を修正してから再実行してください (invalid-json)';
-    }
-    if (artifactRead && artifactRead.reason === 'invalid-artifact') {
-      return 'テスト成果物の型または構造が不正です。成果物を修正してから再実行してください (invalid-artifact)';
-    }
-    return `テスト成果物を読み取れません。run-tests.js を再実行してください (${artifactRead && artifactRead.reason ? artifactRead.reason : 'unreadable'})`;
-  }
-  if (!testResult || testResult.scope !== 'aggregate' || !testResult.lint) {
-    return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-  }
-  if (testResult.lint.reason === 'lint-result-missing') {
-    return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-  }
-  if (testResult.lint.status !== 'complete' && testResult.lint.status !== 'undefined') {
-    const reason = testResult.lint.reason || 'lint-result-unavailable';
-    return `lint結果を利用できません。run-tests.js を再実行してから申告してください (${reason})`;
-  }
-  return null;
-}
-
-function requiredTypecheckError(testResult, artifactRead, requireTypecheckResult) {
-  if (!requireTypecheckResult) return null;
-  if (!artifactRead || !artifactRead.ok || !testResult || testResult.scope !== 'aggregate' || !testResult.typecheck) {
-    return '型チェック結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (typecheck-result-missing)';
-  }
-  if (testResult.typecheck.status === 'missing') {
-    return '型チェック結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (typecheck-result-missing)';
-  }
-  if (testResult.typecheck.status === 'unavailable' && testResult.typecheck.reason === 'content-mismatch') {
-    return '型チェック結果が対象HEADと一致しません。run-tests.js を再実行してから申告してください (content-mismatch)';
-  }
-  return null;
-}
-
 function staticCheckLabel(result, kind) {
   if (!result || result.status === 'missing') return 'missing';
   if (result.status === 'undefined') return 'undefined';
@@ -213,35 +173,6 @@ function staticCheckLabel(result, kind) {
     return `${status}${Number.isSafeInteger(result.findingCount) ? ` (findings: ${result.findingCount})` : ''}`;
   }
   return `${result.outcome === 'pass' ? 'pass' : 'fail'}${Number.isSafeInteger(result.exitCode) ? ` (exit code: ${result.exitCode})` : ''}`;
-}
-
-/**
- * 既存のHEAD・内容指紋照合後の結果から、呼び出し元が要求した層が
- * completeなpass/failとして揃っているかを判定する。ここでは成果物の読み取りや
- * 指紋計算を行わず、aggregateResultForCommit() が unavailable へ変換した結果を使う。
- *
- * @param {object} testResult
- * @param {string[]} requiredLayers
- * @returns {string[]} 欠落・unavailableな層名
- */
-function missingRequiredLayers(testResult, requiredLayers) {
-  if (!Array.isArray(requiredLayers) || requiredLayers.length === 0) return [];
-  const names = [...new Set(requiredLayers.filter((name) => typeof name === 'string' && name.trim()))];
-  if (names.length === 0) return [];
-
-  if (testResult && testResult.scope === 'aggregate' && testResult.layers) {
-    return names.filter(name => aggregateLayerStatus(testResult.layers[name]) === 'unknown');
-  }
-
-  // 旧形式の単一成果物は層名を持たないため、full層が1つだけ要求される場合だけ
-  // その成果物を対応する層として扱う。複数層の要求はaggregateでなければ満たせない。
-  if (names.length === 1
-      && testResult
-      && testResult.scope === 'full'
-      && isKnownTestResult(testResult)) {
-    return [];
-  }
-  return names;
 }
 
 // ── コメント本文生成 ────────────────────────────────────────────────────────
@@ -435,7 +366,7 @@ function verifyMergedLayers(listFn, repo, prNum, commentId, writtenBody) {
 /**
  * PR にテスト結果コメントがあれば更新、なければ新規投稿する。
  *
- * @param {{pr:string, repo?:string, workspace?:string, worktree?:string, headSha?:string, requiredLayers?:string[]}} params
+ * @param {{pr:string, repo?:string, workspace?:string, worktree?:string, headSha?:string}} params
  * @param {object} [deps] テスト用の依存注入
  * @param {function} [deps.ghRepoViewFn]
  * @param {function} [deps.ghListCommentsFn]
@@ -453,9 +384,6 @@ function declareTestResult(params = {}, deps = {}) {
     workspace,
     worktree = process.cwd(),
     headSha,
-    requiredLayers = [],
-    requireLintResult = false,
-    requireTypecheckResult = false,
   } = params;
   const {
     ghRepoViewFn,
@@ -465,7 +393,7 @@ function declareTestResult(params = {}, deps = {}) {
     gitHeadFn = resolveGitHead,
     readTestResultFn = readTestResultArtifact,
     commitContentHashFn = calculateCommitContentHash,
-    declaredLayersFn = defaultDeclaredLayers,
+    testConfigFn = defaultTestConfig,
   } = deps;
 
   // API利用者が旧形式の数字やSHAを渡しても、それを申告へ流さない。CLIでは parseFlags
@@ -530,24 +458,6 @@ function declareTestResult(params = {}, deps = {}) {
     testResult = unknownTestResult('invalid-artifact');
   }
 
-  const lintError = requiredLintError(testResult, artifactRead, requireLintResult);
-  const typecheckError = requiredTypecheckError(testResult, artifactRead, requireTypecheckResult);
-  if (lintError && artifactRead && !artifactRead.ok
-      && ['invalid-json', 'invalid-artifact'].includes(artifactRead.reason)) {
-    return { ok: false, error: lintError };
-  }
-
-  const missingLayers = missingRequiredLayers(testResult, requiredLayers);
-  if (missingLayers.length > 0) {
-    return {
-      ok: false,
-      error: `必須テスト層の結果が揃っていません: ${missingLayers.join(', ')}`,
-    };
-  }
-
-  if (lintError) return { ok: false, error: lintError };
-  if (typecheckError) return { ok: false, error: typecheckError };
-
   // 2. リポジトリ特定
   const repoResult = resolveRepo({ repo, workspace }, { ghRepoViewFn });
   if (!repoResult.ok) return repoResult;
@@ -568,6 +478,8 @@ function declareTestResult(params = {}, deps = {}) {
   if (!comments) return { ok: false, error: 'コメント一覧のJSON形式が不正です' };
 
   const ownBody = buildCommentBody({ commit: trimmedHead, testResult, worktree: cwd });
+  let testConfig;
+  try { testConfig = testConfigFn(workspace); } catch { testConfig = null; }
 
   // 4. 既存の申告コメント検索（最新のコメントを対象にするため末尾から検索）
   const existingComment = [...comments].reverse()
@@ -579,16 +491,17 @@ function declareTestResult(params = {}, deps = {}) {
     // 合成できない既存コメント（別コミット・v1・壊れた本文）は従来どおり置換する。
     // 宣言から外れた層（例: slow を宣言しないプロジェクトに残った slow の unavailable 行）は
     // 合成で持ち越さない。宣言を解決できないときは既存の層をすべて残す。
-    const fullBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody, {
-      declaredLayers: declaredLayersFn(workspace) || undefined,
+    const mergedBody = mergeAggregateDeclarationBodies(String(existingComment.body || ''), ownBody, {
+      declaredLayers: testConfig && testConfig.layers ? Object.keys(testConfig.layers) : undefined,
     });
+    const fullBody = addFullRunNotice(mergedBody, testConfig);
     const updateRes = ghUpdateCommentFn(existingComment.id, targetRepo, fullBody);
     if (!updateRes || updateRes.status !== 0) {
       return { ok: false, error: `申告コメントの更新に失敗しました: ${ghErrorDetail(updateRes)}` };
     }
     // GET→PATCH の間に別の書き手が更新していた場合、その層を上書きして消している。
     // 再試行はせず（ADR 0006）、書き込み後に1回だけ読み直して欠落を失敗として報告する。
-    const lostLayers = fullBody === ownBody ? [] : verifyMergedLayers(ghListCommentsFn, targetRepo, prNum, existingComment.id, fullBody);
+    const lostLayers = mergedBody === ownBody ? [] : verifyMergedLayers(ghListCommentsFn, targetRepo, prNum, existingComment.id, fullBody);
     if (lostLayers.length > 0) {
       return {
         ok: false,
@@ -605,7 +518,7 @@ function declareTestResult(params = {}, deps = {}) {
     return { ok: true, url, action: 'updated', provenance: testResult.provenance, scope: testResult.scope };
   }
 
-  const createRes = ghCreateCommentFn(String(prNum), targetRepo, ownBody);
+  const createRes = ghCreateCommentFn(String(prNum), targetRepo, addFullRunNotice(ownBody, testConfig));
   if (!createRes || createRes.status !== 0) {
     return { ok: false, error: `申告コメントの投稿に失敗しました: ${ghErrorDetail(createRes)}` };
   }
@@ -619,18 +532,26 @@ function declareTestResult(params = {}, deps = {}) {
   return { ok: true, url, action: 'created', provenance: testResult.provenance, scope: testResult.scope };
 }
 
-/**
- * workspace のテスト層宣言から層名を返す。解決できなければ null。
- * @param {string|undefined} workspace
- * @returns {string[]|null}
- */
-function defaultDeclaredLayers(workspace) {
-  try {
-    const resolved = resolveWorkspace(workspace);
-    return resolved ? declaredTestLayerNames({ workspace: resolved }) : null;
-  } catch {
-    return null;
+/** 解決済みの source と layers を返す。workspace または設定が不正なら null。 */
+function defaultTestConfig(workspace) {
+  return resolveWorkspaceTestConfig(workspace);
+}
+
+function addFullRunNotice(body, config) {
+  const reference = '個別実行の有無と対象は同じHEADの申告表を参照してください。';
+  if (!config || !config.layers) {
+    return `${body}\n- テスト層の設定を解決できず、全件実行の有無は判定不能です。${reference}`;
   }
+  if (config.source !== 'declared') return body;
+  const fullNames = Object.entries(config.layers)
+    .filter(([, layer]) => layer && layer.scope === 'full')
+    .map(([name]) => name);
+  const declaration = extractTestDeclaration(body);
+  const layers = declaration && declaration.layers ? declaration.layers : {};
+  const missing = missingFullLayers(layers, fullNames);
+  return missing.length
+    ? `${body}\n- 全件実行の記録なし: ${missing.join(', ')}。${reference}`
+    : body;
 }
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────
@@ -664,9 +585,6 @@ module.exports = {
   buildCommentBody,
   staticCheckLabel,
   aggregateResultForCommit,
-  requiredLintError,
-  requiredTypecheckError,
-  missingRequiredLayers,
   declareTestResult,
   main,
 };

@@ -542,33 +542,7 @@ test('runTests: slow suiteの個別指定はtests/slow直下以外を起動し�
   }
 });
 
-test('runTests: full層の対象外のテストファイル（slow）は、full層への指定でも起動しない', () => {
-  let spawned = false;
-  const result = runTests(
-    { suite: 'full', testFiles: ['tests/slow/process-lifecycle.test.js'], cwd: tempWorktree(), homedir: tempWorktree(), env: {} },
-    { spawnSyncFn: () => { spawned = true; return { status: 0 }; } },
-  );
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.artifact, null);
-  assert.equal(spawned, false);
-  assert.match(result.stderr, /tests\/slow\/process-lifecycle\.test\.js/);
-});
-
-test('runTests: 対象ファイルの範囲を宣言していないfull層は、ファイル指定では起動しない', () => {
-  let spawned = false;
-  const result = runTests(
-    { suite: 'full', testFiles: ['tests/a.test.js'], cwd: tempWorktree(), env: {} },
-    {
-      resolveTestConfigFn: () => ({ layers: { full: { scope: 'full', command: ['r'] } } }),
-      spawnSyncFn: () => { spawned = true; return { status: 0 }; },
-    },
-  );
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.artifact, null);
-  assert.equal(spawned, false);
-});
-
-test('runTests: full層をファイル指定で実行すると、そのファイルだけをrunnerへ渡し、成果物に記録する', () => {
+test('runTests: 全件コマンドは指定ファイルが一致しても個別実行に使わない', () => {
   const fixture = runWithChild({
     testFiles: ['tests/a.test.js'],
     child: { status: 0, stdout: `TAP version 13\n${tapSummary({ tests: 1, pass: 1, fail: 0 })}`, stderr: '' },
@@ -579,13 +553,12 @@ test('runTests: full層をファイル指定で実行すると、そのファイ
     },
   });
 
-  assert.equal(fixture.result.exitCode, 0);
-  assert.deepEqual(fixture.calls.find(call => call.type === 'spawn').args, ['tests/a.test.js']);
-  assert.equal(fixture.artifacts[0].scope, 'full');
-  assert.deepEqual(fixture.artifacts[0].testFiles, ['tests/a.test.js']);
+  assert.equal(fixture.result.exitCode, 1);
+  assert.equal(fixture.calls.some(call => call.type === 'spawn' || call.type === 'clear'), false);
+  assert.equal(fixture.artifacts.length, 0);
 });
 
-test('runTests: --changedに対応するテストが無ければ、full層を実行してfull層の名前で記録する', () => {
+test('runTests: --changedに対応するテストが無ければ何も実行しない', () => {
   const fixture = runWithChild({
     suite: 'integration',
     changedFiles: ['docs/x.md'],
@@ -604,10 +577,8 @@ test('runTests: --changedに対応するテストが無ければ、full層を実
   });
 
   assert.equal(fixture.result.exitCode, 0);
-  assert.equal(fixture.calls.find(call => call.type === 'spawn').command, 'u');
-  assert.equal(fixture.artifacts[0].layer, 'unit');
-  assert.equal(fixture.artifacts[0].scope, 'full');
-  assert.equal(fixture.artifacts[0].testFiles, undefined);
+  assert.equal(fixture.calls.some(call => call.type === 'spawn' || call.type === 'clear'), false);
+  assert.equal(fixture.artifacts.length, 0);
 });
 
 test('runTests: summaryが欠落しても終了コード0なら件数なしのpass成果物を作る', () => {
@@ -810,6 +781,40 @@ test('runTests: slow層も設定workspaceではなく実行worktreeへ成果物�
   assert.equal(fixture.calls.find((call) => call.type === 'spawn').options.cwd, executionWorktree);
   assert.equal(fixture.writes[0].worktree, executionWorktree);
   assert.equal(fixture.artifacts[0].scope, 'partial');
+});
+
+test('main: 実行出力を一度だけ中継し、対応なしも通知する', () => {
+  const output = [];
+  const deps = {
+    resolveTestConfigFn: () => ({ layers: {
+      full: { scope: 'full', command: ['runner'] },
+      partial: { scope: 'partial', command: ['runner'], mapping: [] },
+    } }),
+    resolveGitHeadFn: () => SHA,
+    calculateWorktreeContentHashFn: () => CONTENT_HASH,
+    spawnSyncFn: () => ({ status: 0, stdout: 'unique runner marker', stderr: '' }),
+    lintSpawnSyncFn: () => ({ status: 0, stdout: '[]', stderr: '' }),
+    typecheckSpawnSyncFn: () => ({ status: 0, stdout: '', stderr: '' }),
+    clearArtifactFn: () => {},
+    invalidateArtifactFn: () => {},
+    writeStdoutFn: value => output.push(value),
+    writeStderrFn: () => {},
+    writeArtifactFn: () => {},
+  };
+  const success = main(['full'], deps);
+  assert.equal(success.exitCode, 0);
+  assert.equal(output.join('') + success.stdout, 'unique runner marker');
+  output.length = 0;
+  const failure = main(['full'], { ...deps,
+    spawnSyncFn: () => ({ status: 1, stdout: 'failed runner marker', stderr: '' }),
+  });
+  assert.equal(failure.exitCode, 1);
+  assert.equal(output.join('') + failure.stdout, 'failed runner marker');
+  output.length = 0;
+  const noTests = main(['--changed', 'partial', 'src/a.js'], deps);
+  assert.equal(noTests.exitCode, 0);
+  assert.ok(noTests.stdout);
+  assert.equal(output.join(''), '');
 });
 
 test('main: --helpは実runnerを起動せずusageを返す', () => {

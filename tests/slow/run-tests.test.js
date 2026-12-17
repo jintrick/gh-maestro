@@ -17,6 +17,27 @@ const { buildCommentBody } = require('../../scripts/declare-test-result');
 
 const RUN_TESTS = path.join(__dirname, '..', '..', 'scripts', 'run-tests.js');
 
+test('full の旧個別指定と --changed の誤用では全件コマンドを起動しない', () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-maestro-reject-full-'));
+  try {
+    fs.mkdirSync(path.join(project, '.gh-maestro'));
+    fs.writeFileSync(path.join(project, '.gh-maestro', 'config.json'), JSON.stringify({
+      test: { layers: { every: { scope: 'full', command: [process.execPath, 'runner.js'] } } },
+    }));
+    fs.writeFileSync(path.join(project, 'runner.js'), "require('fs').writeFileSync('ran', 'yes')");
+    for (const args of [['every', 'one.test.js'], ['--changed', 'every', 'src/a.js'], ['--changed', 'every']]) {
+      const result = spawnSync(process.execPath, [RUN_TESTS, '--workspace', project, ...args], {
+        cwd: project, env: cleanChildEnv(), encoding: 'utf8', timeout: 5000,
+      });
+      assert.equal(result.status, 1);
+      assert.ok(result.stderr);
+      assert.equal(fs.existsSync(path.join(project, 'ran')), false);
+    }
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
 function runGit(cwd, args) {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
   assert.equal(result.status, 0, `git ${args.join(' ')} failed: ${result.stderr}`);

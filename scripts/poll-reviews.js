@@ -15,6 +15,7 @@ const { spawnSync } = require('./shared/child-process');
 const fs = require('fs');
 const path = require('path');
 const { parseFlags, resolveWorkspace } = require('./shared/workspace');
+const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
 const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
 const {
   extractTestDeclaration,
@@ -341,7 +342,12 @@ async function runPollReviews(params, deps = {}) {
       // 第三者による偽の申告捏造（Issue #209）を防ぐため、PR作成者または権限保持者の
       // 最新の有効なコメントだけを共有ヘルパー経由で採用する。
       const latestDecl = findLatestTrustedTestDeclaration(commentsList, prAuthor);
-      const testEvaluation = evaluateTestDeclaration(latestDecl, headSha);
+      const testConfig = resolveWorkspaceTestConfig(workspace);
+      const testEvaluation = evaluateTestDeclaration(latestDecl, headSha, {
+        expectedLayers: testConfig ? Object.keys(testConfig.layers) : undefined,
+        fullLayers: testConfig && testConfig.source === 'declared'
+          ? Object.keys(testConfig.layers).filter(name => testConfig.layers[name].scope === 'full') : undefined,
+      });
       const evalKey = [
         testEvaluation.status,
         testEvaluation.declaredSha || '',
