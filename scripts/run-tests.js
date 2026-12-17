@@ -827,7 +827,7 @@ function main(argv, deps = {}) {
   }, deps);
   return {
     exitCode: result.exitCode,
-    stdout: result.stdout || '',
+    stdout: result.artifact === null ? result.stdout || '' : '',
     stderr: result.artifact === null ? result.stderr : '',
   };
 }

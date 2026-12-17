@@ -232,6 +232,14 @@ function layerCompleteness(layers, expectedLayers) {
   return { allLayersPresent, allLayersComplete };
 }
 
+function missingFullLayers(layers, fullNames) {
+  return fullNames.filter(name => {
+    const layer = layers && layers[name];
+    return !layer || layer.scope !== FULL_SCOPE
+      || !layerCompleteness(layers, [name]).allLayersComplete;
+  });
+}
+
 /**
  * 申告コメント本文に v1/v2 のマーカーがあるかを判定する。
  * @param {unknown} body
@@ -431,6 +439,11 @@ function evaluateTestDeclaration(declaration, headSha, options = {}) {
       && Object.values(declaration.layers).some(layer => isNarrowedFullLayer(layer) && layer.outcome === 'pass')) {
     return { status: 'PARTIAL', ...result };
   }
+  if (declaration.scope === AGGREGATE_SCOPE && declaration.layers && declaration.outcome !== 'fail'
+      && Object.values(declaration.layers).some(layer => layer && layer.outcome === 'pass')
+      && Array.isArray(options.fullLayers) && missingFullLayers(declaration.layers, options.fullLayers).length > 0) {
+    return { status: 'PARTIAL', ...result };
+  }
   if (declaration.outcome === 'pass' || declaration.outcome === 'fail') {
     return { status: declaration.outcome === 'pass' ? 'GREEN' : 'RED', ...result };
   }
@@ -573,6 +586,7 @@ module.exports = {
   extractTestDeclaration,
   evaluateTestDeclaration,
   layerCompleteness,
+  missingFullLayers,
   mergeAggregateDeclarationBodies,
   findLatestTrustedTestDeclaration,
 };

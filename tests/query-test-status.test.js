@@ -2,6 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   USAGE,
@@ -78,6 +81,34 @@ function prView(comments, headRefOid = SHA, author = 'owner') {
 function prComment(body, author = 'owner', authorAssociation = 'CONTRIBUTOR') {
   return { body, author: { login: author }, authorAssociation };
 }
+
+test('workspace が任意名の full 層を宣言すると slow 成功だけでは PARTIAL', () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'query-layer-config-'));
+  try {
+    fs.mkdirSync(path.join(workspace, '.gh-maestro'));
+    fs.writeFileSync(path.join(workspace, '.gh-maestro', 'config.json'), JSON.stringify({
+      test: { layers: {
+        every: { scope: 'full', command: ['runner'] },
+        slow: { scope: 'partial', command: ['runner'] },
+      } },
+    }));
+    const body = aggregateDeclarationBody().replace(/  - \*\*full\*\*:[^\n]*\n/, '')
+      .replace('**slow**: fail (fail: 1, pass: 9)', '**slow**: pass (fail: 0, pass: 10)');
+    const result = queryTestStatus({ pr: '42', repo: 'owner/repo', workspace }, {
+      ghPrViewFn: () => prView([prComment(body)]),
+    });
+    assert.equal(result.status, 'PARTIAL');
+    assert.equal(result.allLayersPresent, false);
+    const unavailable = body.replace('- **結果**: pass', '- **結果**: unknown')
+      .replace('**slow**: pass (fail: 0, pass: 10)', '**slow**: unknown');
+    const noResult = queryTestStatus({ pr: '42', repo: 'owner/repo', workspace }, {
+      ghPrViewFn: () => prView([prComment(unavailable)]),
+    });
+    assert.equal(noResult.status, 'NONE');
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
 
 test('normalizePrNumber: 正の整数だけを正規化する', () => {
   assert.equal(normalizePrNumber('42'), '42');
@@ -205,10 +236,10 @@ test('queryTestStatus: aggregateのslow層から動的並列数・入力・取�
 });
 
 test('queryTestStatus: aggregate はfull/slowの層別結果と不足層を返す', () => {
-  const declaredLayersFn = () => ['full', 'slow'];
+  const testConfigFn = () => ({ source: 'declared', layers: { full: { scope: 'full' }, slow: { scope: 'partial' } } });
   const complete = queryTestStatus(
     { pr: '42', repo: 'owner/repo' },
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), declaredLayersFn },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), testConfigFn },
   );
   // 結果行は pass でも slow 層が fail なので RED（Issue #664）。
   assert.equal(complete.status, 'RED');
@@ -220,7 +251,7 @@ test('queryTestStatus: aggregate はfull/slowの層別結果と不足層を返�
 
   const partial = queryTestStatus(
     { pr: '42', repo: 'owner/repo' },
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]), declaredLayersFn },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]), testConfigFn },
   );
   assert.equal(partial.status, 'GREEN');
   assert.deepEqual(partial.layers, {
@@ -238,7 +269,7 @@ test('queryTestStatus: full だけを宣言したプロジェクトでは、full
     { pr: '42', repo: 'owner/repo' },
     {
       ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]),
-      declaredLayersFn: () => ['full'],
+      testConfigFn: () => ({ source: 'declared', layers: { full: { scope: 'full' } } }),
     },
   );
   assert.equal(fullOnly.status, 'GREEN');
@@ -251,7 +282,7 @@ test('queryTestStatus: テスト層の宣言を解決できないときは、全
     { pr: '42', repo: 'owner/repo' },
     {
       ghPrViewFn: () => prView([prComment(aggregateDeclarationBody(SHA, false))]),
-      declaredLayersFn: () => null,
+      testConfigFn: () => null,
     },
   );
   assert.equal(unresolved.status, 'GREEN');
@@ -525,7 +556,7 @@ test('main: 成功時JSONに provenance/scope を含め、1行で返す', () => 
 test('main: aggregate申告の層別結果と充足性をJSONへ含める', () => {
   const result = main(
     ['--pr', '42', '--repo', 'owner/repo'],
-    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), declaredLayersFn: () => ['full', 'slow'] },
+    { ghPrViewFn: () => prView([prComment(aggregateDeclarationBody())]), testConfigFn: () => ({ source: 'declared', layers: { full: { scope: 'full' }, slow: { scope: 'partial' } } }) },
   );
   assert.equal(result.exitCode, 0);
   const parsed = JSON.parse(result.stdout);

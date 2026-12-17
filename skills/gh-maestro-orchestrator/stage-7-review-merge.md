@@ -104,7 +104,7 @@ node "{{SCRIPTS_PATH}}/start-review-manager.js" --prior-findings-file <前回の
 
 - **テスト申告状態の確認と事実提示（Issue #209）**:
   - `node "{{SCRIPTS_PATH}}/query-test-status.js" --pr <PR>` を実行し、成功時に返るJSON 1行をテスト申告状態の正本として確認する。このコマンドは現在のPRコメントとHEADをGitHubから取得するため、`poll-reviews.js` の内部状態ファイルや「新しいコメントがあるか」の推測を使わない。
-  - `status`・`lint`・`typecheck` の値の意味は `query-test-status.js --help` に従う。`STALE` はSHA不一致、`NONE` は申告なしまたは照合不能である。`PARTIAL` は fail は無いが全件を実行していない状態であり、`GREEN` と読み替えない。`unavailable`/`missing` を状態のない GREEN と読み替えない。lint と型チェックの結果は機械停止条件ではなく、止めるかは orchestrator と人間が判断する。
+  - `status`・`lint`・`typecheck` の値の意味は `query-test-status.js --help` に従う。`STALE` はSHA不一致、`NONE` は申告なしまたは照合不能である。`PARTIAL` は fail は無いが宣言された full 層の全件記録が無い、または一部に絞って実行された状態であり、`GREEN` と読み替えない。`unavailable`/`missing` を状態のない GREEN と読み替えない。lint と型チェックの結果は機械停止条件ではなく、止めるかは orchestrator と人間が判断する。
   - コマンドが非0終了した場合は、状態を `NONE` と取り違えず、テスト申告状態を照会できなかった事実を提示する。
 - **GitHub CI checksの確認と事実提示**:
   - 通常経路PRでは `node "{{SCRIPTS_PATH}}/query-pr-checks.js" --pr <PR> --repo $REPO` を実行し、現在のHEADに紐づくcheck runsとcommit statusesを照会する。成功時はJSONの `headSha` と各checkの名前・状態・詳細URLをテスト申告と並べて提示する。軽量PRではGitHub CI checksを照会・通知しない。

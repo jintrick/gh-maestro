@@ -7,8 +7,8 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
-const { parseFlags, resolveWorkspace } = require('./shared/workspace');
-const { declaredTestLayerNames } = require('./shared/resolve-config');
+const { parseFlags } = require('./shared/workspace');
+const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { parsePrViewResponse } = require('./shared/pr-view');
 const {
@@ -31,8 +31,7 @@ Options:
 Output (stdout):
   成功時、テスト申告状態と照合に使った事実をJSON 1行で出力
   status: GREEN / PARTIAL / RED / STALE / NONE
-    PARTIAL: fail は無いが、scope=full の層のどれかが一部のテストファイルに絞って実行された
-    （layers.<層>.testFiles）。全件の成功ではない
+    PARTIAL: fail は無いが、宣言された full 層の全件記録が無い、または一部のテストファイルに絞って実行された
   provenance: test-runner / unknown / none
   scope: full / partial / aggregate / unknown / none
   lint: complete/pass, complete/findings (with findingCount), unavailable, undefined, or missing
@@ -93,7 +92,7 @@ function queryTestStatus({ pr, repo, workspace }, deps = {}) {
   const {
     ghRepoViewFn,
     ghPrViewFn = _ghPrView,
-    declaredLayersFn = defaultDeclaredLayers,
+    testConfigFn = resolveWorkspaceTestConfig,
   } = deps;
 
   const prNumber = normalizePrNumber(pr);
@@ -117,24 +116,13 @@ function queryTestStatus({ pr, repo, workspace }, deps = {}) {
   if (!parsed.ok) return parsed;
 
   const declaration = findLatestTrustedTestDeclaration(parsed.comments, parsed.prAuthor);
+  const config = testConfigFn(workspace);
   const evaluation = evaluateTestDeclaration(declaration, parsed.headSha, {
-    expectedLayers: declaredLayersFn(workspace) || undefined,
+    expectedLayers: config ? Object.keys(config.layers) : undefined,
+    fullLayers: config && config.source === 'declared'
+      ? Object.keys(config.layers).filter(name => config.layers[name].scope === 'full') : undefined,
   });
   return { ok: true, ...evaluation };
-}
-
-/**
- * workspace のテスト層宣言から層名を返す。解決できなければ null。
- * @param {string|undefined} workspace
- * @returns {string[]|null}
- */
-function defaultDeclaredLayers(workspace) {
-  try {
-    const resolved = resolveWorkspace(workspace);
-    return resolved ? declaredTestLayerNames({ workspace: resolved }) : null;
-  } catch {
-    return null;
-  }
 }
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────

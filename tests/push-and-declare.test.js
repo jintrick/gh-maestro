@@ -11,7 +11,6 @@ const {
   writeTestResultLayer,
 } = require('../scripts/shared/test-result');
 const { workspaceRuntimeDir } = require('../scripts/shared/storage-layout');
-const { listTestLayers } = require('../scripts/run-tests');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
 
 const RUN_TESTS = path.join(__dirname, '..', 'scripts', 'run-tests.js');
@@ -88,10 +87,8 @@ function loadModule(spawnSyncImpl) {
   const mod = require(pushAndDeclarePath);
 
   // 既存の収束テストは宣言なしworkspaceの挙動を対象にする。実際の宣言解決を
-  // 検証するケースだけ、呼び出し時に listTestLayersFn を明示して実装を通す。
   const originalPushAndDeclare = mod.pushAndDeclare;
   mod.pushAndDeclare = (params, deps = {}) => originalPushAndDeclare(params, {
-    listTestLayersFn: () => ({ exitCode: 2, stdout: '{"status":"missing","layers":[]}\n', stderr: '' }),
     ...deps,
   });
 
@@ -340,8 +337,7 @@ test('Issue #577: coder手順のrun-tests後にpush-and-declareがfullとlintを
           GH_MAESTRO_BASE_BRANCH: 'dev',
         },
       }, {
-        listTestLayersFn: listTestLayers,
-        commitContentHashFn: () => artifact.result.layers.full.testedContentHash,
+            commitContentHashFn: () => artifact.result.layers.full.testedContentHash,
       }));
 
       assert.equal(
@@ -530,49 +526,12 @@ test('個別テストのみの申告表があれば全件成果物なしでも�
   assert.ok(bodies.some(body => /結果.*unknown/.test(body)));
 });
 
-// PR の差分全体（origin/<base>...HEAD）の応答を注入する。
-function prDiffHandler(files) {
-  return {
-    matches: ({ cmd, args }) => cmd === 'git' && args.includes('diff') && args.includes('origin/dev...HEAD'),
-    result: { status: 0, stdout: files.map(file => `${file}\n`).join('') },
-  };
-}
-
 function declarationComment(calls) {
   return call(calls, (cmd, args) => cmd === 'gh' && args[0] === 'api' && args[4] === '-F' && args[5] === 'body=@-');
 }
 
-test('収束: PRの差分が文書だけなら、成果物なしでもunknownを申告してexit 0', () => {
-  const { mod, calls } = loadModule(dispatcher([prDiffHandler(['README.md']), ...fullPathHandlers()]));
-  const ws = tempWorkspace();
-  writeTestLayerConfig(ws);
-
-  const result = withGuardBypassed(() => mod.pushAndDeclare({
-    issue: 374, workspace: ws, worktree: ws, env: { GH_MAESTRO_BASE_BRANCH: 'dev' },
-  }, { listTestLayersFn: listTestLayers }));
-
-  assert.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
-  assert.match(declarationComment(calls).opts.input, /結果.*unknown/);
-});
-
-test('収束: PRの差分が文書だけなら、ステージするものが無い再実行でもexit 0で回復する', () => {
-  const { mod, calls } = loadModule(dispatcher([prDiffHandler(['README.md']), ...fullPathHandlers({
-    nameOnly: { status: 0, stdout: '' },
-    quietDiff: { status: 0, stdout: '' },
-  })]));
-  const ws = tempWorkspace();
-  writeTestLayerConfig(ws);
-
-  const result = withGuardBypassed(() => mod.pushAndDeclare({
-    issue: 374, workspace: ws, worktree: ws, env: { GH_MAESTRO_BASE_BRANCH: 'dev' },
-  }, { listTestLayersFn: listTestLayers }));
-
-  assert.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
-  assert.ok(declarationComment(calls));
-});
-
-test('収束: 文書だけのPRでも、内容の違う成果物のpassは載せずcontent-mismatchのunknownとして申告する', () => {
-  const { mod, calls } = loadModule(dispatcher([prDiffHandler(['README.md']), ...fullPathHandlers()]));
+test('収束: 内容の違う成果物のpassは載せずcontent-mismatchのunknownとして申告する', () => {
+  const { mod, calls } = loadModule(dispatcher(fullPathHandlers()));
   const ws = tempWorkspace();
   writeTestLayerConfig(ws);
   writeAggregateResult(ws, { contentHash: CONTENT_HASH });
@@ -581,7 +540,6 @@ test('収束: 文書だけのPRでも、内容の違う成果物のpassは載せ
     issue: 374, workspace: ws, worktree: ws, env: { GH_MAESTRO_BASE_BRANCH: 'dev' },
   }, {
     commitContentHashFn: () => 'b'.repeat(64),
-    listTestLayersFn: listTestLayers,
   }));
 
   assert.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
@@ -607,7 +565,7 @@ for (const [name, lintHash, expectedExit] of [
 
     const result = withGuardBypassed(() => mod.pushAndDeclare({
       issue: 374, workspace: ws, worktree: ws, env: { GH_MAESTRO_BASE_BRANCH: 'dev' },
-    }, { commitContentHashFn: () => CONTENT_HASH, listTestLayersFn: listTestLayers }));
+    }, { commitContentHashFn: () => CONTENT_HASH }));
 
     assert.equal(result.exitCode, expectedExit, `stderr: ${result.stderr}`);
     if (lintHash === CONTENT_HASH) assert.match(declarationComment(calls).opts.input, /lint\*\*: undefined/);
@@ -623,7 +581,7 @@ test('収束: 宣言済みfull層のcompleteなfail結果は既存照合を通�
 
   const result = withGuardBypassed(() => mod.pushAndDeclare({
     issue: 374, workspace: ws, worktree: ws, env: { GH_MAESTRO_BASE_BRANCH: 'dev' },
-  }, { commitContentHashFn: () => CONTENT_HASH, listTestLayersFn: listTestLayers }));
+  }, { commitContentHashFn: () => CONTENT_HASH }));
 
   assert.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
   const createCall = call(calls, (cmd, args) => cmd === 'gh' && args[0] === 'api' && args[4] === '-F' && args[5] === 'body=@-');

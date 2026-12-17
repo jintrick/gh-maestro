@@ -470,6 +470,20 @@ function getTestLayerDeclarationStatus(opts = {}) {
   }
 }
 
+/** 解決できない workspace や不正なテスト設定は null を返す。 */
+function resolveWorkspaceTestConfig(workspace) {
+  try {
+    const resolved = require('./workspace').resolveWorkspace(workspace);
+    if (!resolved) return null;
+    const status = getTestLayerDeclarationStatus({ workspace: resolved });
+    if (status === 'invalid') return null;
+    const config = resolveTestConfig({ workspace: resolved });
+    return config && (status === 'declared') === (config.source === 'declared') ? config : null;
+  } catch {
+    return null;
+  }
+}
+
 // ── reasonix 動的コマンド解決 ──────────────────────────────────────────────
 
 /**
@@ -1042,6 +1056,7 @@ module.exports = {
   resolveTestConfig,
   declaredTestLayerNames,
   getTestLayerDeclarationStatus,
+  resolveWorkspaceTestConfig,
   createBuiltinTestConfig,
   validateTestLayerOverride,
   validateTestMapping,

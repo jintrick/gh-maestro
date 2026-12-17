@@ -4,15 +4,14 @@
 // fail/pass はコマンドラインから受け取らず、同じ worktree で test runner が runtime root
 // に生成した成果物だけから取得する。対象コミットも手入力せず、実行時のHEADを使う。
 // 成果物が無い・壊れている場合は通常の単体申告では unknown へ縮退する。
-// 必須層を明示された場合だけ、照合後に層の欠落をエラーとして返す。
 //
 // Usage:
 //   node declare-test-result.js --pr <PR> [--repo <owner/repo>] [--workspace <path>]
 
 'use strict';
 
-const { parseFlags, resolveWorkspace } = require('./shared/workspace');
-const { resolveTestConfig, getTestLayerDeclarationStatus } = require('./shared/resolve-config');
+const { parseFlags } = require('./shared/workspace');
+const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
 const { resolveRepo } = require('./shared/repo');
 const { resolveGitHead } = require('./shared/git-head');
 const { listComments, createComment, updateComment, ghErrorDetail, parseCommentsResponse } = require('./shared/gh-comments');
@@ -27,7 +26,7 @@ const {
   TEST_RESULT_MARKER,
   hasTestDeclarationMarker,
   extractTestDeclaration,
-  layerCompleteness,
+  missingFullLayers,
   mergeAggregateDeclarationBodies,
 } = require('./shared/test-declaration');
 
@@ -165,47 +164,6 @@ function aggregateResultForCommit(result, commitSha, commitContentHash) {
   };
 }
 
-function requiredLintError(testResult, artifactRead, requireLintResult) {
-  if (!requireLintResult) return null;
-  if (!artifactRead || !artifactRead.ok) {
-    if (artifactRead && artifactRead.reason === 'missing') {
-      return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-    }
-    if (artifactRead && artifactRead.reason === 'invalid-json') {
-      return 'テスト成果物のJSONが壊れています。成果物を修正してから再実行してください (invalid-json)';
-    }
-    if (artifactRead && artifactRead.reason === 'invalid-artifact') {
-      return 'テスト成果物の型または構造が不正です。成果物を修正してから再実行してください (invalid-artifact)';
-    }
-    return `テスト成果物を読み取れません。run-tests.js を再実行してください (${artifactRead && artifactRead.reason ? artifactRead.reason : 'unreadable'})`;
-  }
-  if (!testResult || testResult.scope !== 'aggregate' || !testResult.lint) {
-    return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-  }
-  if (testResult.lint.reason === 'lint-result-missing') {
-    return 'lint結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (lint-result-missing)';
-  }
-  if (testResult.lint.status !== 'complete' && testResult.lint.status !== 'undefined') {
-    const reason = testResult.lint.reason || 'lint-result-unavailable';
-    return `lint結果を利用できません。run-tests.js を再実行してから申告してください (${reason})`;
-  }
-  return null;
-}
-
-function requiredTypecheckError(testResult, artifactRead, requireTypecheckResult) {
-  if (!requireTypecheckResult) return null;
-  if (!artifactRead || !artifactRead.ok || !testResult || testResult.scope !== 'aggregate' || !testResult.typecheck) {
-    return '型チェック結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (typecheck-result-missing)';
-  }
-  if (testResult.typecheck.status === 'missing') {
-    return '型チェック結果がない古いテスト成果物です。run-tests.js を再実行してから申告してください (typecheck-result-missing)';
-  }
-  if (testResult.typecheck.status === 'unavailable' && testResult.typecheck.reason === 'content-mismatch') {
-    return '型チェック結果が対象HEADと一致しません。run-tests.js を再実行してから申告してください (content-mismatch)';
-  }
-  return null;
-}
-
 function staticCheckLabel(result, kind) {
   if (!result || result.status === 'missing') return 'missing';
   if (result.status === 'undefined') return 'undefined';
@@ -215,35 +173,6 @@ function staticCheckLabel(result, kind) {
     return `${status}${Number.isSafeInteger(result.findingCount) ? ` (findings: ${result.findingCount})` : ''}`;
   }
   return `${result.outcome === 'pass' ? 'pass' : 'fail'}${Number.isSafeInteger(result.exitCode) ? ` (exit code: ${result.exitCode})` : ''}`;
-}
-
-/**
- * 既存のHEAD・内容指紋照合後の結果から、呼び出し元が要求した層が
- * completeなpass/failとして揃っているかを判定する。ここでは成果物の読み取りや
- * 指紋計算を行わず、aggregateResultForCommit() が unavailable へ変換した結果を使う。
- *
- * @param {object} testResult
- * @param {string[]} requiredLayers
- * @returns {string[]} 欠落・unavailableな層名
- */
-function missingRequiredLayers(testResult, requiredLayers) {
-  if (!Array.isArray(requiredLayers) || requiredLayers.length === 0) return [];
-  const names = [...new Set(requiredLayers.filter((name) => typeof name === 'string' && name.trim()))];
-  if (names.length === 0) return [];
-
-  if (testResult && testResult.scope === 'aggregate' && testResult.layers) {
-    return names.filter(name => aggregateLayerStatus(testResult.layers[name]) === 'unknown');
-  }
-
-  // 旧形式の単一成果物は層名を持たないため、full層が1つだけ要求される場合だけ
-  // その成果物を対応する層として扱う。複数層の要求はaggregateでなければ満たせない。
-  if (names.length === 1
-      && testResult
-      && testResult.scope === 'full'
-      && isKnownTestResult(testResult)) {
-    return [];
-  }
-  return names;
 }
 
 // ── コメント本文生成 ────────────────────────────────────────────────────────
@@ -437,7 +366,7 @@ function verifyMergedLayers(listFn, repo, prNum, commentId, writtenBody) {
 /**
  * PR にテスト結果コメントがあれば更新、なければ新規投稿する。
  *
- * @param {{pr:string, repo?:string, workspace?:string, worktree?:string, headSha?:string, requiredLayers?:string[]}} params
+ * @param {{pr:string, repo?:string, workspace?:string, worktree?:string, headSha?:string}} params
  * @param {object} [deps] テスト用の依存注入
  * @param {function} [deps.ghRepoViewFn]
  * @param {function} [deps.ghListCommentsFn]
@@ -455,9 +384,6 @@ function declareTestResult(params = {}, deps = {}) {
     workspace,
     worktree = process.cwd(),
     headSha,
-    requiredLayers = [],
-    requireLintResult = false,
-    requireTypecheckResult = false,
   } = params;
   const {
     ghRepoViewFn,
@@ -531,24 +457,6 @@ function declareTestResult(params = {}, deps = {}) {
   } else if (artifactRead && artifactRead.ok) {
     testResult = unknownTestResult('invalid-artifact');
   }
-
-  const lintError = requiredLintError(testResult, artifactRead, requireLintResult);
-  const typecheckError = requiredTypecheckError(testResult, artifactRead, requireTypecheckResult);
-  if (lintError && artifactRead && !artifactRead.ok
-      && ['invalid-json', 'invalid-artifact'].includes(artifactRead.reason)) {
-    return { ok: false, error: lintError };
-  }
-
-  const missingLayers = missingRequiredLayers(testResult, requiredLayers);
-  if (missingLayers.length > 0) {
-    return {
-      ok: false,
-      error: `必須テスト層の結果が揃っていません: ${missingLayers.join(', ')}`,
-    };
-  }
-
-  if (lintError) return { ok: false, error: lintError };
-  if (typecheckError) return { ok: false, error: typecheckError };
 
   // 2. リポジトリ特定
   const repoResult = resolveRepo({ repo, workspace }, { ghRepoViewFn });
@@ -624,23 +532,9 @@ function declareTestResult(params = {}, deps = {}) {
   return { ok: true, url, action: 'created', provenance: testResult.provenance, scope: testResult.scope };
 }
 
-/**
- * workspace のテスト層宣言から層名を返す。解決できなければ null。
- * @param {string|undefined} workspace
- * @returns {string[]|null}
- */
+/** 解決済みの source と layers を返す。workspace または設定が不正なら null。 */
 function defaultTestConfig(workspace) {
-  try {
-    const resolved = resolveWorkspace(workspace);
-    if (!resolved) return null;
-    const status = getTestLayerDeclarationStatus({ workspace: resolved });
-    if (status === 'invalid') return null;
-    const config = resolveTestConfig({ workspace: resolved });
-    if (!config || (status === 'declared') !== (config.source === 'declared')) return null;
-    return config;
-  } catch {
-    return null;
-  }
+  return resolveWorkspaceTestConfig(workspace);
 }
 
 function addFullRunNotice(body, config) {
@@ -654,10 +548,7 @@ function addFullRunNotice(body, config) {
     .map(([name]) => name);
   const declaration = extractTestDeclaration(body);
   const layers = declaration && declaration.layers ? declaration.layers : {};
-  const missing = fullNames.filter(name => {
-    const layer = layers[name];
-    return !layer || layer.scope !== 'full' || !layerCompleteness(layers, [name]).allLayersComplete;
-  });
+  const missing = missingFullLayers(layers, fullNames);
   return missing.length
     ? `${body}\n- 全件実行の記録なし: ${missing.join(', ')}。${reference}`
     : body;
@@ -694,9 +585,6 @@ module.exports = {
   buildCommentBody,
   staticCheckLabel,
   aggregateResultForCommit,
-  requiredLintError,
-  requiredTypecheckError,
-  missingRequiredLayers,
   declareTestResult,
   main,
 };
