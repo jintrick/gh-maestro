@@ -138,7 +138,7 @@ Description:
     HANG_DETECTEDを出力しorchestratorへ通知する。その後、通知した本人（同一PID+
     起動時刻）が復帰した場合のみHANG_RESUMEDを出力する。通知抑止にはworkers.jsonのPIDとworker起動時刻をカーソルキーとして使う。これは通知世代の補助情報であり、生死の判定は決定論的OS endpointを使う。
   居座り検知: ワーカーが自分の直近の起動以降に既に報告を投稿済みで、報告から10秒以上経過してもendpointがaliveの場合、STALE_REPORT_DETECTEDを出力しorchestratorへ通知する（ハング検知とは独立）。通知抑止はPIDとworker起動時刻をカーソルキーとして使う。
-  停止検知: workers.json に登録されたワーカーのendpointがdeadと判定された場合、STOP_DETECTEDを出力しorchestratorへ通知する。通知本文には hasReportedSinceStart による報告状況（報告済み/未投稿）が明記される。該当起動回の停止記録（worker-stopped）が cycle-metrics.jsonl に未記録であれば停止時刻を記録する。プロセスの停止・再起動・削除等の自動介入は行わない。
+  停止検知: workers.json に登録されたワーカーのendpointがdeadと判定された場合、STOP_DETECTEDを出力しorchestratorへ停止の事実を通知する。報告の有無と内容は NEW_MESSAGE の本文から判断する。該当起動回の停止記録（worker-stopped）が cycle-metrics.jsonl に未記録であれば停止時刻を記録する。プロセスの停止・再起動・削除等の自動介入は行わない。
   Review Manager停止検知: records/pr/<PR>/review/manager.running を既存の同一性確認で調べる。結果artifactも終了フックの異常終了通知も無い停止だけを通知し、既存cursorで同じプロセスへの重複通知を抑える。判定不能もPR付きで知らせ、Review Managerの停止・再起動・workers.json登録は行わない。
   orchestrator msg-poll の決定論的endpointと世代を確認し、monitor takeover中は新しいmsg-pollへの接続を待つ。
   一定時間以内に再接続できなければ、通常終了して自分のleaseを解放する。`;
@@ -1725,10 +1725,9 @@ function main(argsOverride, opts = {}) {
         // 発火条件は「プロセスが生存していない」という事実のみとし、報告の有無を発火条件に
         // 含めない（停止と報告のタイムラグによる取りこぼしを防ぐため）。
         //
-        // 報告状況は「報告済み／未投稿／判定不能（起動時刻なし・不正）」の3状態を区別して
-        // 通知本文に明記する。cursor.since 以降の新着コメントに加えて、生存中に観測・永続化した
-        // 報告（reportedPid+reportedStartTime）も参照することで、cursor.since が報告を
-        // 追い越した後に停止した場合でも正しく「報告済み」と判定する。
+        // 停止記録の異常終了判定には報告状況を使う。cursor.since 以降の新着コメントと、
+        // 生存中に観測・永続化した報告（reportedPid+reportedStartTime）を参照し、
+        // cursor.since が報告を追い越した後に停止しても正しく「報告済み」と判定する。
         //
         // entry.startTime が null/未記録の場合でも、entry.pid があれば通知する（判定不能として報告）。
         // 重複通知防止キーは pid と worker startTime の組で照合する（同じPIDでも起動記録が異なれば
@@ -1773,10 +1772,7 @@ function main(argsOverride, opts = {}) {
               writeErr(`worker-supervisor: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${e.message}`);
             }
 
-            const reportStatusText = reported === true
-              ? '報告済み'
-              : (reported === false ? '未投稿' : '判定不能（起動時刻なし・不正）');
-            const body = `⚠️ ワーカー "${workerName}" のプロセス（PID ${entry.pid}）が停止しています。報告状況: ${reportStatusText}。`;
+            const body = `⚠️ ワーカー "${workerName}" のプロセス（PID ${entry.pid}）が停止しています。`;
             let notified = false;
             try {
               const notifyResult = _notifyOrchestrator({ workspace, issue, body });
