@@ -3554,6 +3554,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
         `STOP_DETECTED が出力されること: ${r.lines.join('\n')}`);
@@ -3755,6 +3756,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
         `startTimeが無くてもSTOP_DETECTEDが出力されること: ${r.lines.join('\n')}`);
@@ -3792,6 +3794,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
+      r.runOnce();
       r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
