@@ -138,7 +138,7 @@ Description:
     HANG_DETECTEDを出力しorchestratorへ通知する。その後、通知した本人（同一PID+
     起動時刻）が復帰した場合のみHANG_RESUMEDを出力する。通知抑止にはworkers.jsonのPIDとworker起動時刻をカーソルキーとして使う。これは通知世代の補助情報であり、生死の判定は決定論的OS endpointを使う。
   居座り検知: ワーカーが自分の直近の起動以降に既に報告を投稿済みで、報告から10秒以上経過してもendpointがaliveの場合、STALE_REPORT_DETECTEDを出力しorchestratorへ通知する（ハング検知とは独立）。通知抑止はPIDとworker起動時刻をカーソルキーとして使う。
-  停止検知: workers.json に登録されたワーカーのendpointがdeadと判定された場合、STOP_DETECTEDを出力しorchestratorへ停止の事実を通知する。報告の有無と内容は NEW_MESSAGE の本文から判断する。該当起動回の停止記録（worker-stopped）が cycle-metrics.jsonl に未記録であれば停止時刻を記録する。プロセスの停止・再起動・削除等の自動介入は行わない。
+  停止検知: workers.json に登録されたワーカーのendpointがdeadと判定された場合、起動後のorchestrator宛て報告が確認できた停止では通知を省き、それ以外（未報告または判定不能）はSTOP_DETECTEDを出力してorchestratorへ停止の事実を通知する。該当起動回の停止記録（worker-stopped）が cycle-metrics.jsonl に未記録であれば停止時刻を記録する。プロセスの停止・再起動・削除等の自動介入は行わない。
   Review Manager停止検知: records/pr/<PR>/review/manager.running を既存の同一性確認で調べる。結果artifactも終了フックの異常終了通知も無い停止だけを通知し、既存cursorで同じプロセスへの重複通知を抑える。判定不能もPR付きで知らせ、Review Managerの停止・再起動・workers.json登録は行わない。
   orchestrator msg-poll の決定論的endpointと世代を確認し、monitor takeover中は新しいmsg-pollへの接続を待つ。
   一定時間以内に再接続できなければ、通常終了して自分のleaseを解放する。`;
@@ -1721,9 +1721,8 @@ function main(argsOverride, opts = {}) {
         cursor.staleReportPendingCreatedAt = null;
 
         // ── 停止したワーカーの検知（Issue #411） ─────────────────────────
-        // ワーカーのプロセスが生存していないことを検知した場合、orchestrator へ通知する。
-        // 発火条件は「プロセスが生存していない」という事実のみとし、報告の有無を発火条件に
-        // 含めない（停止と報告のタイムラグによる取りこぼしを防ぐため）。
+        // ワーカーのプロセスが生存していないことを検知し、報告済みなら通知を省く。
+        // 未報告・判定不能は通知して、報告なしで停止したワーカーを見落とさない。
         //
         // 停止記録の異常終了判定には報告状況を使う。cursor.since 以降の新着コメントと、
         // 生存中に観測・永続化した報告（reportedPid+reportedStartTime）を参照し、
@@ -1772,22 +1771,28 @@ function main(argsOverride, opts = {}) {
               writeErr(`worker-supervisor: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${e.message}`);
             }
 
-            const body = `⚠️ ワーカー "${workerName}" のプロセス（PID ${entry.pid}）が停止しています。`;
-            let notified = false;
-            try {
-              const notifyResult = _notifyOrchestrator({ workspace, issue, body });
-              notified = notifyResult.status === 0;
-              if (!notified) {
-                writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
-              }
-            } catch (e) {
-              writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${e.message}`);
-            }
-            if (notified) {
+            if (reported === true) {
               cursor.stoppedNotifiedPid = entry.pid;
               cursor.stoppedNotifiedStartTime = entry.startTime ?? null;
               cursor.stoppedNotifiedAt = stoppedAt;
-              writeOut(`STOP_DETECTED:${workerName}:${entry.pid}`);
+            } else {
+              const body = `⚠️ ワーカー "${workerName}" のプロセス（PID ${entry.pid}）が停止しています。`;
+              let notified = false;
+              try {
+                const notifyResult = _notifyOrchestrator({ workspace, issue, body });
+                notified = notifyResult.status === 0;
+                if (!notified) {
+                  writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
+                }
+              } catch (e) {
+                writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${e.message}`);
+              }
+              if (notified) {
+                cursor.stoppedNotifiedPid = entry.pid;
+                cursor.stoppedNotifiedStartTime = entry.startTime ?? null;
+                cursor.stoppedNotifiedAt = stoppedAt;
+                writeOut(`STOP_DETECTED:${workerName}:${entry.pid}`);
+              }
             }
           }
         }
