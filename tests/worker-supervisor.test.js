@@ -3436,7 +3436,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   }
 
 
-  test('停止ワーカー検知→通知: 報告済みの停止ワーカーを検知して通知する（報告状況: 報告済み）', () => {
+  test('停止ワーカー検知→通知: 報告済みの停止ワーカーを検知して通知する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => false);
@@ -3448,6 +3448,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
 
     withTempDir((dir) => {
+      recordCycleEvent(dir, 5, 'worker-started', {
+        workerName: 'issue-5-fix', role: 'coder', skill: 'gh-maestro-coder', agentId: 'agy',
+        pid: 456, startTime: START_TIME, at: START_TIME,
+      });
       setupWorkspace(dir, {
         workers: {
           'issue-5-fix': { pid: 456, startTime: START_TIME, agentId: 'agy', issue: 5 },
@@ -3462,8 +3466,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
         `STOP_DETECTED が出力されること: ${r.lines.join('\n')}`);
       assert.equal(notifyCalls.length, 1);
       assert.equal(notifyCalls[0].issue, '5');
-      assert.ok(notifyCalls[0].body.includes('報告状況: 報告済み'),
-        `通知本文に報告状況（報告済み）が含まれること: ${notifyCalls[0].body}`);
 
       const state = supervisor.readCursor(dir, 'issue-5-fix');
       assert.equal(state.stoppedNotifiedPid, 456);
@@ -3471,6 +3473,8 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       assert.ok(state.stoppedNotifiedAt);
       assert.equal(state.reportedPid, 456);
       assert.equal(state.reportedStartTime, START_TIME);
+      const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
+      assert.equal(stopped.abnormal, false);
     });
   });
 
@@ -3484,6 +3488,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
 
     withTempDir((dir) => {
+      recordCycleEvent(dir, 5, 'worker-started', {
+        workerName: 'issue-5-fix', role: 'coder', skill: 'gh-maestro-coder', agentId: 'agy',
+        pid: 456, startTime: START_TIME, at: START_TIME,
+      });
       setupWorkspace(dir, {
         workers: {
           'issue-5-fix': { pid: 456, startTime: START_TIME, agentId: 'agy', issue: 5 },
@@ -3516,12 +3524,12 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
         `STOP_DETECTED が出力されること: ${r2.lines.join('\n')}`);
       const stopNotify = notifyCalls.find(c => c.body.includes('停止しています'));
       assert.ok(stopNotify, '停止通知が送信されること');
-      assert.ok(stopNotify.body.includes('報告状況: 報告済み'),
-        `cursor.since 進行後でも報告済みと判定されること: ${stopNotify.body}`);
+      const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
+      assert.equal(stopped.abnormal, false);
     });
   });
 
-  test('停止ワーカー検知→通知: 未報告の停止ワーカーを検知して通知する（報告状況: 未投稿）', () => {
+  test('停止ワーカー検知→通知: 未報告の停止ワーカーを検知して通知する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
@@ -3533,6 +3541,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
 
     withTempDir((dir) => {
+      recordCycleEvent(dir, 5, 'worker-started', {
+        workerName: 'issue-5-fix', role: 'coder', skill: 'gh-maestro-coder', agentId: 'agy',
+        pid: 456, startTime: START_TIME, at: START_TIME,
+      });
       setupWorkspace(dir, {
         workers: {
           'issue-5-fix': { pid: 456, startTime: START_TIME, agentId: 'agy', issue: 5 },
@@ -3542,18 +3554,19 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
         `STOP_DETECTED が出力されること: ${r.lines.join('\n')}`);
       assert.equal(notifyCalls.length, 1);
       assert.equal(notifyCalls[0].issue, '5');
-      assert.ok(notifyCalls[0].body.includes('報告状況: 未投稿'),
-        `通知本文に報告状況（未投稿）が含まれること: ${notifyCalls[0].body}`);
 
       const state = supervisor.readCursor(dir, 'issue-5-fix');
       assert.equal(state.stoppedNotifiedPid, 456);
       assert.equal(state.stoppedNotifiedStartTime, START_TIME);
       assert.ok(state.stoppedNotifiedAt);
+      const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
+      assert.equal(stopped.abnormal, true);
     });
   });
 
@@ -3718,7 +3731,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
   });
 
-  test('起動時刻が無いエントリは判定不能として停止通知する（報告状況: 判定不能（起動時刻なし・不正））（指摘2）', () => {
+  test('起動時刻が無いエントリでも停止通知し、異常終了として記録する', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
@@ -3730,6 +3743,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
 
     withTempDir((dir) => {
+      recordCycleEvent(dir, 5, 'worker-started', {
+        workerName: 'issue-5-fix', role: 'coder', skill: 'gh-maestro-coder', agentId: 'agy',
+        pid: 456, startTime: START_TIME, at: START_TIME,
+      });
       setupWorkspace(dir, {
         workers: {
           'issue-5-fix': { pid: 456, startTime: null, agentId: 'agy', issue: 5 },
@@ -3739,20 +3756,21 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
         `startTimeが無くてもSTOP_DETECTEDが出力されること: ${r.lines.join('\n')}`);
       assert.equal(notifyCalls.length, 1);
-      assert.ok(notifyCalls[0].body.includes('報告状況: 判定不能（起動時刻なし・不正）'),
-        `通知本文に判定不能が含まれること: ${notifyCalls[0].body}`);
 
       const state = supervisor.readCursor(dir, 'issue-5-fix');
       assert.equal(state.stoppedNotifiedPid, 456);
       assert.equal(state.stoppedNotifiedStartTime, null);
+      const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
+      assert.equal(stopped.abnormal, true);
     });
   });
 
-  test('起動時刻が不正な文字列のエントリは判定不能として停止通知する（報告状況: 判定不能（起動時刻なし・不正））（Issue #413）', () => {
+  test('起動時刻が不正なエントリでも停止通知し、異常終了として記録する（Issue #413）', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
@@ -3764,6 +3782,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
     });
 
     withTempDir((dir) => {
+      recordCycleEvent(dir, 5, 'worker-started', {
+        workerName: 'issue-5-fix', role: 'coder', skill: 'gh-maestro-coder', agentId: 'agy',
+        pid: 456, startTime: START_TIME, at: START_TIME,
+      });
       setupWorkspace(dir, {
         workers: {
           'issue-5-fix': { pid: 456, startTime: 'invalid-date', agentId: 'agy', issue: 5 },
@@ -3773,16 +3795,17 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
       assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
         `startTimeが不正でもSTOP_DETECTEDが出力されること: ${r.lines.join('\n')}`);
       assert.equal(notifyCalls.length, 1);
-      assert.ok(notifyCalls[0].body.includes('報告状況: 判定不能（起動時刻なし・不正）'),
-        `通知本文に判定不能が含まれること: ${notifyCalls[0].body}`);
 
       const state = supervisor.readCursor(dir, 'issue-5-fix');
       assert.equal(state.stoppedNotifiedPid, 456);
       assert.equal(state.stoppedNotifiedStartTime, 'invalid-date');
+      const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
+      assert.equal(stopped.abnormal, true);
     });
   });
 

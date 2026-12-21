@@ -246,7 +246,7 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 | 自動代理送信マーカー | msg-send.jsの呼び忘れとして本文を通常どおり評価する。 | 該当工程 |
 | 報告後のプロセス残留 | `stop-worker.js`でプロセスだけを止め、成果を保持する。 | 横断手続き「ワーカーの停止と削除」 |
 | ハング通知・不審な長時間稼働 | worker-statusのJSONにある `running` と実ログ末尾を照合し、ハング時はmonitor-recovery.mdに従う。人間の判断が必要な場合だけ、対象作業と選択肢を示して尋ねる。 | 横断手続き「ワーカーの稼働監視」とmonitor-recovery.md |
-| workerプロセス停止検知 | 成果待ちでなければ何もしない。待っていた場合は30秒後に報告を再確認し、無ければ該当工程の復旧手順へ進む。 | 該当工程 |
+| workerプロセス停止検知 | 通知はプロセス停止の事実を伝える。報告の有無と内容は NEW_MESSAGE の本文を読んで判断する。成果待ちでなければ何もしない。待っていた場合は30秒後に報告を再確認し、無ければ該当工程の復旧手順へ進む。 | 該当工程 |
 | 新規起動workerが報告なしで終了 | logを読んで代理投稿せず、短いresumeで本人に報告させる。 | 該当工程 |
 | Inbox/PR monitor停止・通知欠落 | sessionとregistryを確認してmonitor-recovery.mdに従う。人間の対応が必要な場合だけ、停止している通知経路と必要な操作を示して尋ねる。plugin管理monitorを重複起動しない。 | monitor-recovery.md |
 | PR_MONITOR_TARGET_SET:<json> | Issue・generation・workspaceが正しいことを確認する。 | 工程4。次にPR_DETECTEDを待つ。 |
