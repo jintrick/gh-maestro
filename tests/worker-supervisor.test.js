@@ -3436,7 +3436,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   }
 
 
-  test('停止ワーカー検知→通知: 報告済みの停止ワーカーを検知して通知する', () => {
+  test('報告済みの停止ワーカーは通知せず停止記録と処理済み状態を残す', () => {
     supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => false);
@@ -3461,11 +3461,10 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
+      r.runOnce();
 
-      assert.ok(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
-        `STOP_DETECTED が出力されること: ${r.lines.join('\n')}`);
-      assert.equal(notifyCalls.length, 1);
-      assert.equal(notifyCalls[0].issue, '5');
+      assert.equal(r.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')), false);
+      assert.equal(notifyCalls.length, 0);
 
       const state = supervisor.readCursor(dir, 'issue-5-fix');
       assert.equal(state.stoppedNotifiedPid, 456);
@@ -3475,6 +3474,7 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       assert.equal(state.reportedStartTime, START_TIME);
       const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
       assert.equal(stopped.abnormal, false);
+      assert.equal(readCycleEvents(dir, 5).filter(event => event.event === 'worker-stopped').length, 1);
     });
   });
 
@@ -3520,10 +3520,8 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       r2.runOnce();
       r2.residentLease.release();
 
-      assert.ok(r2.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')),
-        `STOP_DETECTED が出力されること: ${r2.lines.join('\n')}`);
-      const stopNotify = notifyCalls.find(c => c.body.includes('停止しています'));
-      assert.ok(stopNotify, '停止通知が送信されること');
+      assert.equal(r2.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')), false);
+      assert.equal(notifyCalls.filter(c => c.body.includes('停止しています')).length, 0);
       const stopped = readCycleEvents(dir, 5).find(event => event.event === 'worker-stopped');
       assert.equal(stopped.abnormal, false);
     });
