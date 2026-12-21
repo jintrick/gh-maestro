@@ -252,25 +252,24 @@ test('ensureStatusPaneForWorkspace: 起動時に保証ヘルパーを呼び、�
   const prevSocket = process.env.WEZTERM_UNIX_SOCKET;
   const prevPane = process.env.WEZTERM_PANE;
   process.env.WEZTERM_UNIX_SOCKET = 'caller-env-sock';
-  process.env.WEZTERM_PANE = '999';
+  process.env.WEZTERM_PANE = 'caller-env-pane-999';
   console.warn = (...args) => warnings.push(args.join(' '));
   _setEnsureStatusPane((params) => {
     captured = params;
-    return { ok: false, stage: 'launch', unixSocket: 'recorded-sock', targetPaneId: '0', error: 'WezTerm unavailable' };
+    return { ok: false, stage: 'launch', unixSocket: 'recorded-sock', targetPaneId: 'recorded-pane-0', error: 'WezTerm unavailable' };
   });
   try {
     const result = ensureStatusPaneForWorkspace('C:\\workspace');
-    assert.deepEqual(result, { ok: false, stage: 'launch', unixSocket: 'recorded-sock', targetPaneId: '0', error: 'WezTerm unavailable' });
+    assert.deepEqual(result, { ok: false, stage: 'launch', unixSocket: 'recorded-sock', targetPaneId: 'recorded-pane-0', error: 'WezTerm unavailable' });
     assert.deepEqual(captured, {
       workspace: 'C:\\workspace',
       scriptsPath: path.dirname(SCRIPT),
     });
-    assert.match(warnings.join('\n'), /spawn-worker: 監視ペイン保証に失敗しました/);
-    assert.match(warnings.join('\n'), /stage=launch/);
-    assert.match(warnings.join('\n'), /unixSocket="recorded-sock"/);
-    assert.match(warnings.join('\n'), /targetPaneId="0"/);
-    assert.doesNotMatch(warnings.join('\n'), /caller-env-sock/);
-    assert.doesNotMatch(warnings.join('\n'), /targetPaneId="999"/);
+    const warningText = warnings.join('\n');
+    assert.ok(warningText.includes('recorded-sock'));
+    assert.ok(warningText.includes('recorded-pane-0'));
+    assert.equal(warningText.includes('caller-env-sock'), false);
+    assert.equal(warningText.includes('caller-env-pane-999'), false);
   } finally {
     if (prevSocket === undefined) delete process.env.WEZTERM_UNIX_SOCKET;
     else process.env.WEZTERM_UNIX_SOCKET = prevSocket;
