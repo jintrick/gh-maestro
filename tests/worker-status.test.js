@@ -1592,7 +1592,7 @@ test('main: pane は記録されたペインが既に死亡している場合、
     return { paneId: createdPaneId };
   });
 
-  const aliveSet = new Set(['301']);
+  const aliveSet = new Set(['301', STATUS_PANE_CONTEXT.targetPaneId]);
   workerStatus._setIsPaneAlive((id) => aliveSet.has(String(id)));
 
   try {

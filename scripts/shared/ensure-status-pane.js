@@ -72,22 +72,42 @@ function defaultReleaseLock(workspace) {
   );
 }
 
-function failure(stage, error) {
+function failure(stage, error, context = null) {
   const message = error instanceof Error ? error.message : String(error || 'unknown error');
-  return { ok: false, stage, error: message };
+  const result = { ok: false, stage, error: message };
+  if (context && typeof context === 'object') {
+    if (typeof context.unixSocket === 'string' && context.unixSocket !== '') {
+      Object.defineProperty(result, 'unixSocket', {
+        value: context.unixSocket,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (validPaneId(context.targetPaneId)) {
+      Object.defineProperty(result, 'targetPaneId', {
+        value: String(context.targetPaneId),
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+  return result;
 }
 
 /**
  * best-effort 呼び出し元が stderr へ残すための機械可読な失敗情報を整形する。
  *
- * @param {{ok?: boolean, stage?: string, error?: string}} result
- * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @param {{ok?: boolean, stage?: string, error?: string, unixSocket?: string, targetPaneId?: string}} result
  * @returns {string|null}
  */
-function formatEnsureStatusPaneFailure(result, env = process.env) {
+function formatEnsureStatusPaneFailure(result) {
   if (!result || result.ok !== false) return null;
-  const socket = env && env.WEZTERM_UNIX_SOCKET ? String(env.WEZTERM_UNIX_SOCKET) : '(unset)';
-  const targetPaneId = env && env.WEZTERM_PANE ? String(env.WEZTERM_PANE) : '(unset)';
+  const socket = typeof result.unixSocket === 'string' && result.unixSocket !== ''
+    ? result.unixSocket
+    : '(unset)';
+  const targetPaneId = validPaneId(result.targetPaneId)
+    ? String(result.targetPaneId)
+    : '(unset)';
   return `stage=${String(result.stage || 'unknown')} `
     + `unixSocket=${JSON.stringify(socket)} targetPaneId=${JSON.stringify(targetPaneId)} `
     + `error=${JSON.stringify(String(result.error || 'unknown error'))}`;
@@ -95,6 +115,29 @@ function formatEnsureStatusPaneFailure(result, env = process.env) {
 
 function validPaneId(paneId) {
   return paneId !== null && paneId !== undefined && String(paneId) !== '';
+}
+
+function resolveCurrentPaneTarget(getCurrentPaneTargetFn, failureContext = null) {
+  let currentTarget;
+  try {
+    currentTarget = getCurrentPaneTargetFn();
+  } catch (error) {
+    return { ok: false, failureResult: failure('target', error, failureContext) };
+  }
+  if (!currentTarget || !validPaneId(currentTarget.targetPaneId) ||
+      typeof currentTarget.unixSocket !== 'string' || currentTarget.unixSocket === '') {
+    return {
+      ok: false,
+      failureResult: failure('target', '現在のWezTerm接続先または基準pane-idを取得できません', failureContext),
+    };
+  }
+  return {
+    ok: true,
+    context: {
+      unixSocket: currentTarget.unixSocket,
+      targetPaneId: String(currentTarget.targetPaneId),
+    },
+  };
 }
 
 function killPaneSucceeded(result) {
@@ -135,7 +178,7 @@ function compensatePersistenceFailure({
   }
 
   if (killError === null && killPaneSucceeded(killResult)) {
-    return failure('save', saveError);
+    return failure('save', saveError, connection);
   }
 
   const cleanupError = describeCleanupFailure(killResult, killError);
@@ -143,7 +186,7 @@ function compensatePersistenceFailure({
     saveStatusPaneRecoveryFn(workspace, entry);
     // saveStatusPane の失敗は呼び出し元の契約どおり返す。補償終了に失敗した事実は
     // 回復記録により次回へ渡されるため、ここで別の起動成功扱いにはしない。
-    return failure('save', saveError);
+    return failure('save', saveError, connection);
   } catch (recoveryError) {
     const saveMessage = saveError instanceof Error ? saveError.message : String(saveError);
     const recoveryMessage = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
@@ -153,6 +196,7 @@ function compensatePersistenceFailure({
         `${saveMessage}（監視ペインの補償終了に失敗しました: ${cleanupError}; ` +
         `回復記録にも失敗しました: ${recoveryMessage}）`,
       ),
+      connection,
     );
   }
 }
@@ -225,28 +269,24 @@ function ensureStatusPane(params = {}, deps = {}) {
     if (existingPane && validPaneId(existingPane.paneId)) {
       if (!launchContext || !validPaneId(launchContext.targetPaneId) ||
           typeof launchContext.unixSocket !== 'string' || launchContext.unixSocket === '') {
-        return failure('lookup', '監視ペイン記録の接続先または基準pane-idを取得できません');
+        return failure('lookup', '監視ペイン記録の接続先または基準pane-idを取得できません', launchContext);
       }
       launchContext = {
         unixSocket: launchContext.unixSocket,
         targetPaneId: launchContext.targetPaneId,
       };
-      let alive;
+      let alive = false;
+      let rebound = false;
       try {
         alive = Boolean(isPaneAliveFn(existingPane.paneId, launchContext));
       } catch (error) {
         if (isStaleConnectionError(error)) {
-          try {
-            launchContext = getCurrentPaneTargetFn();
-          } catch (targetError) {
-            return failure('target', targetError);
-          }
-          if (!launchContext || !validPaneId(launchContext.targetPaneId) ||
-              typeof launchContext.unixSocket !== 'string' || launchContext.unixSocket === '') {
-            return failure('target', '現在のWezTerm接続先または基準pane-idを取得できません');
-          }
+          const resolved = resolveCurrentPaneTarget(getCurrentPaneTargetFn, launchContext);
+          if (!resolved.ok) return resolved.failureResult;
+          launchContext = resolved.context;
+          rebound = true;
         } else {
-          return failure('lookup', error);
+          return failure('lookup', error, launchContext);
         }
       }
       if (alive) {
@@ -269,27 +309,59 @@ function ensureStatusPane(params = {}, deps = {}) {
         try {
           killResult = killPaneFn(existingPane.paneId, launchContext);
         } catch (error) {
-          return failure('close', error);
+          return failure('close', error, launchContext);
         }
         if (!killPaneSucceeded(killResult)) {
-          return failure('close', new Error(describeCleanupFailure(killResult)));
+          return failure('close', new Error(describeCleanupFailure(killResult)), launchContext);
         }
         try {
           removeStatusPaneFn(workspace);
         } catch (error) {
-          return failure('close', error);
+          return failure('close', error, launchContext);
+        }
+      } else if (!rebound) {
+        let targetAlive = false;
+        if (String(launchContext.targetPaneId) !== String(existingPane.paneId)) {
+          try {
+            targetAlive = Boolean(isPaneAliveFn(launchContext.targetPaneId, launchContext));
+          } catch (error) {
+            if (isStaleConnectionError(error)) {
+              const resolved = resolveCurrentPaneTarget(getCurrentPaneTargetFn, launchContext);
+              if (!resolved.ok) return resolved.failureResult;
+              launchContext = resolved.context;
+              rebound = true;
+            } else {
+              return failure('lookup', error, launchContext);
+            }
+          }
+        }
+        if (!rebound && !targetAlive) {
+          const resolved = resolveCurrentPaneTarget(getCurrentPaneTargetFn, launchContext);
+          if (!resolved.ok) return resolved.failureResult;
+          const currentTarget = resolved.context;
+          if (String(currentTarget.unixSocket) !== String(launchContext.unixSocket)) {
+            return failure(
+              'target',
+              '現在のWezTerm接続先が記録された接続先と一致しないため、分割元ペインを再設定できません',
+              currentTarget,
+            );
+          }
+          let currentTargetAlive = false;
+          try {
+            currentTargetAlive = Boolean(isPaneAliveFn(currentTarget.targetPaneId, currentTarget));
+          } catch (targetError) {
+            return failure('target', targetError, currentTarget);
+          }
+          if (!currentTargetAlive) {
+            return failure('target', '呼び出し元の基準pane-idが接続先の一覧に存在しません', currentTarget);
+          }
+          launchContext = currentTarget;
         }
       }
     } else {
-      try {
-        launchContext = getCurrentPaneTargetFn();
-      } catch (error) {
-        return failure('target', error);
-      }
-      if (!launchContext || !validPaneId(launchContext.targetPaneId) ||
-          typeof launchContext.unixSocket !== 'string' || launchContext.unixSocket === '') {
-        return failure('target', '現在のWezTerm接続先または基準pane-idを取得できません');
-      }
+      const resolved = resolveCurrentPaneTarget(getCurrentPaneTargetFn);
+      if (!resolved.ok) return resolved.failureResult;
+      launchContext = resolved.context;
     }
 
     const watchArgs = [
@@ -314,11 +386,11 @@ function ensureStatusPane(params = {}, deps = {}) {
         connection: launchContext,
       });
     } catch (error) {
-      return failure('launch', error);
+      return failure('launch', error, launchContext);
     }
 
     if (!paneResult || !validPaneId(paneResult.paneId)) {
-      return failure('launch', 'split-pane の結果から pane-id を取得できませんでした');
+      return failure('launch', 'split-pane の結果から pane-id を取得できませんでした', launchContext);
     }
 
     const paneId = String(paneResult.paneId);

@@ -771,6 +771,7 @@ test('restartStatusPane: 既存ペインをclose-pane後に同じIssueでpane起
     const calls = [];
     const result = restartStatusPane(workspace, path.join(workspace, 'scripts'), {
       loadStatusPaneFn: () => registry,
+      isPaneAliveFn: () => true,
       spawnSyncFn: (command, args, options) => {
         calls.push({ command, args, options });
         const subcommand = args[1];
@@ -849,6 +850,7 @@ test('restartStatusPane: 旧paneIdのままの場合はfailedになりrestartRes
   try {
     const statusPane = restartStatusPane(workspace, workspace, {
       loadStatusPaneFn: () => ({ paneId: 'old-pane', ...STATUS_PANE_CONTEXT, issue: '471' }),
+      isPaneAliveFn: () => true,
       runStatusPaneCommandFn: ({ subcommand }) => {
         if (subcommand === 'pane') return { ok: true, status: 0, stdout: '', stderr: '' };
         return { ok: true, status: 0, stdout: '', stderr: '' };
@@ -869,6 +871,7 @@ test('restartStatusPane: 旧paneIdのままの場合はfailedになりrestartRes
       preCapturedEntries: [],
       restartStatusPane: true,
       loadStatusPaneFn: () => ({ paneId: 'old-pane', ...STATUS_PANE_CONTEXT, issue: '471' }),
+      isPaneAliveFn: () => true,
       runStatusPaneCommandFn: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
       statusPaneConfirmAttempts: 1,
       statusPaneWaitMs: 0,
@@ -889,6 +892,7 @@ test('restartStatusPane: 新paneIdを確認できない場合はfailedを返す'
         loadCount += 1;
         return loadCount === 1 ? { paneId: 'old-pane', issue: '471' } : null;
       },
+      isPaneAliveFn: () => true,
       runStatusPaneCommandFn: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
       statusPaneConfirmAttempts: 1,
       statusPaneWaitMs: 0,
@@ -911,11 +915,67 @@ test('restartStatusPane: WezTermの終了失敗はunavailableとして返し、i
   try {
     const result = restartStatusPane(workspace, workspace, {
       loadStatusPaneFn: () => ({ paneId: 'old-pane', ...STATUS_PANE_CONTEXT, issue: '471' }),
+      isPaneAliveFn: () => true,
       runStatusPaneCommandFn: () => ({ ok: false, status: 1, stderr: 'wezterm unavailable' }),
     });
     assert.equal(result.status, 'unavailable');
     assert.deepEqual(result.oldPaneIds, ['old-pane']);
     assert.match(result.reason, /wezterm unavailable/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('restartStatusPane: 接続先が生存し監視ペインが既に不在のときはclose-paneを呼ばずpaneで再作成する', () => {
+  const workspace = makeWorkspace();
+  try {
+    let registry = { paneId: 'old-pane', ...STATUS_PANE_CONTEXT, issue: '471' };
+    const calls = [];
+    const result = restartStatusPane(workspace, path.join(workspace, 'scripts'), {
+      loadStatusPaneFn: () => registry,
+      isPaneAliveFn: () => false,
+      runStatusPaneCommandFn: (params) => {
+        calls.push(params);
+        assert.equal(params.subcommand, 'pane');
+        assert.equal(params.statusPaneContext, null);
+        registry = { paneId: 'new-pane', ...STATUS_PANE_CONTEXT, issue: params.issue };
+        return { ok: true, status: 0, stdout: '', stderr: '' };
+      },
+      statusPaneConfirmAttempts: 1,
+      statusPaneWaitMs: 0,
+    });
+
+    assert.deepEqual(result, {
+      status: 'replaced',
+      oldPaneIds: ['old-pane'],
+      newPaneIds: ['new-pane'],
+      verified: true,
+    });
+    assert.equal(calls.length, 1);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('restartStatusPane: 監視ペインの生存照会が非staleエラーで失敗したときはunavailableで停止する', () => {
+  const workspace = makeWorkspace();
+  try {
+    let commandCalled = false;
+    const result = restartStatusPane(workspace, path.join(workspace, 'scripts'), {
+      loadStatusPaneFn: () => ({ paneId: 'old-pane', ...STATUS_PANE_CONTEXT, issue: '471' }),
+      isPaneAliveFn: () => {
+        throw new Error('list failed');
+      },
+      runStatusPaneCommandFn: () => {
+        commandCalled = true;
+        return { ok: true, status: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    assert.equal(result.status, 'unavailable');
+    assert.deepEqual(result.oldPaneIds, ['old-pane']);
+    assert.match(result.reason, /list failed/);
+    assert.equal(commandCalled, false);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
