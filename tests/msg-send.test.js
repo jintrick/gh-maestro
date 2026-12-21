@@ -340,19 +340,35 @@ test('コメント投稿成功時は送信先を問わず監視ペイン保証�
       // 先行する orchestrator 経路の診断を混ぜず、worker 経路だけのログを検証する。
       warnings.length = 0;
       ensureStatusPaneCalls.length = 0;
-      const workerSend = msgSend.main(
-        ['--stdin', '--workspace', workspace],
-        { GH_MAESTRO_WORKER: 'issue-1-worker' },
-        stdinIO('報告'),
-      );
-      assert.equal(workerSend.code, 0);
-      assert.equal(ensureStatusPaneCalls.length, 1);
-      assert.equal(ensureStatusPaneCalls[0].workspace, workspace);
-      assert.equal(ensureStatusPaneCalls[0].issue, '1');
-      assert.match(warnings.join('\n'), /msg-send: 監視ペイン保証に失敗しました/);
-      assert.match(warnings.join('\n'), /stage=launch/);
-      assert.match(warnings.join('\n'), /unixSocket=/);
-      assert.match(warnings.join('\n'), /targetPaneId=/);
+      const prevSocket = process.env.WEZTERM_UNIX_SOCKET;
+      const prevPane = process.env.WEZTERM_PANE;
+      process.env.WEZTERM_UNIX_SOCKET = 'caller-env-sock';
+      process.env.WEZTERM_PANE = 'caller-env-pane-999';
+      msgSend._setEnsureStatusPane((params) => {
+        ensureStatusPaneCalls.push(params);
+        return { ok: false, stage: 'launch', unixSocket: 'recorded-sock', targetPaneId: 'recorded-pane-0', error: 'WezTerm unavailable in unit test' };
+      });
+      try {
+        const workerSend = msgSend.main(
+          ['--stdin', '--workspace', workspace],
+          { GH_MAESTRO_WORKER: 'issue-1-worker' },
+          stdinIO('報告'),
+        );
+        assert.equal(workerSend.code, 0);
+        assert.equal(ensureStatusPaneCalls.length, 1);
+        assert.equal(ensureStatusPaneCalls[0].workspace, workspace);
+        assert.equal(ensureStatusPaneCalls[0].issue, '1');
+        const warningText = warnings.join('\n');
+        assert.ok(warningText.includes('recorded-sock'));
+        assert.ok(warningText.includes('recorded-pane-0'));
+        assert.equal(warningText.includes('caller-env-sock'), false);
+        assert.equal(warningText.includes('caller-env-pane-999'), false);
+      } finally {
+        if (prevSocket === undefined) delete process.env.WEZTERM_UNIX_SOCKET;
+        else process.env.WEZTERM_UNIX_SOCKET = prevSocket;
+        if (prevPane === undefined) delete process.env.WEZTERM_PANE;
+        else process.env.WEZTERM_PANE = prevPane;
+      }
     } finally {
       console.warn = originalWarn;
     }

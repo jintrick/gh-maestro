@@ -137,7 +137,7 @@ test('ensureStatusPane: 既存記録の接続先と基準ペインを使い、�
     getCurrentPaneTargetFn: () => ({ ...CURRENT }),
     isPaneAliveFn: (paneId, connection) => {
       observedConnection = connection;
-      return false;
+      return String(paneId) === RECORDED.targetPaneId;
     },
     launchInSplitPaneFn: (params) => {
       launchParams = params;
@@ -301,7 +301,7 @@ test('ensureStatusPane: 死亡した記録済みペインは新規起動して�
   let savedPaneId = null;
   const { deps } = injectedDeps({
     loadStatusPaneFn: () => paneEntry('old'),
-    isPaneAliveFn: () => false,
+    isPaneAliveFn: (paneId) => String(paneId) === PANE_CONTEXT.targetPaneId,
     launchInSplitPaneFn: () => {
       launchCalls++;
       return { paneId: 'new' };
@@ -938,4 +938,173 @@ test('ensureStatusPane: 既存 process-lifecycle のstartup lockを専用キー�
     assert.equal(launched, true);
     assert.equal(fs.existsSync(lockPath), false, '完了時にstartup lockを解放する');
   });
+});
+
+test('ensureStatusPane: 記録のpaneIdとtargetPaneIdが両方不在のとき同一接続先の呼び出し元ペインへrebindしwezterm cli split-paneのargvを組み立てる', () => {
+  withTempWorkspace((workspace) => {
+    const scriptsPath = path.join(__dirname, '..', 'scripts');
+    const liveSocket = path.join(workspace, 'live-socket');
+    fs.writeFileSync(liveSocket, 'placeholder', 'utf8');
+    statusPaneRegistry.saveStatusPane(workspace, {
+      paneId: '9',
+      unixSocket: liveSocket,
+      targetPaneId: '0',
+      launchedAt: '2026-12-08T00:00:00.000Z',
+    });
+
+    const listStdout = JSON.stringify([{ pane_id: 7 }]);
+    let capturedSplit = null;
+    paneLaunch._setWeztermListPanes(paneLaunch._createWeztermPort('list-panes', (_args, options) => {
+      assert.equal(options?.env?.WEZTERM_UNIX_SOCKET, liveSocket);
+      return { status: 0, stdout: listStdout, stderr: '' };
+    }));
+    paneLaunch._setWeztermSplitPane(paneLaunch._createWeztermPort('split-pane', (args, options) => {
+      capturedSplit = { args, options };
+      return { status: 0, stdout: '12\n', stderr: '' };
+    }));
+
+    try {
+      const result = ensureStatusPane({ workspace, scriptsPath }, {
+        getCurrentPaneTargetFn: () => ({ unixSocket: liveSocket, targetPaneId: '7' }),
+        nowFn: () => 1760000000000,
+      });
+
+      assert.deepEqual(result, { ok: true, paneId: '12', reused: false });
+      assert.ok(capturedSplit, 'split-pane が呼ばれること');
+      assert.ok(capturedSplit.args.includes('split-pane'));
+      const paneIdFlagIndex = capturedSplit.args.indexOf('--pane-id');
+      assert.notEqual(paneIdFlagIndex, -1);
+      assert.equal(capturedSplit.args[paneIdFlagIndex + 1], '7');
+      assert.equal(capturedSplit.options?.env?.WEZTERM_UNIX_SOCKET, liveSocket);
+      assert.deepEqual(statusPaneRegistry.loadStatusPane(workspace), {
+        paneId: '12',
+        unixSocket: liveSocket,
+        targetPaneId: '7',
+        launchedAt: '2025-10-09T08:53:20.000Z',
+      });
+    } finally {
+      paneLaunch._setWeztermListPanes(null);
+      paneLaunch._setWeztermSplitPane(null);
+    }
+  });
+});
+
+test('ensureStatusPane: 記録のpaneIdが不在でもtargetPaneIdが生存していれば呼び出し元と異なっても記録のtargetPaneIdでwezterm cli split-paneのargvを組み立てる', () => {
+  withTempWorkspace((workspace) => {
+    const scriptsPath = path.join(__dirname, '..', 'scripts');
+    const liveSocket = path.join(workspace, 'live-socket');
+    fs.writeFileSync(liveSocket, 'placeholder', 'utf8');
+    statusPaneRegistry.saveStatusPane(workspace, {
+      paneId: '9',
+      unixSocket: liveSocket,
+      targetPaneId: '0',
+      launchedAt: '2026-12-08T00:00:00.000Z',
+    });
+
+    const listStdout = JSON.stringify([{ pane_id: 0 }, { pane_id: 7 }]);
+    let capturedSplit = null;
+    paneLaunch._setWeztermListPanes(paneLaunch._createWeztermPort('list-panes', (_args, options) => {
+      assert.equal(options?.env?.WEZTERM_UNIX_SOCKET, liveSocket);
+      return { status: 0, stdout: listStdout, stderr: '' };
+    }));
+    paneLaunch._setWeztermSplitPane(paneLaunch._createWeztermPort('split-pane', (args, options) => {
+      capturedSplit = { args, options };
+      return { status: 0, stdout: '15\n', stderr: '' };
+    }));
+
+    try {
+      const result = ensureStatusPane({ workspace, scriptsPath }, {
+        getCurrentPaneTargetFn: () => ({ unixSocket: liveSocket, targetPaneId: '7' }),
+        nowFn: () => 1760000000000,
+      });
+
+      assert.deepEqual(result, { ok: true, paneId: '15', reused: false });
+      assert.ok(capturedSplit, 'split-pane が呼ばれること');
+      assert.ok(capturedSplit.args.includes('split-pane'));
+      const paneIdFlagIndex = capturedSplit.args.indexOf('--pane-id');
+      assert.notEqual(paneIdFlagIndex, -1);
+      assert.equal(capturedSplit.args[paneIdFlagIndex + 1], '0');
+      assert.equal(capturedSplit.options?.env?.WEZTERM_UNIX_SOCKET, liveSocket);
+      assert.deepEqual(statusPaneRegistry.loadStatusPane(workspace), {
+        paneId: '15',
+        unixSocket: liveSocket,
+        targetPaneId: '0',
+        launchedAt: '2025-10-09T08:53:20.000Z',
+      });
+    } finally {
+      paneLaunch._setWeztermListPanes(null);
+      paneLaunch._setWeztermSplitPane(null);
+    }
+  });
+});
+
+test('ensureStatusPane: targetPaneId不在時に呼び出し元の接続先が異なるかペイン不在ならfail-closedで停止する', () => {
+  const { calls: diffSocketCalls, deps: diffSocketDeps } = injectedDeps({
+    loadStatusPaneFn: () => ({ paneId: '9', unixSocket: 'sock-recorded', targetPaneId: '0' }),
+    isPaneAliveFn: () => false,
+    getCurrentPaneTargetFn: () => ({ unixSocket: 'sock-other', targetPaneId: '7' }),
+  });
+  const diffSocketResult = ensureStatusPane(baseParams(), diffSocketDeps);
+  assert.equal(diffSocketResult.ok, false);
+  assert.equal(diffSocketResult.stage, 'target');
+  assert.equal(diffSocketCalls.launch, 0);
+  assert.equal(diffSocketCalls.save, 0);
+  assert.equal(diffSocketCalls.release, 1);
+
+  const { calls: deadCallerCalls, deps: deadCallerDeps } = injectedDeps({
+    loadStatusPaneFn: () => ({ paneId: '9', unixSocket: 'sock-recorded', targetPaneId: '0' }),
+    isPaneAliveFn: () => false,
+    getCurrentPaneTargetFn: () => ({ unixSocket: 'sock-recorded', targetPaneId: '7' }),
+  });
+  const deadCallerResult = ensureStatusPane(baseParams(), deadCallerDeps);
+  assert.equal(deadCallerResult.ok, false);
+  assert.equal(deadCallerResult.stage, 'target');
+  assert.equal(deadCallerCalls.launch, 0);
+  assert.equal(deadCallerCalls.save, 0);
+  assert.equal(deadCallerCalls.release, 1);
+
+  const { calls: lookupErrCalls, deps: lookupErrDeps } = injectedDeps({
+    loadStatusPaneFn: () => ({ paneId: '9', unixSocket: 'sock-recorded', targetPaneId: '0' }),
+    isPaneAliveFn: (paneId) => {
+      if (String(paneId) === '9') return false;
+      throw new Error('list timeout');
+    },
+    getCurrentPaneTargetFn: () => ({ unixSocket: 'sock-recorded', targetPaneId: '7' }),
+  });
+  const lookupErrResult = ensureStatusPane(baseParams(), lookupErrDeps);
+  assert.equal(lookupErrResult.ok, false);
+  assert.equal(lookupErrResult.stage, 'lookup');
+  assert.match(lookupErrResult.error, /list timeout/);
+  assert.equal(lookupErrCalls.launch, 0);
+  assert.equal(lookupErrCalls.save, 0);
+  assert.equal(lookupErrCalls.release, 1);
+});
+
+test('formatEnsureStatusPaneFailure: 環境変数ではなく実際に使った接続先と分割元ペインを出力する', () => {
+  const prevSocket = process.env.WEZTERM_UNIX_SOCKET;
+  const prevPane = process.env.WEZTERM_PANE;
+  process.env.WEZTERM_UNIX_SOCKET = 'env-socket-99';
+  process.env.WEZTERM_PANE = 'env-pane-99';
+  try {
+    const { deps } = injectedDeps({
+      loadStatusPaneFn: () => ({ paneId: '9', unixSocket: 'recorded-socket-1', targetPaneId: 'recorded-pane-0' }),
+      isPaneAliveFn: (paneId) => String(paneId) === 'recorded-pane-0',
+      launchInSplitPaneFn: () => {
+        throw new Error('pane_id 0 invalid');
+      },
+    });
+
+    const result = ensureStatusPane(baseParams(), deps);
+    const formatted = ensureStatusPaneLib.formatEnsureStatusPaneFailure(result);
+
+    assert.ok(formatted.includes('recorded-socket-1'));
+    assert.ok(formatted.includes('recorded-pane-0'));
+    assert.equal(formatted.includes('env-socket-99'), false);
+    assert.equal(formatted.includes('env-pane-99'), false);
+  } finally {
+    if (prevSocket === undefined) delete process.env.WEZTERM_UNIX_SOCKET;
+    else process.env.WEZTERM_UNIX_SOCKET = prevSocket;
+    if (prevPane === undefined) delete process.env.WEZTERM_PANE;
+    else process.env.WEZTERM_PANE = prevPane;
+  }
 });

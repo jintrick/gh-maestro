@@ -39,6 +39,8 @@ const {
 const {
   WEZTERM_PANE_ENV,
   WEZTERM_UNIX_SOCKET_ENV,
+  WEZTERM_CONNECTION_GONE_CODE,
+  isPaneAlive,
   isWeztermConnectionGone,
 } = require('./pane-launch');
 
@@ -493,6 +495,7 @@ function statusPaneId(entry) {
  */
 function restartStatusPane(workspace, scriptsPath, opts = {}) {
   const loadStatusPaneFn = opts.loadStatusPaneFn || loadStatusPane;
+  const isPaneAliveFn = opts.isPaneAliveFn || ((paneId, connection) => isPaneAlive(paneId, () => {}, connection));
   const runCommand = opts.runStatusPaneCommandFn || ((params) => defaultRunStatusPaneCommand({
     ...params,
     spawnSyncFn: opts.spawnSyncFn,
@@ -506,8 +509,24 @@ function restartStatusPane(workspace, scriptsPath, opts = {}) {
   if (!existing || !existing.paneId) return { status: 'not-running' };
 
   const oldPaneId = statusPaneId(existing);
-  const staleConnection = isWeztermConnectionGone(existing);
+  let staleConnection = isWeztermConnectionGone(existing);
+  let paneAlive = false;
   if (!staleConnection) {
+    try {
+      paneAlive = Boolean(isPaneAliveFn(oldPaneId, { unixSocket: existing.unixSocket }));
+    } catch (error) {
+      if (error && error.code === WEZTERM_CONNECTION_GONE_CODE) {
+        staleConnection = true;
+      } else {
+        return {
+          status: 'unavailable',
+          oldPaneIds: oldPaneId ? [oldPaneId] : [],
+          reason: `監視ペインの生存確認に失敗しました: ${error.message}`,
+        };
+      }
+    }
+  }
+  if (!staleConnection && paneAlive) {
     let closed;
     try {
       closed = runCommand({
@@ -539,9 +558,10 @@ function restartStatusPane(workspace, scriptsPath, opts = {}) {
       subcommand: 'pane',
       workspace,
       issue: existing.issue,
-      // stale socket の場合は旧接続先を子プロセスへ渡さず、呼び出し元の現在環境を
-      // 継承する。worker-status の共有存在保証が stale と判定して現在値へ rebind する。
-      statusPaneContext: staleConnection ? null : existing,
+      // stale socket や監視ペイン不在の場合は旧接続先を子プロセスへ渡さず、呼び出し元の
+      // 現在環境を継承する。worker-status の共有存在保証が targetPaneId の生存を確認し、
+      // 必要なら現在値へ rebind する。
+      statusPaneContext: (staleConnection || !paneAlive) ? null : existing,
     });
   } catch (error) {
     return {
@@ -781,6 +801,7 @@ function restartResidents(workspace, opts = {}) {
   if (opts.restartStatusPane) {
     result.statusPane = restartStatusPane(workspace, opts.scriptsPath, {
       loadStatusPaneFn: opts.loadStatusPaneFn,
+      isPaneAliveFn: opts.isPaneAliveFn,
       runStatusPaneCommandFn: opts.runStatusPaneCommandFn,
       spawnSyncFn: opts.spawnStatusPaneSyncFn,
       statusPaneConfirmAttempts: opts.statusPaneConfirmAttempts,

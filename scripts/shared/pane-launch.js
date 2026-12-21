@@ -114,6 +114,22 @@ function createWeztermCommandPort(operation, expectedCalls) {
   });
 }
 
+function createWeztermPort(operation, handler) {
+  if (typeof operation !== 'string' || operation.length === 0) {
+    throw new TypeError('WezTerm command port の operation は必須です');
+  }
+  if (typeof handler !== 'function') {
+    throw new TypeError(`WezTerm ${operation} port の handler は関数で指定してください`);
+  }
+  return Object.freeze({
+    [WEZTERM_COMMAND_PORT_BRAND]: true,
+    invoke(args, options = {}) {
+      return handler(args, options);
+    },
+    assertComplete() {},
+  });
+}
+
 function isWeztermCommandPort(port) {
   return Boolean(
     port
@@ -418,6 +434,7 @@ module.exports = {
   WEZTERM_PANE_ENV,
   WEZTERM_UNIX_SOCKET_ENV,
   _createWeztermCommandPort: createWeztermCommandPort,
+  _createWeztermPort: createWeztermPort,
   _setWeztermSpawnWindow: (port) => {
     _weztermSpawnWindow = setWeztermCommandPort('_setWeztermSpawnWindow', port, defaultWeztermSpawnWindow);
   },
