@@ -3802,6 +3802,10 @@ describe('Cursor type safety', () => {
     'seenIds の型が違う': JSON.stringify({ seenIds: 'x' }),
     'reportedPid の型が違う': JSON.stringify({ reportedPid: 'x' }),
     'inFlightDelivery の形式が違う': JSON.stringify({ inFlightDelivery: { commentId: 1 } }),
+    'pending のキーがコメントIDでない': JSON.stringify({ pendingDeliveries: { abc: { retries: 1 } } }),
+    'pending の retries が無い': JSON.stringify({ pendingDeliveries: { 3: { lastBody: 'x' } } }),
+    'pending の本文が文字列でない': JSON.stringify({ pendingDeliveries: { 3: { retries: 1, lastBody: {} } } }),
+    'pending の再試行時刻が文字列でない': JSON.stringify({ pendingDeliveries: { 3: { retries: 1, lastAttempt: 1 } } }),
   };
   for (const [kind, content] of Object.entries(broken)) {
     test(`${kind} の cursor は読み込みに失敗する`, () => {
@@ -3874,6 +3878,23 @@ describe('中断された配送の回復', () => {
     });
   });
 
+  test('起動を記録したエージェントが動いていなければ、ワーカーの停止を通知する', () => {
+    supervisor._setGhApiComments(mockGhApiComments([comment]));
+    const notices = [];
+    supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+    withTempDir((dir) => {
+      createReceipt(setupInterrupted(dir), {
+        state: 'launched', pid: 4321, resourceKey: 'a'.repeat(64), instanceId: INSTANCE,
+      });
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+
+      assert.ok(r.lines.includes(`STOP_DETECTED:${NAME}:4321`), r.lines.join('\n'));
+      assert.equal(notices.filter((body) => body.includes(NAME)).length, 1);
+    });
+  });
+
   test('起動記録が無ければ、遅れて来る shim を止めたうえで一度だけ配送し直す', () => {
     supervisor._setGhApiComments(mockGhApiComments([comment]));
     withTempDir((dir) => {
@@ -3921,6 +3942,72 @@ describe('配送を見送る条件', () => {
       assert.deepEqual(r.lines.filter((l) => l.startsWith('DELIVERED:')), ['DELIVERED:issue-5-fix:101']);
       assert.equal(notices.filter((body) => body.includes('issue-5-broken')).length, 1);
       assert.equal(fs.readFileSync(supervisor.cursorPath(dir, 'issue-5-broken'), 'utf8'), '{broken');
+    });
+  });
+
+  // 起動記録を壊して、起動したかどうかを判定できない状態を作る。
+  const undetermined = {
+    '中継が失敗した': { relayFails: true },
+    '起動直後の生存を確認できない': { relayFails: false },
+    '保持していた指示の再試行で中継が失敗した': {
+      relayFails: true,
+      cursor: { pendingDeliveries: { 101: { retries: 1, lastBody: '> retry' } } },
+    },
+  };
+  for (const [kind, { relayFails, cursor }] of Object.entries(undetermined)) {
+    test(`起動を判定できない場合（${kind}）は予定を残し、再試行せず一度だけ通知する`, () => {
+      supervisor._setGhApiComments(mockGhApiComments([toBoth[1]]));
+      const notices = [];
+      supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+      supervisor._setParentLiveness({ ...testLiveness, observe: () => 'dead' });
+      let launches = 0;
+      let receiptPath = null;
+      setWorkerSpawn((cmd, shimArgs) => {
+        launches += 1;
+        receiptPath = shimArgs[shimArgs.length - 1];
+        fs.mkdirSync(path.dirname(receiptPath), { recursive: true });
+        fs.writeFileSync(receiptPath, '{broken', 'utf8');
+        if (relayFails) throw new Error('relay timeout');
+        return { pid: RESUMED_PID };
+      });
+      withTempDir((dir) => {
+        setupWorkspace(dir, {
+          workers: { 'issue-5-fix': workers['issue-5-fix'] },
+          cursors: cursor ? { 'issue-5-fix': cursor } : {},
+        });
+
+        const r = runMain(['--workspace', dir]);
+        r.runOnce();
+        r.runOnce();
+
+        assert.equal(launches, 1);
+        const saved = supervisor.readCursor(dir, 'issue-5-fix');
+        assert.equal(saved.inFlightDelivery.commentId, 101);
+        assert.deepEqual(saved.deliveredIds, []);
+        assert.deepEqual(saved.pendingDeliveries, cursor ? cursor.pendingDeliveries : {});
+        assert.equal(notices.filter((body) => body.includes(receiptPath)).length, 1);
+      });
+    });
+  }
+
+  test('起動記録があり生存が不明な場合は、起動済みとして再試行しない', () => {
+    supervisor._setGhApiComments(mockGhApiComments([toBoth[1]]));
+    supervisor._setParentLiveness({ ...testLiveness, observe: () => 'unknown' });
+    let launches = 0;
+    setWorkerSpawn((cmd, shimArgs) => {
+      launches += 1;
+      createReceipt(shimArgs[shimArgs.length - 1], {
+        state: 'launched', pid: RESUMED_PID, resourceKey: 'a'.repeat(64), instanceId: 'unknown-liveness',
+      });
+      return { pid: RESUMED_PID };
+    });
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers: { 'issue-5-fix': workers['issue-5-fix'] } });
+
+      runMain(['--workspace', dir]).runOnce();
+
+      assert.equal(launches, 1);
+      assert.deepEqual(supervisor.readCursor(dir, 'issue-5-fix').deliveredIds, [101]);
     });
   });
 

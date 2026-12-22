@@ -57,7 +57,10 @@ test('中継を挟んで起動したワーカーは、受信監視のプロセ�
   const env = { ...cleanSpawnEnv(), GH_MAESTRO_RUNTIME_DIR: path.join(dir, 'runtime') };
   delete env.NODE_TEST_CONTEXT;
   delete env[require('../../scripts/shared/child-process').REAL_SPAWN_DISABLED_ENV];
-  const monitor = spawn(process.execPath, ['-e', monitorSource], { env, stdio: 'ignore', windowsHide: true });
+  // Unix の killProcessTree はプロセスグループ単位なので、テスト自身と別のグループにする。
+  const monitor = spawn(process.execPath, ['-e', monitorSource], {
+    env, stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32',
+  });
   let workerPid = null;
   try {
     await waitFor(() => fs.existsSync(pidPath) && fs.existsSync(logPath)
@@ -70,9 +73,15 @@ test('中継を挟んで起動したワーカーは、受信監視のプロセ�
 
     assert.equal(isAlive(workerPid), true);
   } finally {
-    if (isAlive(monitor.pid)) killProcessTree(monitor.pid);
-    if (workerPid && isAlive(workerPid)) killProcessTree(workerPid);
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      if (isAlive(monitor.pid)) killProcessTree(monitor.pid);
+    } finally {
+      try {
+        if (workerPid && isAlive(workerPid)) killProcessTree(workerPid);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
   }
 });
 

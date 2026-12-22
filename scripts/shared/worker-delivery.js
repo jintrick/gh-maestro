@@ -171,12 +171,24 @@ const isObject = (value) => Boolean(value) && typeof value === 'object' && !Arra
 const isPid = (value) => Number.isSafeInteger(value) && value > 0;
 const isString = (value) => typeof value === 'string';
 
+// pending の1件を検証する。キーはコメントID。本文（lastBody）は古い記録には無く、無くてよい。
+function checkPendingDelivery([commentId, entry]) {
+  const invalid = (reason) => new Error(`pendingDeliveries のキー "${commentId}": ${reason}`);
+  if (!/^[1-9]\d*$/.test(commentId) || !Number.isSafeInteger(Number(commentId))) throw invalid('コメントIDではありません');
+  if (!isObject(entry)) throw invalid('値がオブジェクトではありません');
+  if (!Number.isSafeInteger(entry.retries) || entry.retries < 0) throw invalid('retries が0以上の整数ではありません');
+  for (const field of ['lastAttempt', 'lastError', 'lastMethod', 'lastFrom', 'lastBody']) {
+    if (entry[field] !== undefined && entry[field] !== null && !isString(entry[field])) throw invalid(`${field} が文字列ではありません`);
+  }
+  return true;
+}
+
 // cursor.json の項目ごとの型。項目が無い（または null の）場合は既定値を使う。
 const CURSOR_FIELDS = Object.freeze({
   since: isString,
   seenIds: isStringArrayOfIds,
   deliveredIds: isStringArrayOfIds,
-  pendingDeliveries: (value) => isObject(value) && Object.values(value).every(isObject),
+  pendingDeliveries: (value) => isObject(value) && Object.entries(value).every(checkPendingDelivery),
   hangNotifiedPid: isPid,
   hangNotifiedStartTime: isString,
   hangNotifiedAt: isString,
@@ -529,7 +541,8 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   } catch (e) {
     // 中継の失敗後でも shim が起動していることがある。起動記録を先に取り消せなければ起動済み。
     const receipt = receiptPath ? settleReceipt(receiptPath) : null;
-    if (!receipt || receipt.state !== 'launched') {
+    if (receipt?.state === 'undetermined') return launchUndetermined(receiptPath, receipt.error);
+    if (receipt?.state !== 'launched') {
       return { success: false, method: 'resume-failed', error: `プロセス起動失敗: ${e.message}`, receiptPath };
     }
     launched = {
@@ -545,9 +558,15 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   // （実障害: resumeが成功と誤認識され、起動直後に消滅したワーカーが誰にも気づかれず
   // 放置された）。短い猶予を置いてから生存確認する。
   _sleep(RESUME_LIVENESS_GRACE_MS);
-  if (_parentLiveness.observe(launched.processRef) !== 'alive') {
+  const observed = _parentLiveness.observe(launched.processRef);
+  let receipt = null;
+  if (observed !== 'alive' && receiptPath) {
     // 起動が遅れただけの shim が、再試行の後に動き出さないようにする。
-    if (receiptPath) settleReceipt(receiptPath);
+    receipt = settleReceipt(receiptPath);
+    if (receipt.state === 'undetermined') return launchUndetermined(receiptPath, receipt.error);
+  }
+  // 起動記録があり、消失を確認できない（unknown）ワーカーは起動済みとする。再試行すると二重起動になりうる。
+  if (observed !== 'alive' && !(observed === 'unknown' && receipt?.state === 'launched')) {
     return { success: false, method: 'resume-failed', error: `resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`, receiptPath };
   }
 
@@ -597,8 +616,17 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   return { success: true, method: 'resume', pid: launched.pid, receiptPath };
 }
 
+function launchUndetermined(receiptPath, error) {
+  return { success: false, method: 'launch-undetermined', error, receiptPath };
+}
+
+// 次の巡回の settleInFlight が同じ記録で同じ理由により失敗するので、理由の文は記録側のものを使う。
+function launchUndeterminedError(reason) {
+  return Object.assign(new Error(reason), { stopsDelivery: true });
+}
+
 function settleReceipt(receiptPath) {
-  try { return cancelOrRead(receiptPath); } catch { return null; }
+  try { return cancelOrRead(receiptPath); } catch (error) { return { state: 'undetermined', error: error.message }; }
 }
 
 /**
@@ -1256,7 +1284,9 @@ function createDeliveryEngine({
         processWorker(item, snapshot.get(item.issue));
         reportedFailures.delete(key);
       } catch (error) {
-        reportFailure(key, item.issue, `ワーカー "${item.workerName}" の配送処理で例外が発生しました: ${error.message}`);
+        // 配送を止める失敗は、prepare と同じ文にして通知を1回にする。
+        const what = error.stopsDelivery ? 'への配送を止めています' : 'の配送処理で例外が発生しました';
+        reportFailure(key, item.issue, `ワーカー "${item.workerName}" ${what}: ${error.message}`);
       }
     }
     for (const item of plan.reviewManagers) {
@@ -1384,11 +1414,7 @@ function createDeliveryEngine({
       const nowMs = Date.now();
       const pendingEntries = Object.entries(cursor.pendingDeliveries || {});
       for (const [commentIdStr, pending] of pendingEntries) {
-        const commentId = parseInt(commentIdStr, 10);
-        if (!Number.isFinite(commentId)) {
-          delete cursor.pendingDeliveries[commentIdStr];
-          continue;
-        }
+        const commentId = Number(commentIdStr);
 
         if (!shouldRetry(pending, nowMs)) continue;
 
@@ -1418,6 +1444,8 @@ function createDeliveryEngine({
         });
         recordWorkerLiveness(workerName, entry, issue, deliveryResult.workerState);
         if (deliveryResult.method === 'cursor-unwritable') continue;
+        // inFlightDelivery を残す。次の巡回の settleInFlight が確定させる。
+        if (deliveryResult.method === 'launch-undetermined') throw launchUndeterminedError(deliveryResult.error);
         writeOut(`RETRYING:${workerName}:${commentId}:${pending.retries + 1}`);
 
         if (deliveryResult.success) {
@@ -1738,6 +1766,7 @@ function createDeliveryEngine({
           deferred = true;
           continue;
         }
+        if (deliveryResult.method === 'launch-undetermined') throw launchUndeterminedError(deliveryResult.error);
 
         cursor.seenIds.push(candidate.cid);
 
