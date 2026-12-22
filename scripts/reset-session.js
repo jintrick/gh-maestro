@@ -131,7 +131,7 @@ function cleanupLegacyWorkerField(workspace, field, options = {}) {
       if (state === 'unknown') throw new Error(`レガシー notifier (pid ${pid}) の生死を判定できません`);
       if (state === 'alive') {
         killProcessTreeFn(pid);
-        if (liveness.observe(notifierRef) !== 'dead') {
+        if (liveness.waitUntilDead(notifierRef, options.cleanupWaitOptions) !== 'dead') {
           throw new Error(`レガシー notifier (pid ${pid}) の停止を確認できませんでした`);
         }
         killedPids.push(pid);
@@ -261,6 +261,7 @@ function cleanupLegacyQueue(workspace, options = {}) {
     if (poller.pid !== undefined) {
       const pid = Number(poller.pid);
       const liveness = options.liveness || processLiveness;
+      const waitUntilDeadFn = liveness.waitUntilDead;
       const pollerRef = liveness.readRef({
         pid,
         resourceKey: poller.resourceKey,
@@ -275,7 +276,7 @@ function cleanupLegacyQueue(workspace, options = {}) {
           if (elapsed <= 15000) {
             try {
               (options.killProcessTreeFn || killProcessTree)(pid);
-              if (liveness.observe(pollerRef) !== 'dead') throw new Error('停止を確認できませんでした');
+              if (waitUntilDeadFn(pollerRef, options.cleanupWaitOptions) !== 'dead') throw new Error('停止を確認できませんでした');
               killedPids.push(pid);
             } catch (error) {
               return { status: 'unknown', path: queueDir, reason: `レガシー poller (pid ${pid}) の停止に失敗しました: ${error.message}` };

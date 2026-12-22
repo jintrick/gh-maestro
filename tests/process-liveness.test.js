@@ -60,6 +60,30 @@ test('observe uses deterministic endpoint and instance metadata for alive, dead,
   assert.equal(api.observe(ref), 'unknown');
 });
 
+test('waitUntilDead returns the first dead observation or the last state at its deadline', () => {
+  const { api, state } = makeLiveness();
+  const ref = api.captureProcess(123, { resourceKey, instanceId });
+  let now = 0;
+  const transitions = ['alive', 'dead'];
+  const stopped = api.waitUntilDead(ref, {
+    timeoutMs: 100,
+    pollMs: 10,
+    now: () => now,
+    sleep: (ms) => { now += ms; state.endpointState = transitions.shift() || 'dead'; },
+  });
+  assert.equal(stopped, 'dead');
+
+  now = 0;
+  state.endpointState = 'unknown';
+  const timedOut = api.waitUntilDead(ref, {
+    timeoutMs: 20,
+    pollMs: 10,
+    now: () => now,
+    sleep: (ms) => { now += ms; },
+  });
+  assert.equal(timedOut, 'unknown');
+});
+
 test('a different endpoint generation makes an old reference dead', () => {
   const { api, state } = makeLiveness({ manifest: {
     schemaVersion: 2, resourceKey, instanceId: 'instance-generation-2', pid: 456,
