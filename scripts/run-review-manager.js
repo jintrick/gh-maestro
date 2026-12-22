@@ -610,7 +610,9 @@ function atomicCopyStaging(srcPath, dstPath) {
  * @returns {Promise<{processStopped: boolean, worktreeCleaned: boolean, leaseReleased: boolean, errors: string[]}>}
  */
 async function boundedCleanup({ pid, processRef, worktreeDir, workspace, pr, lockFile, log,
-                                 gracefulShutdownMs, lockOwner, liveness = processLiveness }) {
+                                 gracefulShutdownMs, lockOwner, liveness = processLiveness,
+                                 killProcessTreeFn = killProcessTree, waitUntilDeadFn = liveness.waitUntilDead,
+                                 teardownReviewWorktreeFn = teardownReviewWorktree, cleanupWaitOptions = {} }) {
   const graceMs = gracefulShutdownMs ?? GRACEFUL_SHUTDOWN_GRACE_MS;
   const results = {
     processStopped: false,
@@ -636,15 +638,15 @@ async function boundedCleanup({ pid, processRef, worktreeDir, workspace, pr, loc
       } else if (state === 'unknown') {
         results.errors.push(`停止対象 (pid ${pid}) の生死を判定できません。worktreeとleaseを保持します`);
       } else {
-        // kill-tree が停止直後の待機と子孫を含む終了確認を担当する。
+        // PID単位のkill完了とOS resourceの解放時刻は揃わないため、参照の状態を期限付きで確認する。
         try {
-          killProcessTree(pid);
-          state = liveness.observe(processRef);
+          killProcessTreeFn(pid);
+          state = waitUntilDeadFn(processRef, cleanupWaitOptions);
           results.processStopped = state === 'dead';
           if (!results.processStopped) {
             results.errors.push(
               `プロセスツリー停止未完了 (pid ${pid}): ` +
-              `kill-tree後に停止を確認できません。同一PRの再起動は拒否されます`
+              `停止後も生死を確認できません（最後の状態: ${state}）。worktreeとleaseを保持します`
             );
           }
         } catch (e) {
@@ -657,7 +659,7 @@ async function boundedCleanup({ pid, processRef, worktreeDir, workspace, pr, loc
   // 3. worktree破棄
   if (worktreeDir && workspace && pr != null && (results.processStopped || pid == null)) {
     try {
-      teardownReviewWorktree(workspace, pr, (msg) => {
+      teardownReviewWorktreeFn(workspace, pr, (msg) => {
         try { log(msg); } catch {}
       });
       results.worktreeCleaned = true;

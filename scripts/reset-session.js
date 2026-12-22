@@ -101,6 +101,7 @@ function cleanupLegacyWorkerField(workspace, field, options = {}) {
 
   const liveness = options.liveness || processLiveness;
   const killProcessTreeFn = options.killProcessTreeFn || killProcessTree;
+  const waitUntilDeadFn = options.waitUntilDeadFn || liveness.waitUntilDead;
   const atomicWriteFn = options.atomicWriteFn || atomicWriteJson;
   const getAlivePaneIdsFn = options.getAlivePaneIdsFn || getAlivePaneIds;
   const killPaneFn = options.killPaneFn || killPane;
@@ -131,7 +132,7 @@ function cleanupLegacyWorkerField(workspace, field, options = {}) {
       if (state === 'unknown') throw new Error(`レガシー notifier (pid ${pid}) の生死を判定できません`);
       if (state === 'alive') {
         killProcessTreeFn(pid);
-        if (liveness.observe(notifierRef) !== 'dead') {
+        if (waitUntilDeadFn(notifierRef, options.cleanupWaitOptions) !== 'dead') {
           throw new Error(`レガシー notifier (pid ${pid}) の停止を確認できませんでした`);
         }
         killedPids.push(pid);
@@ -239,6 +240,7 @@ function cleanupLegacyQueue(workspace, options = {}) {
 
   const existsFn = options.existsFn || fs.existsSync;
   const killedPids = [];
+  const waitUntilDeadFn = options.waitUntilDeadFn || processLiveness.waitUntilDead;
   if (existsFn(pollerPath)) {
     let poller;
     try {
@@ -275,7 +277,7 @@ function cleanupLegacyQueue(workspace, options = {}) {
           if (elapsed <= 15000) {
             try {
               (options.killProcessTreeFn || killProcessTree)(pid);
-              if (liveness.observe(pollerRef) !== 'dead') throw new Error('停止を確認できませんでした');
+              if (waitUntilDeadFn(pollerRef, options.cleanupWaitOptions) !== 'dead') throw new Error('停止を確認できませんでした');
               killedPids.push(pid);
             } catch (error) {
               return { status: 'unknown', path: queueDir, reason: `レガシー poller (pid ${pid}) の停止に失敗しました: ${error.message}` };

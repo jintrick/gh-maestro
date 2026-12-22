@@ -315,6 +315,24 @@ test('cleanupLegacyWorkerField: notifierPidとpaneIdを観測してからworkers
   });
 });
 
+test('cleanupLegacyWorkerField: notifier停止後の確認が期限切れなら登録を残す', () => {
+  withTempDir((workspace) => {
+    const metaDir = path.join(workspace, '.gh-maestro');
+    fs.mkdirSync(metaDir, { recursive: true });
+    const workersPath = path.join(metaDir, 'workers.json');
+    const original = { 'issue-10-old': { notifierPid: 123, notifierResourceKey: 'legacy-notifier', notifierStartTime: TEST_START_TIME } };
+    fs.writeFileSync(workersPath, JSON.stringify(original), 'utf8');
+    let killed = false;
+    assert.throws(() => cleanupLegacyWorkerField(workspace, 'notifierPid', {
+      liveness: processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME }),
+      killProcessTreeFn: () => { killed = true; },
+      waitUntilDeadFn: () => 'alive',
+    }), /停止を確認できませんでした/);
+    assert.equal(killed, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(workersPath, 'utf8')), original);
+  });
+});
+
 test('cleanupLegacyWorkerField: 不正なpaneIdはkillせずunknownとして保持する', () => {
   withTempDir((workspace) => {
     const metaDir = path.join(workspace, '.gh-maestro');
@@ -354,4 +372,43 @@ test('cleanupLegacyMessagesとcleanupLegacyQueue: 旧ディレクトリを冪等
     assert.equal(cleanupLegacyQueue(workspace, { liveness: deadLiveness }).status, 'removed');
     assert.equal(cleanupLegacyQueue(workspace, { liveness: deadLiveness }).status, 'absent');
   });
+});
+
+test('cleanupLegacyQueue: poller停止後にdeadなら削除し、期限切れならqueueを残す', () => {
+  withTempDir((workspace) => {
+    const queueDir = path.join(workspace, '.gh-maestro', 'queue');
+    fs.mkdirSync(queueDir, { recursive: true });
+    fs.writeFileSync(path.join(queueDir, 'poller.json'), JSON.stringify({
+      pid: 456, resourceKey: 'legacy-poller', startTime: TEST_START_TIME, heartbeat: Date.now(),
+    }), 'utf8');
+    let kills = 0;
+    const liveness = processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME });
+    const removed = cleanupLegacyQueue(workspace, {
+      legacyResetMode: true,
+      liveness,
+      killProcessTreeFn: () => { kills += 1; },
+      waitUntilDeadFn: () => 'dead',
+    });
+    assert.equal(removed.status, 'removed');
+    assert.equal(fs.existsSync(queueDir), false);
+    assert.equal(kills, 1);
+  });
+
+  for (const lastState of ['alive', 'unknown']) {
+    withTempDir((workspace) => {
+      const queueDir = path.join(workspace, '.gh-maestro', 'queue');
+      fs.mkdirSync(queueDir, { recursive: true });
+      fs.writeFileSync(path.join(queueDir, 'poller.json'), JSON.stringify({
+        pid: 457, resourceKey: 'legacy-poller', startTime: TEST_START_TIME, heartbeat: Date.now(),
+      }), 'utf8');
+      const result = cleanupLegacyQueue(workspace, {
+        legacyResetMode: true,
+        liveness: processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME }),
+        killProcessTreeFn: () => {},
+        waitUntilDeadFn: () => lastState,
+      });
+      assert.equal(result.status, 'unknown');
+      assert.equal(fs.existsSync(queueDir), true);
+    });
+  }
 });

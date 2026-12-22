@@ -702,6 +702,16 @@ function createLiveness(deps = {}) {
     return state;
   }
 
+  function waitUntilDead(ref, { timeoutMs = 1000, pollMs = 50, sleep = sleepSync, now = Date.now } = {}) {
+    const deadline = now() + Math.max(0, timeoutMs);
+    let state = observe(ref);
+    while (state !== 'dead' && now() < deadline) {
+      sleep(Math.min(pollMs, Math.max(1, deadline - now())));
+      state = observe(ref);
+    }
+    return state;
+  }
+
   function watchParent(ref, options = {}) {
     if (ref) {
       let consecutiveDead = 0;
@@ -743,6 +753,7 @@ function createLiveness(deps = {}) {
     sameRef,
     watchParent,
     waitUntilAlive,
+    waitUntilDead,
   };
 }
 

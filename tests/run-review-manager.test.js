@@ -677,6 +677,53 @@ test('boundedCleanup: manager.running は所有者とOS resourceが一致する�
   assert.ok(fs.existsSync(foreignFile), '別所有者のmanager.runningを残す');
 });
 
+test('boundedCleanup: 停止後にdeadを確認してからworktreeと所有ロックを解放する', async () => {
+  const testDir = fs.mkdtempSync(path.join(tmpBase, 'cleanup-stop-confirm-'));
+  const worktreeDir = path.join(testDir, 'worktree');
+  const lockFile = path.join(testDir, 'manager.running');
+  fs.mkdirSync(worktreeDir);
+  const liveness = processLiveness.createLiveness({ probePid: () => 'alive' });
+  const lockOwner = liveness.captureSelf();
+  fs.writeFileSync(lockFile, JSON.stringify(liveness.writeRef({}, lockOwner)));
+  let stopCalled = false;
+  let cleanupCalledAfterConfirmation = false;
+  const result = await boundedCleanup({
+    pid: 43210, processRef: liveness.captureProcess(43210), worktreeDir,
+    workspace: testDir, pr: 12, lockFile, lockOwner, liveness,
+    gracefulShutdownMs: 0, log: () => {},
+    killProcessTreeFn: () => { stopCalled = true; },
+    waitUntilDeadFn: () => { assert.equal(stopCalled, true); return 'dead'; },
+    teardownReviewWorktreeFn: () => { cleanupCalledAfterConfirmation = true; fs.rmSync(worktreeDir, { recursive: true }); },
+  });
+  assert.equal(result.processStopped, true);
+  assert.equal(cleanupCalledAfterConfirmation, true);
+  assert.equal(fs.existsSync(worktreeDir), false);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+for (const lastState of ['alive', 'unknown']) {
+  test(`boundedCleanup: 期限内に停止を確認できない場合はworktreeとlockを残す (${lastState})`, async () => {
+    const testDir = fs.mkdtempSync(path.join(tmpBase, `cleanup-stop-timeout-${lastState}-`));
+    const worktreeDir = path.join(testDir, 'worktree');
+    const lockFile = path.join(testDir, 'manager.running');
+    fs.mkdirSync(worktreeDir);
+    const liveness = processLiveness.createLiveness({ probePid: () => 'alive' });
+    const lockOwner = liveness.captureSelf();
+    fs.writeFileSync(lockFile, JSON.stringify(liveness.writeRef({}, lockOwner)));
+    const result = await boundedCleanup({
+      pid: 43211, processRef: liveness.captureProcess(43211), worktreeDir,
+      workspace: testDir, pr: 13, lockFile, lockOwner, liveness,
+      gracefulShutdownMs: 0, log: () => {}, killProcessTreeFn: () => {},
+      waitUntilDeadFn: () => lastState,
+      teardownReviewWorktreeFn: () => fs.rmSync(worktreeDir, { recursive: true }),
+    });
+    assert.equal(result.processStopped, false);
+    assert.equal(fs.existsSync(worktreeDir), true);
+    assert.equal(fs.existsSync(lockFile), true);
+    assert.ok(result.errors.some((error) => error.includes(lastState)));
+  });
+}
+
 // ── superviseReviewManager: setupReviewWorktree 失敗時の記録 ──────────────
 
 test('superviseReviewManager: setupReviewWorktree失敗時もmanager.startingを終了フックまで保持する', async () => {
