@@ -16,7 +16,7 @@ const { isRetryableGhFailure, graphqlCommentBody } = require('./shared/gh-fallba
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { findPlanComments, isPlanComment, stripPlanMarker } = require('./shared/plan-comment');
 const { isTrustedCommentAuthor } = require('./shared/comment-author-trust');
-const { parseMarker } = require('./msg-poll');
+const { parseMarker } = require('./shared/message-marker');
 const { isWorkerIdentity } = require('./shared/resident-force-guard');
 
 const USAGE = `msg-read.js — GitHub Issue コメント、計画、Issueコンテキストを読み出す

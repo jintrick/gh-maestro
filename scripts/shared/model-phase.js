@@ -6,7 +6,7 @@
 // 書くのは次の3か所だけである。
 //   - spawn-worker.js: 初回起動の前に planning を書く
 //   - set-response-contract.js: 工程6の承認で implementation を書く
-//   - worker-supervisor.js: 計画修正の依頼（kind: plan-revision）を配送し、ワーカーの生存を
+//   - worker-delivery.js: 計画修正の依頼（kind: plan-revision）を配送し、ワーカーの生存を
 //     確認した後に planning を書く
 // 記録を消す操作は無い。contract.json と別ファイルにしているのは、応答契約の消費で状態が
 // 消えないようにするため。

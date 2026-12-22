@@ -137,17 +137,16 @@ function sweepWorkspaceFiles(workspace, { excludedWorkerNames = new Set(), exclu
     }
   }
 
-  // worker-supervisor-autostart.log は supervisor 起動時に stdout/stderr の向き先として
-  // 開かれ、無制限に肥大化しうる。worker-logs と同一の rotateLog（MAX_LOG_GENERATIONS=3）
-  // でサイズ超過時に世代ローテーションする（Issue #248 項目5）。supervisor 稼働中は
-  // ログfdが掴まれたままのため、Windows では rename が失敗し results.errors に記録される
-  // が、非破壊の best-effort である。停止中（次回起動前）の sweep では確実に回転できる。
-  const autostartLog = path.join(maestro, 'worker-supervisor-autostart.log');
-  if (isRegularFile(autostartLog)) {
+  // worker-delivery.log は msg-poll の配送が追記し続ける。worker-supervisor-autostart.log は
+  // 旧版の独立常駐が残したログ。どちらも worker-logs と同一の rotateLog（MAX_LOG_GENERATIONS=3）
+  // でサイズ超過時に世代ローテーションする（Issue #248 項目5）。
+  for (const name of ['worker-delivery.log', 'worker-supervisor-autostart.log']) {
+    const logPath = path.join(maestro, name);
+    if (!isRegularFile(logPath)) continue;
     try {
-      if (fs.statSync(autostartLog).size > MAX_WORKER_LOG_BYTES) rotateLog(autostartLog, results, dryRun);
+      if (fs.statSync(logPath).size > MAX_WORKER_LOG_BYTES) rotateLog(logPath, results, dryRun);
     } catch (error) {
-      results.errors.push(`${autostartLog}: ${error.message}`);
+      results.errors.push(`${logPath}: ${error.message}`);
     }
   }
   return results;

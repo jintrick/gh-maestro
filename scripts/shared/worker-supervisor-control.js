@@ -4,8 +4,8 @@
 // migrate-records.js が `--scope worker-supervisor`（または all）で記録を移行する際、
 // 既に稼働中の worker-supervisor が移行対象の記録を書き続けないよう、ツール自身が
 // プロセスを検知して停止するために使う（Issue #256）。停止後はマーカー
-// （migration-marker.js）で自動起動を抑制し、移行完了後に削除する。worker-supervisor の
-// 再開は既存の自動起動機構（ensure-worker-supervisor.js）が次の必要時に引き受ける。
+// （migration-marker.js）で配送を見送らせ、移行完了後に削除する。停止した常駐は
+// 再起動せず、配送はセッションを起動し直すと受信監視が引き受ける。
 //
 // 検知は2つの既存機構を併用する:
 //   - PID registry: process-lifecycle.js::findRunningInstance

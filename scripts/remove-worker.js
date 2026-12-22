@@ -204,7 +204,7 @@ function main(argv = process.argv.slice(2)) {
     }
   }
 
-  // ── worker-supervisor カーソルの削除 ─────────────────────────────────────
+  // ── 配送カーソルの削除 ─────────────────────────────────────
   // ワーカー宛てメッセージの処理カーソルを削除する。ワーカーが消えた以上、この
   // カーソルは以後使われない（ベストエフォート、ENOENT は成功扱い。Issue #248 項目6）。
   {
@@ -214,13 +214,22 @@ function main(argv = process.argv.slice(2)) {
       });
       if (existsSync(cursorFile)) {
         rmSync(cursorFile);
-        console.warn(`remove-worker: worker-supervisor cursor "${workerName}.json" を削除しました`);
+        console.warn(`remove-worker: 配送カーソル "${workerName}.json" を削除しました`);
       }
     } catch (e) {
       if (e.code !== 'ENOENT') {
-        console.warn(`remove-worker: worker-supervisor cursor 削除に失敗しました（ワーカー削除は続行します）: ${e.message}`);
+        console.warn(`remove-worker: 配送カーソルの削除に失敗しました（ワーカー削除は続行します）: ${e.message}`);
       }
     }
+  }
+
+  // ── 配送の起動記録の削除（ベストエフォート） ──────────────────────────────
+  try {
+    rmSync(recordPath(workspace, {
+      ...legacyWorkerOwner(workerName), artifact: ARTIFACTS.LAUNCH_RECEIPTS,
+    }), { recursive: true, force: true });
+  } catch (e) {
+    console.warn(`remove-worker: 配送の起動記録の削除に失敗しました（ワーカー削除は続行します）: ${e.message}`);
   }
 
   // ── workers.jsonから削除 ──────────────────────────────────────────────

@@ -26,6 +26,11 @@ const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { validateField } = require('./shared/validate');
 const { isRetryableGhFailure, graphqlListComments } = require('./shared/gh-fallback');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
+const { MARKER_RE, parseMarker } = require('./shared/message-marker');
+const { addSeconds, addRequirement, filterSince, fetchSnapshot } = require('./shared/issue-comment-snapshot');
+const { createDeliveryEngine, DEFAULT_HANG_THRESHOLD_MS } = require('./shared/worker-delivery');
+const { waitForLegacyDelivery, tryClaimDelivery } = require('./shared/delivery-handover');
+const { readWorkersRaw } = require('./shared/workers-registry');
 const { isTrustedCommentAuthor } = require('./shared/comment-author-trust');
 const readStateLib = require('./shared/read-state');
 const {
@@ -45,14 +50,15 @@ const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
 
 // テスト注入。既定は実装。
+let _waitForLegacyDelivery = waitForLegacyDelivery;
+let _tryClaimDelivery = tryClaimDelivery;
 let _parentLiveness = processLiveness;
 
 const DEFAULT_INTERVAL_SEC = 20;
-const MARKER_RE = /^<!--\s*gh-maestro\s+(\{.*\})\s*-->/;
 
 const USAGE = `msg-poll.js — GitHub Issue コメントを定期スキャンし新着メッセージを stdout に通知する
 
-Usage: node msg-poll.js <self> [--issue <N>] [--workspace <path>] [--interval <sec>] [--once | --wait <sec>] [--force] [--plugin-monitor]
+Usage: node msg-poll.js <self> [--issue <N>] [--workspace <path>] [--interval <sec>] [--once | --wait <sec>] [--force] [--plugin-monitor] [--hang-threshold-sec <sec>]
 
 Arguments:
   <self>                 自分の名前（worker 名、または "orchestrator"）
@@ -74,6 +80,21 @@ Options:
                           lease判定を無効化せず、引き継げなければ exit 1 する。既定では
                           多重起動を検知して exit 1 する）。
   --plugin-monitor       Claude Code plugin monitor から起動されたことをregistryへ記録する。
+                          orchestrator の継続モードでこれを指定したときだけ、ワーカーへの配送も行う。
+  --hang-threshold-sec <sec>
+                          ワーカーのログ更新がこの秒数を超えて止まったらハングの疑いを通知する
+                          （正の整数。既定: ${DEFAULT_HANG_THRESHOLD_MS / 1000}）。配送を行う起動でだけ指定できる。
+
+ワーカーへの配送（orchestrator plugin monitor のみ）:
+  workers.json の各ワーカー宛てのメッセージを、休止を待って resume で配送し、ハング・居座り・
+  停止・Review Manager の停止を見回る。コメントの取得は Issue ごとに1回で、orchestrator への
+  通知と共有する。通知は配送より先に出力する。配送の出来事（DETECTED / DELIVERED /
+  DELIVERY_FAILED / RETRYING / HANG_* / STALE_REPORT_DETECTED / STOP_DETECTED /
+  REVIEW_MANAGER_*）と診断は <workspace>/.gh-maestro/worker-delivery.log へ追記し、
+  stdout には出さない。
+  古い独立の worker-supervisor.js が稼働中なら、その終了を待ってから引き継ぐ。期限内に
+  終了しない・生死を判定できない場合は強制停止せず、配送せずに受信だけを行い、
+  セッションの起動し直しが必要であることを通知する。
 
 Output (stdout):
   新着メッセージを1行ずつ出力:
@@ -86,7 +107,8 @@ Output (stdout):
                           handoff-timeout。各巡回で未処理分を処理済み化して出力する。
                           GitHub への投稿は行わない）
     orchestrator モード: RESIDENT_NOTIFICATION:<JSON>
-                          （常駐プロセスの内部通知。各巡回で未処理分を処理済み化して出力し、
+                          （常駐プロセスと配送の内部通知。workers.json が読めない・壊れて
+                          いるときもこれで知らせ、直るまで巡回を止める。各巡回で未処理分を処理済み化して出力し、
                           GitHub への投稿は行わない）
 
 このスクリプトはエージェントのターン内で blocking 実行される。detached 起動しない。
@@ -149,41 +171,6 @@ function addRecord(map, issue, cid) {
   map.get(issue).add(cid);
 }
 
-/**
- * ISO8601 時刻文字列から deltaSec 秒を加算して秒精度（ミリ秒なし）で返す。
- * パース不能なら null。
- *
- * 取得最適化カーソル（sinceByIssue）の安全マージン用。GitHub の since フィルタは
- * 「created_at > since」の排他的挙動とみなし、境界秒に新着が詰まる場合の取りこぼしを
- * 防ぐため、ウォーターマークの1秒前を取得開始点にする（新着は必ずウォーターマーク以上の
- * created_at を持つため、1秒のマージンで全件を確実に含める）。
- *
- * @param {string} iso
- * @param {number} deltaSec
- * @returns {string|null}
- */
-function addSeconds(iso, deltaSec) {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  return new Date(d.getTime() + deltaSec * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-}
-
-function parseMarker(body) {
-  if (!body) return null;
-  const firstLine = body.split('\n')[0];
-  const m = firstLine.match(MARKER_RE);
-  if (!m) return null;
-  try {
-    const meta = JSON.parse(m[1]);
-    if (meta && typeof meta.to === 'string') {
-      return meta;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 // ── 引数解析（main() と CLI プリフライトの両方から共有） ──────────────────
 
 /**
@@ -203,7 +190,7 @@ function parseArgs(args) {
   let values, rest;
   try {
     ({ values, rest } = parseFlags(args, {
-      flags: { '--workspace': {}, '--issue': {}, '--interval': {}, '--wait': {} },
+      flags: { '--workspace': {}, '--issue': {}, '--interval': {}, '--wait': {}, '--hang-threshold-sec': {} },
       booleans: ['--once', '--force', '--plugin-monitor', '--help', '-h'],
       // self（ワーカー名/recipient）は最大1つの位置引数。未知フラグ（-- 始まり）は
       // パーサ側で拒否される（Issue #14 / argv-parsing-pitfalls。先頭に来て self として
@@ -233,6 +220,7 @@ function parseArgs(args) {
     force: values['--force'] === true,
     pluginMonitor: values['--plugin-monitor'] === true,
     waitArg: values['--wait'],
+    hangThresholdArg: values['--hang-threshold-sec'],
   };
 }
 
@@ -282,7 +270,7 @@ function main(argsOverride, opts = {}) {
     return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0 };
   }
 
-  const { self, issueArg, onceMode, force, pluginMonitor, waitArg } = parsed;
+  const { self, issueArg, onceMode, force, pluginMonitor, waitArg, hangThresholdArg } = parsed;
 
   if (onceMode && waitArg != null) {
     writeErr('msg-poll: --once と --wait は同時指定できません。');
@@ -329,6 +317,19 @@ function main(argsOverride, opts = {}) {
   if (!workspace) {
     writeErr('msg-poll: ワークスペースを解決できません。--workspace を指定するか、.gh-maestro/ のあるディレクトリで実行してください。');
     return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0 };
+  }
+
+  const deliveryEnabled = isOrchestrator && pluginMonitor && !onceMode && !waitMode;
+  let hangThresholdMs = DEFAULT_HANG_THRESHOLD_MS;
+  if (hangThresholdArg != null) {
+    if (!deliveryEnabled || !/^[1-9]\d*$/.test(hangThresholdArg)) {
+      writeErr(deliveryEnabled
+        ? `msg-poll: --hang-threshold-sec には正の整数（秒）を指定してください: ${hangThresholdArg}`
+        : 'msg-poll: --hang-threshold-sec は orchestrator の --plugin-monitor 継続モードでだけ指定できます。');
+      writeErr(USAGE);
+      return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0 };
+    }
+    hangThresholdMs = Number(hangThresholdArg) * 1000;
   }
 
   const intervalMs = (parseInt(parsed.intervalArg || String(DEFAULT_INTERVAL_SEC)) || DEFAULT_INTERVAL_SEC) * 1000;
@@ -397,6 +398,10 @@ function main(argsOverride, opts = {}) {
         takeover: pluginMonitor,
         handoffStopTargets: handoffTargets,
         processRef: residentIdentity,
+        // 古い配送側は受信監視が居ない間に自分で終了するので、確保の前に待つ。
+        beforeClaim: deliveryEnabled
+          ? () => _waitForLegacyDelivery({ workspace })
+          : null,
       });
       if (!res.acquired) {
         // 引き継ぎ期限超過（--force で既存所有者が終了しなかった）
@@ -433,6 +438,54 @@ function main(argsOverride, opts = {}) {
   // plugin monitor の寿命は Claude Code が管理する。親子起動の場合だけstdin EOFを見る。
   const checkParent = pluginMonitor ? () => true : _parentLiveness.watchParent();
 
+  // ── ワーカーへの配送（orchestrator plugin monitor のみ） ─────────────
+  const deliveryLogPath = path.join(workspace, '.gh-maestro', 'worker-delivery.log');
+  const deliveryLog = (line) => {
+    const entry = `${new Date().toISOString()} ${line}\n`;
+    try {
+      fs.mkdirSync(path.dirname(deliveryLogPath), { recursive: true });
+      fs.appendFileSync(deliveryLogPath, entry, 'utf8');
+    } catch {
+      process.stderr.write(entry);
+    }
+  };
+  const delivery = deliveryEnabled
+    ? createDeliveryEngine({
+      workspace,
+      repo,
+      homedir: process.env.HOME || process.env.USERPROFILE || '',
+      hangThresholdMs,
+      writeOut: deliveryLog,
+      writeErr: deliveryLog,
+    })
+    : null;
+  let deliveryClaim = null;
+  let deliveryBlockedNotified = false;
+  const claimDelivery = () => {
+    if (deliveryClaim) return true;
+    const claim = _tryClaimDelivery({ workspace });
+    if (claim.claimed) {
+      deliveryClaim = claim;
+      return true;
+    }
+    if (!deliveryBlockedNotified) {
+      recordResidentNotification({
+        workspace,
+        source: 'worker-delivery',
+        body: `⚠️ ワーカーへの配送を引き継げていません: ${claim.reason}${claim.pid ? `（PID ${claim.pid}）` : ''}。強制停止はしません。このワークスペースの Claude Code セッションを起動し直してください。`,
+      });
+      deliveryBlockedNotified = true;
+    }
+    return false;
+  };
+  const releaseDelivery = () => {
+    if (!deliveryClaim) return;
+    deliveryClaim.release();
+    deliveryClaim = null;
+  };
+  // workers.json の破損は、内容が変わるか直るまで1回だけ知らせる。
+  let reportedWorkersError = null;
+
   /**
    * 1回のスキャン。
    *
@@ -461,6 +514,7 @@ function main(argsOverride, opts = {}) {
 
     if (!checkParent()) {
       lifecycleCleanup(workspace);
+      releaseDelivery();
       if (residentLease && typeof residentLease.release === 'function') residentLease.release();
       process.exit(0);
     }
@@ -504,6 +558,34 @@ function main(argsOverride, opts = {}) {
       }
     }
 
+    // ── workers.json（orchestrator のみ） ──────────────────────────────
+    let workers = null;
+    if (isOrchestrator) {
+      try {
+        workers = readWorkersRaw(workspace);
+        reportedWorkersError = null;
+      } catch (e) {
+        writeErr(`msg-poll: ${e.message}。このファイルが直るまで巡回を止めます。`);
+        if (residentLease !== null && !singleMessage && reportedWorkersError !== e.message) {
+          writeOut(formatResidentNotification('msg-poll', `⚠️ ${e.message}。このファイルが直るまで、受信と配送を止めます。`));
+          reportedWorkersError = e.message;
+        }
+        return;
+      }
+    }
+
+    // ── 配送の準備（コメントの取得より前に生死を調べる） ────────────────
+    let plan = null;
+    if (delivery) {
+      try {
+        if (claimDelivery()) plan = delivery.prepare(workers);
+      } catch (e) {
+        deliveryLog(`worker-delivery: 配送の準備に失敗しました: ${e.stack || e.message}`);
+        reportDeliveryFailure(`配送の準備に失敗しました: ${e.message}`);
+      }
+    }
+    const requirements = new Map(plan ? plan.requirements : []);
+
     // ── 既読状態の読み込み（v2・ID正本） ────────────────────────────────
     const stateResult = readState(workspace, self);
     let state;
@@ -512,15 +594,14 @@ function main(argsOverride, opts = {}) {
       // 「明示初期化（reset-session.js）が必要」と報告する（Issue #207）。
       if (stateResult.status === 'missing' || stateResult.status === 'corrupt') {
         writeErr(`msg-poll: orchestrator msg-state が未初期化です（${stateResult.status}）。reset-session.js で初期化してください。`);
-        return;
-      }
-      if (stateResult.status === 'legacy') {
+      } else if (stateResult.status === 'legacy') {
         writeErr('msg-poll: orchestrator msg-state が旧形式(v1)です。reset-session.js で移行（再ベースライン）してください。');
-        return;
+      } else {
+        state = stateResult.state;
       }
-      state = stateResult.state;
+      // 通知を止めるときも、配送は msg-state に依存しないので続ける。
     } else {
-      // worker モード（レガシー経路。worker-supervisor.js に置き換え済み）:
+      // worker モード（レガシー経路。ワーカーへの配送は orchestrator monitor が行う）:
       // 欠落・破損時は空状態で初期化して再通知する従来挙動を維持する（Q3承認）。
       // 後段の markReadMany が state の初期化を要求するため、ここで明示的に初期化する。
       if (stateResult.status === 'ok') {
@@ -548,9 +629,22 @@ function main(argsOverride, opts = {}) {
       }
     }
 
+    // 通知対象の Issue。workers.json に無い Issue は配送のためだけに取得しても通知しない。
+    const notifyIssues = new Map(); // issue -> 開始点
+    if (isOrchestrator && state) {
+      for (const entry of Object.values(workers || {})) {
+        if (entry && typeof entry === 'object' && entry.issue) {
+          const issue = String(entry.issue);
+          const watermark = typeof state.sinceByIssue[issue] === 'string' ? state.sinceByIssue[issue] : null;
+          notifyIssues.set(issue, watermark);
+          addRequirement(requirements, issue, watermark);
+        }
+      }
+    }
+
     // 既読集合を Issue ごとの Set として引き出しておく（O(1) 照合用）
     const readIdsByIssue = new Map();
-    for (const [issue, ids] of Object.entries(state.readByIssue || {})) {
+    for (const [issue, ids] of Object.entries((state && state.readByIssue) || {})) {
       readIdsByIssue.set(issue, new Set(ids));
     }
 
@@ -558,54 +652,18 @@ function main(argsOverride, opts = {}) {
     // since は使わない（既読判定から外す。Issue #207）
     let allIssuesAndComments = [];
 
+    let snapshot = new Map();
     if (isOrchestrator) {
-      const workersPath = path.join(workspace, '.gh-maestro', 'workers.json');
-      let workers = {};
-      try {
-        if (fs.existsSync(workersPath)) {
-          const raw = JSON.parse(fs.readFileSync(workersPath, 'utf8'));
-          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-            workers = raw;
-          }
-        }
-      } catch {
-        // workers.json が読めない・parse できない → 空扱いで継続
+      snapshot = fetchSnapshot({ repo, requirements, fetch: _ghApiComments, callOpts });
+      for (const fetched of snapshot.values()) {
+        if (!fetched.ok) writeErr(`msg-poll: ${fetched.error}`);
       }
-
-      const issues = new Set();
-      for (const entry of Object.values(workers)) {
-        if (entry && typeof entry === 'object' && entry.issue) {
-          issues.add(String(entry.issue));
-        }
-      }
-
-      for (const issue of issues) {
-        // 取得範囲の絞り込み（パフォーマンス最適化）: sinceByIssue（ウォーターマーク）の
-        // 1秒前から取得する。既読判定には使わない（既読判定は常にID集合で行う。Issue #207）。
-        // 取得失敗時はウォーターマークが進まないため、次サイクルで同じ範囲を再取得する
-        // （フェイルクローズ。黙って古いコメントを見逃さない）。
-        const watermark = typeof state.sinceByIssue[issue] === 'string' ? state.sinceByIssue[issue] : null;
-        const fetchSince = watermark ? addSeconds(watermark, -1) : null;
-        const result = _ghApiComments(repo, issue, fetchSince, callOpts);
-        if (result.status !== 0) {
-          const errMsg = result.error && result.error.code === 'ETIMEDOUT'
-            ? `gh api タイムアウト (issue ${issue})`
-            : `gh api エラー (issue ${issue}): ${result.stderr || result.error?.message || '(empty)'}`;
-          writeErr(`msg-poll: ${errMsg}`);
-          continue;
-        }
-        let comments;
-        try {
-          comments = parseCommentsResponse(result.stdout);
-        } catch {
-          writeErr(`msg-poll: JSON parse エラー (issue ${issue})`);
-          continue;
-        }
-        if (comments === null) {
-          writeErr(`msg-poll: gh api の応答が配列ではありません (issue ${issue})`);
-          continue;
-        }
-        for (const c of comments) {
+      for (const [issue, watermark] of notifyIssues) {
+        const fetched = snapshot.get(issue);
+        if (!fetched || !fetched.ok) continue;
+        // 1人で取得したときと同じく、ウォーターマークの1秒前から見る。
+        const from = watermark ? addSeconds(watermark, -1) : null;
+        for (const c of filterSince(fetched.comments, from)) {
           allIssuesAndComments.push({ issue, comment: c });
         }
       }
@@ -638,6 +696,8 @@ function main(argsOverride, opts = {}) {
       }
     }
 
+    // 通知と既読の確定。配送より先に行う。
+    const notifyAndMarkRead = () => {
     // ── 新着候補の抽出（ID正本。時刻・初回スキャンによる既読推測はしない） ──
     // 各コメントの ID を既読集合と照合し、未記録のものは「なぜ通知しないか」を
     // 分類した上で既読として明示記録する。これにより毎走査の再処理を避ける。
@@ -682,7 +742,7 @@ function main(argsOverride, opts = {}) {
       }
 
       if (isOrchestrator && meta.kind === 'plan-revision' && meta.from !== 'orchestrator') {
-        // 計画修正の依頼は worker-supervisor が送ったワーカー自身へ配送する。
+        // 計画修正の依頼はワーカーへの配送が送ったワーカー自身へ配送する。
         // orchestrator の出番は修正後の PLAN_REPORTED からなので、ここでは通知しない。
         addRecord(recordReadByIssue, issueKey, cid);
         continue;
@@ -767,6 +827,33 @@ function main(argsOverride, opts = {}) {
     } else {
       writeFailureMonitor.onSuccess();
     }
+    };
+
+    if (!isOrchestrator) {
+      notifyAndMarkRead();
+      return;
+    }
+    if (state) notifyAndMarkRead();
+    if (plan) {
+      try {
+        delivery.execute(plan, snapshot);
+        reportedDeliveryFailure = null;
+      } catch (e) {
+        deliveryLog(`worker-delivery: 配送に失敗しました: ${e.stack || e.message}`);
+        reportDeliveryFailure(`配送に失敗しました: ${e.message}`);
+      }
+    }
+  }
+
+  let reportedDeliveryFailure = null;
+  function reportDeliveryFailure(message) {
+    if (reportedDeliveryFailure === message) return;
+    try {
+      recordResidentNotification({ workspace, source: 'worker-delivery', body: `⚠️ ${message}` });
+      reportedDeliveryFailure = message;
+    } catch (e) {
+      writeErr(`msg-poll: 配送の失敗を記録できません: ${e.message}`);
+    }
   }
 
   return {
@@ -784,6 +871,7 @@ function main(argsOverride, opts = {}) {
     residentLease,
     residentIdentity,
     issueArg,
+    releaseDelivery,
   };
 }
 
@@ -848,6 +936,7 @@ if (require.main === module) {
   // role lease の解放は main() の成功・失敗を問わず、全 exit 経路で行う。
   // main() が lease を取得していない（help・エラー・--once）場合は null で no-op。
   function releaseResidentLease() {
+    if (typeof result.releaseDelivery === 'function') result.releaseDelivery();
     if (result.residentLease && typeof result.residentLease.release === 'function') {
       result.residentLease.release();
     }
@@ -952,6 +1041,8 @@ module.exports = {
   _setGhRepoView: (fn) => { _ghRepoView = fn; },
   _setGhApiComments: (fn) => { _ghApiComments = fn; },
   _setSleep: (fn) => { _sleep = fn; },
+  _setWaitForLegacyDelivery: (fn) => { _waitForLegacyDelivery = fn || waitForLegacyDelivery; },
+  _setTryClaimDelivery: (fn) => { _tryClaimDelivery = fn || tryClaimDelivery; },
   _setNotifyOrchestrator: (fn) => { _notifyOrchestrator = fn; },
   // 実装を直接参照（テストが注入を戻す際の復元用。PR #251 の引数検証テストから使う）
   _notifyOrchestrator,

@@ -128,7 +128,7 @@ function startReviewManager(pr, repo, workspace, issue, resume = false, priorFin
   // manager.runningが本体書き込み前の窓でも、予約を持つ起動だけが先へ進める。
   //
   // 起動処理が始めた予約はshimへ引き渡し、終了フックが終わるまでshimが所有する。
-  // manager.runningがstaleになってもmanager.startingがliveなら、worker-supervisorは
+  // manager.runningがstaleになってもmanager.startingがliveなら、ワーカーへの配送は
   // 終了フックの通知完了まで停止通知を待てる。
   const self = checker();
   let startupRef;
@@ -236,7 +236,7 @@ function startReviewManagerWithStartupRef({
   }
   return 'REVIEW_MANAGER_STARTED';
   } catch (e) {
-    // 起動処理に入った後の失敗は、終了フックまたはsupervisorが結果を確認するまで
+    // 起動処理に入った後の失敗は、終了フックまたはワーカーへの配送が結果を確認するまで
     // 起動予約を残す。shimがまだ予約を引き継いでいない場合も、この関数の呼び出し元が
     // endpointを解放した時点で予約はstaleになり、停止検出の対象になる。
     if (!launchAttempted) releaseReviewManagerStartup(lockFile, startup.token);

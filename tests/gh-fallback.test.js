@@ -216,3 +216,20 @@ test('graphqlCreateIssue: bodyは-Fで渡す（-fにするとリテラル"@-"化
   assert.ok(bodyFlagIndex > 0);
   assert.equal(createCallArgs[bodyFlagIndex - 1], '-F');
 });
+
+test('graphqlListComments: since より後のコメントが取得上限を超えうるときは truncated を返す', () => {
+  const respond = (oldest) => () => ({
+    status: 0,
+    stdout: JSON.stringify({ data: { repository: { issue: { comments: {
+      nodes: Array.from({ length: 100 }, (_, i) => ({
+        databaseId: i + 1, body: 'x', createdAt: i === 0 ? oldest : '2026-07-17T12:00:00Z',
+      })),
+    } } } } }),
+  });
+  const list = () => ghFallback.graphqlListComments({ repo: 'test/repo', issue: 1, since: '2026-07-17T11:00:00Z' });
+
+  ghFallback._setGraphqlExec(respond('2026-07-17T11:30:00Z'));
+  assert.equal(list().truncated, true);
+  ghFallback._setGraphqlExec(respond('2026-07-17T10:00:00Z'));
+  assert.equal(list().truncated, false);
+});

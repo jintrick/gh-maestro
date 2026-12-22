@@ -37,8 +37,8 @@ Options:
 --scope が worker-supervisor（旧名 inbox-supervisor）または all の場合:
   - 稼働中の inbox-supervisor を検知し、ツール自身が停止してから移行する
     （--dry-run では停止せず、notices に「実実行時に停止する」旨を出す）
-  - 実行中は .gh-maestro/.migration-in-progress マーカーを作成して inbox-supervisor の
-    自動起動を抑制し、完了時に削除する（再開は既存の自動起動機構に任せる）
+  - 実行中は .gh-maestro/.migration-in-progress マーカーを作成してワーカーへの配送を
+    見送らせ、完了時に削除する（停止した常駐はセッションの起動し直しで配送を再開する）
 出力JSONには notices 配列が含まれ、プロセスの停止・検知情報が記録される。`;
 
 const SCOPES = new Set(['all', 'worker-log', 'review-manager', ...SUPERVISOR_MIGRATION_SCOPES, 'assistant-watch']);
@@ -249,21 +249,20 @@ function shouldControlInboxSupervisor(scope) {
 }
 
 /**
- * inbox-supervisor の停止・自動起動抑制を移行実行の前後に適用する。
+ * inbox-supervisor の停止と配送の見送りを移行実行の前後に適用する。
  *
  * - scope が対象外なら fn を素通しする
  * - dry-run は副作用なし（停止・マーカー作成を行わない）。稼働中の supervisor が
  *   いれば notice で「実実行時に停止する」旨を返す
- * - 実実行は、マーカーを作成して自動起動を抑制 → 稼働中 supervisor を停止 → fn →
- *   finally でマーカーを確実に削除する。inbox-supervisor の再開は既存の自動起動機構
- *   （ensure-inbox-supervisor.js）が次に必要とした時点で引き受けるため、ここでは
- *   明示的に再起動しない
+ * - 実実行は、マーカーを作成して配送を見送らせる → 稼働中 supervisor を停止 → fn →
+ *   finally でマーカーを確実に削除する。停止した常駐は再起動せず、配送はセッションを
+ *   起動し直すと受信監視が引き受ける
  * - 万一マーカー削除前にこのプロセスが強制終了されても、マーカーは所有 pid・起動時刻を
- *   記録しており、ensure側（isMigrationInProgress）が所有プロセスの生存を確認して
- *   stale を無視するため、自動起動の抑制が永久に残ることはない（自己回復）
+ *   記録しており、isMigrationInProgress が所有プロセスの生存を確認して
+ *   stale を無視するため、配送の見送りが永久に残ることはない（自己回復）
  *
- * マーカー作成を停止より先に行うのは、kill→mark の順だと抑制が確立する前に並行する
- * msg-send.js / spawn-worker.js が supervisor を再起動しうる窓が残るため（Issue #256）。
+ * マーカー作成を停止より先に行うのは、kill→mark の順だと見送りが確立する前に
+ * 受信監視が配送を始めうる窓が残るため（Issue #256）。
  *
  * @param {string} workspace
  * @param {string} scope
@@ -285,7 +284,7 @@ function runWithInboxSupervisorControl(workspace, scope, { dryRun }, fn) {
   try {
     const stopped = stopRunningInboxSupervisors(workspace);
     return fn(stopped.length
-      ? `稼働中の inbox-supervisor（pid: ${stopped.join(', ')}）を停止しました。移行完了後に自動起動機構が再開します。`
+      ? `稼働中の inbox-supervisor（pid: ${stopped.join(', ')}）を停止しました。配送はセッションを起動し直すと再開します。`
       : null);
   } finally {
     clearMigrationInProgress(workspace);

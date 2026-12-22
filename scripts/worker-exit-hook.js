@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // worker-exit-hook.js
-// 全ワーカーの onExit フック（spawn-worker.js / worker-supervisor.js が起動コマンド末尾に仕込む）。
+// 全ワーカーの onExit フック（spawn-worker.js / worker-delivery.js が起動コマンド末尾に仕込む）。
 // エージェントプロセスが終了し、標準出力/標準エラーのログfdが閉じた後に、その終了コードを
 // 引数末尾に付けてheadless-shimから呼ばれる。
 //   1. ワーカーログから thinking_tokens 進捗イベント行（claude-ds系が大量出力する
@@ -21,7 +21,7 @@
 //
 // Usage (フック側が仕込む固定形):
 //   node worker-exit-hook.js <workspace> <execution-id|""> [<log-path> <since-timestamp> <log-offset> [<contract-spec-json>]] <exit-code>
-//   log-path/since-timestamp/log-offset は resume 起動（worker-supervisor.js）時のみ渡される。
+//   log-path/since-timestamp/log-offset は resume 起動（worker-delivery.js）時のみ渡される。
 //   新規起動（spawn-worker.js）では渡されず、3.は動作しない。
 //   contract-spec-json は応答契約（artifact-or-message 等）のJSON文字列。resume時のみ。
 //   存在しないか空文字列の場合は従来通り message-required として動作する。
@@ -150,7 +150,7 @@ const MAX_RELAY_CHARS = 8000;
 
 /**
  * ISO 8601 タイムスタンプを秒精度に正規化する（ミリ秒部分を除去）。
- * gh pr list の createdAt は秒精度だが worker-supervisor の sinceTimestamp は
+ * gh pr list の createdAt は秒精度だが worker-delivery.js の sinceTimestamp は
  * ミリ秒精度（new Date().toISOString()）のため、同一秒内の文字列比較で
  * 精度差による誤判定が起きるのを防ぐ。
  *
@@ -233,7 +233,7 @@ function verifyReplyAndRelayIfMissing({ workspace, workerName, captureLogPath, s
     return;
   }
 
-  const { parseMarker } = require('./msg-poll');
+  const { parseMarker } = require('./shared/message-marker');
   let comments;
   try {
     comments = parseCommentsResponse(commentsResult.stdout);
@@ -387,7 +387,7 @@ if (require.main === module) {
   }
   } finally {
     // 起動予約は、異常終了通知の成功または同じ世代の結果確定まで残す。
-    // 投稿に失敗し結果も無い場合は、shim終了後にsupervisorがstale予約から停止を検知する。
+    // 投稿に失敗し結果も無い場合は、shim終了後にワーカーへの配送がstale予約から停止を検知する。
     const reviewManagerPr = process.env.GH_MAESTRO_REVIEW_MANAGER_PR;
     const startupToken = process.env.GH_MAESTRO_REVIEW_MANAGER_STARTUP_TOKEN;
     if (workspace && reviewManagerPr && startupToken) {

@@ -16,20 +16,22 @@
 // シムの生死 = ワーカーの生死 となり、PIDによる生存確認がそのまま使える。
 //
 // Usage (launchAgentHeadless が組み立てる固定形):
-//   node headless-shim.js <shell-args-json> <log-path>
+//   node headless-shim.js <shell-args-json> <log-path> [<exit-hook-json>] [<receipt-path>]
 
 const fs = require('fs');
 const { spawn, spawnSync } = require('./child-process');
 const { RESOURCE_KEY_ENV, INSTANCE_ID_ENV, captureSelf } = require('./process-liveness');
+const { createReceipt } = require('./launch-receipt');
 
 const USAGE = `headless-shim.js — headlessワーカーの中継プロセス（gh-maestro内部用）
 
-Usage: node headless-shim.js <shell-args-json> <log-path> [<exit-hook-json>]
+Usage: node headless-shim.js <shell-args-json> <log-path> [<exit-hook-json>] [<receipt-path>]
 
 Arguments:
   <shell-args-json>  起動するargvのJSON配列（buildLoginShellExecArgs の戻り値）
   <log-path>         標準出力/標準エラーの追記先
-  <exit-hook-json>   子終了後に実行する終了フック（任意）
+  <exit-hook-json>   子終了後に実行する終了フック（任意。無しは null）
+  <receipt-path>     起動記録の書き込み先（任意）。子の起動前に作成し、既にあれば起動せず終了する
 
 このスクリプトは shared/headless-launch.js が内部的に起動する中継プロセスであり、
 人手やエージェントが直接呼ぶことは想定していない。
@@ -122,8 +124,8 @@ if (require.main === module) {
     process.exit(0);
   }
 
-  const [shellArgsJson, logPath, exitHookJson] = args;
-  if (!shellArgsJson || !logPath || args.length < 2 || args.length > 3) {
+  const [shellArgsJson, logPath, exitHookJson, receiptPath] = args;
+  if (!shellArgsJson || !logPath || args.length < 2 || args.length > 4) {
     console.error(USAGE);
     process.exit(1);
   }
@@ -141,7 +143,7 @@ if (require.main === module) {
   }
 
   let exitHook = null;
-  if (exitHookJson) {
+  if (exitHookJson && exitHookJson !== 'null') {
     try {
       exitHook = JSON.parse(exitHookJson);
       if (!exitHook || typeof exitHook.command !== 'string' || !Array.isArray(exitHook.args)) {
@@ -155,6 +157,24 @@ if (require.main === module) {
 
   try {
     captureSelf();
+    if (receiptPath) {
+      let created;
+      try {
+        created = createReceipt(receiptPath, {
+          state: 'launched',
+          pid: process.pid,
+          resourceKey: process.env[RESOURCE_KEY_ENV],
+          instanceId: process.env[INSTANCE_ID_ENV],
+        });
+      } catch (error) {
+        fs.appendFileSync(logPath, `\n[gh-maestro] 起動記録を書けないため起動しません: ${error.message}\n`);
+        process.exit(1);
+      }
+      if (!created) {
+        fs.appendFileSync(logPath, '\n[gh-maestro] この起動は配送側が取り消したため起動しません\n');
+        process.exit(1);
+      }
+    }
     const childEnv = { ...process.env };
     // The agent CLI is not the process represented by this shim's OS resource.
     delete childEnv[RESOURCE_KEY_ENV];

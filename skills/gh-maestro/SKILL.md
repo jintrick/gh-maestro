@@ -42,7 +42,7 @@ description: gh-maestroセッションをこのワークスペースで起動す
    | `setup-pre-push-checks-hook` | push 時に廃止済みの検査が走る |
    | `setup-legacy-gitignore` | `.gh-maestro/config.json` が追跡されず、worktree でプロジェクト設定が効かない |
    | `msg-poll-v1-state` | メッセージ受信が止まり、ワーカー起動も拒否される |
-   | `worker-supervisor-legacy-name` | worker-supervisor が自動起動されず、ワーカーへの指示が届かない |
+   | `worker-supervisor-legacy-name` | 改名前の常駐が残っていると配送を引き継げず、ワーカーへの指示が届かない |
    | `spawn-worker-roleless-worker` | 同じ Issue・description のワーカー起動が重複として拒否される |
    | `status-pane-legacy-record` | 監視ペインの確認・起動が失敗する |
 

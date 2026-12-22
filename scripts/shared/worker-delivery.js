@@ -1,186 +1,64 @@
-#!/usr/bin/env node
-// worker-supervisor.js — 全ワーカーのGitHub Issueインボックスを監視し、
-// 新着メッセージを検出して各エージェントに配送する常駐プロセス
+'use strict';
+// worker-delivery.js — ワーカーの Issue に届いたメッセージの配送と、ワーカー／Review Manager の
+// 状態の見回り。msg-poll.js の orchestrator plugin monitor が1回の巡回ごとに呼ぶ。
 //
-// Usage:
-//   node worker-supervisor.js --workspace <path> [--interval <sec>]
-//
-// アーキテクチャ:
-//   - 各ワーカーのIssueをポーリングし、自分宛ての新着コメントを検出する
-//   - スキャンロジックは msg-poll.js の parseMarker / parseCommentsResponse を再利用
-//   - カーソルは .gh-maestro/records/<owner>/<id>/workers/<worker>/cursor.json に永続化
-//   - 配送は Adapter 層（scripts/shared/inbox-adapters/）経由でエージェント種別に応じた方法で行う
-//   - 稼働中のエージェントには一切書き込まず、休止するのを待って resume する
-//   - 休止中のエージェントは pending キューに保持し、再開時に配送
+// 1回の巡回は2段に分かれる:
+//   prepare(): 配送状態とワーカーの生死を調べ、必要なコメントの範囲を返す
+//   execute(): 取得済みのコメントで配送と検知を行う
+// コメントの取得は呼び出し元が Issue ごとに1回だけ行う（issue-comment-snapshot.js）。
+// 生死を取得の前に調べるのは、取得と判定の間に報告して終了したワーカーを
+// 「未報告の停止」と誤って通知しないためである。
 //
 // 信頼性:
-//   - カーソル永続化（since + seenIds）による再起動後の継続
-//   - 配送済みID管理による重複配送防止
-//   - 配送失敗時の指数バックオフリトライ（最大5回）
-//   - PID registry と orchestrator msg-poll lease の世代監視によるライフサイクル管理
-//   - resume直後の生存確認（spawnの成功=プロセス生存し続けることではないため、短い猶予後に
-//     PIDで再確認する。消えていればDELIVEREDにせずresume-failedとして扱う）
-//   - リトライ断念時のorchestrator通知（stderrへのログだけでは誰も気づけないため、
-//     resident-audit経由でorchestratorの監視へ届ける）
-//   - 未報告のまま居座るワーカーの通知（Issue #263。ワーカーが直近の起動以降に既に報告を
-//     投稿しているのにプロセスが生存し続けている異常を、経過時間ではなく報告コメントの
-//     有無で検知しorchestratorへ通知する。msg-send.js側の追伸拒否ガードと対になる）
+//   - 配送状態（cursor.json: since / seenIds / deliveredIds / pendingDeliveries）の永続化
+//   - 起動の前に予定（inFlightDelivery）を保存し、起動の事実は shim が起動記録へ書く。
+//     予定が残ったまま止められても、指示を失わず二重に配送しない（launch-receipt.js）
+//   - 配送失敗時の指数バックオフリトライ（最大5回）と、断念時の orchestrator 通知
+//   - resume直後の生存確認
 //
-// 既存ポーリングとの関係:
-//   - ワーカーの自己ポーリング（msg-poll.js Monitor経由）を置き換える
-//   - orchestrator inbox監視（msg-poll.js orchestratorモード）とは独立（別の監視対象）
-//   - poll-pr.js / poll-reviews.js とは監視対象が異なり競合しない
-
-'use strict';
+// require されるだけのモジュール（CLIエントリポイントなし）のため --help 対象外
+// （skill-asset-help ルール準拠）。
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('./shared/child-process');
-const { resolveWorkspace, parseFlags } = require('./shared/workspace');
-const { isExistingWorkspaceDirectory } = require('./shared/storage-layout');
-const { normalizeWorkerEntry } = require('./shared/worker-entry');
-const { resolveAgentConfig } = require('./shared/resolve-config');
-const { resolveAdapter } = require('./shared/inbox-adapters');
-const { buildAgentResumeCommandArgs, selectAgentConfigForModelPhase } = require('./shared/agent-launch');
-const { launchAgentHeadless, workerLogPath } = require('./shared/headless-launch');
-const { buildWorkerEnv } = require('./shared/worker-env');
-const { readWorkersRaw, updateWorkerProcess } = require('./shared/workers-registry');
-const { deriveRoleFromSkill, buildReviewManagerLaunchSpec } = require('./shared/worker-factory');
-const { recordCycleEvent, readCycleEvents, workerProjection, sameStartInstant } = require('./shared/cycle-metrics');
-const { observeWorker } = require('./shared/worker-liveness');
-const {
-  registerProcess,
-  findRunningInstance,
-  cleanup: lifecycleCleanup,
-} = require('./process-lifecycle');
-const processLiveness = require('./shared/process-liveness');
-const {
-  acquireResidentLease,
-  msgPollRole,
-  WORKER_SUPERVISOR_ROLE,
-} = require('./shared/worker-lease');
-const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
-const { recordResidentNotification } = require('./shared/resident-audit');
-const { checkResidentForceGuard } = require('./shared/resident-force-guard');
-const { runningLegacyWorkerSupervisorPids } = require('./shared/worker-supervisor-control');
+const { normalizeWorkerEntry } = require('./worker-entry');
+const { resolveAgentConfig } = require('./resolve-config');
+const { resolveAdapter } = require('./inbox-adapters');
+const { buildAgentResumeCommandArgs, selectAgentConfigForModelPhase } = require('./agent-launch');
+const { launchAgentHeadless, workerLogPath } = require('./headless-launch');
+const { buildWorkerEnv } = require('./worker-env');
+const { readWorkersRaw, updateWorkerProcess } = require('./workers-registry');
+const { deriveRoleFromSkill, buildReviewManagerLaunchSpec } = require('./worker-factory');
+const { recordCycleEvent, readCycleEvents, workerProjection, sameStartInstant } = require('./cycle-metrics');
+const { observeWorker } = require('./worker-liveness');
+const processLiveness = require('./process-liveness');
+const { recordResidentNotification } = require('./resident-audit');
+const { parseMarker } = require('./message-marker');
+const { getReportStatusSinceStart, formatElapsedTime } = require('./worker-report-check');
+const { atomicWriteJson } = require('./atomic-write');
+const { readContract, clearContract } = require('./response-contract');
+const { readModelPhase, writeModelPhase, modelPhasePath } = require('./model-phase');
+const { createWriteFailureMonitor } = require('./write-failure-warning');
+const closedPrGuard = require('./closed-pr-guard');
+const { ARTIFACTS, legacyWorkerOwner, recordPath, recordRoot } = require('./record-paths');
+const { inspectRunningReviewManager, reviewManagerStartingPath } = require('./running-review-managers');
+const { reviewArtifactPath } = require('./review-manager-paths');
+const { inspectReviewManagerResult } = require('./review-manager-generation');
+const { addRequirement, filterSince } = require('./issue-comment-snapshot');
+const { readReceipt, cancelOrRead } = require('./launch-receipt');
+const { isMigrationInProgress } = require('./migration-marker');
 
 // テスト注入。既定は実装。
 let _parentLiveness = processLiveness;
-const defaultParentDeathExit = (code) => process.exit(code);
-let _parentDeathExit = defaultParentDeathExit;
 let _recordCycleEvent = recordCycleEvent;
-
-const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
-// msg-poll.js のスキャンロジックを再利用（マーカーパースのみ）
-const { parseMarker } = require('./msg-poll');
-const {
-  getReportStatusSinceStart,
-  formatElapsedTime,
-} = require('./shared/worker-report-check');
-const { atomicWriteJson } = require('./shared/atomic-write');
-const { readContract, clearContract } = require('./shared/response-contract');
-const { readModelPhase, writeModelPhase, modelPhasePath } = require('./shared/model-phase');
-const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
-const closedPrGuard = require('./shared/closed-pr-guard');
-const { ARTIFACTS, legacyWorkerOwner, recordPath, recordRoot } = require('./shared/record-paths');
-const { inspectRunningReviewManager, reviewManagerStartingPath } = require('./shared/running-review-managers');
-const { reviewArtifactPath } = require('./shared/review-manager-paths');
-const { inspectReviewManagerResult } = require('./shared/review-manager-generation');
 
 // ── 定数 ──────────────────────────────────────────────────────────────────
 
-const DEFAULT_INTERVAL_SEC = 20;
-const GH_TIMEOUT_MS = 30000;
 const MAX_SEEN_IDS = 200;
 const MAX_RETRIES = 5;
 const RETRY_BASE_DELAY_MS = 10000;
 const DEFAULT_HANG_THRESHOLD_MS = 20 * 60 * 1000; // 20分
 const STALE_REPORT_GRACE_MS = 10 * 1000;
-const MSG_POLL_RECONNECT_GRACE_MS = 15 * 1000;
-
-const USAGE = `worker-supervisor.js — 全ワーカーのGitHub Issueインボックスを監視し新着メッセージを配送する
-
-Usage: node worker-supervisor.js --workspace <path> [--interval <sec>] [--force] [--once]
-
-Options:
-  --workspace <path>     ワークスペースパス（必須。存在するディレクトリであること。無ければ何も作らず code 1）
-  --interval <sec>       ポーリング間隔（秒、既定: ${DEFAULT_INTERVAL_SEC}）
-  --hang-threshold-sec <sec>
-                         ハング判定の閾値（秒、ログ更新がこの時間以上止まったら通知。既定: 1200=20分）
-  --force                既に同じworkspaceで稼働中のSupervisorがいても、既存プロセスへ停止要求を
-                          送ってから起動する（role lease の判定を無効化せず、引き継げなければ
-                          exit 1 する。既定では多重起動を検知して exit 1 する）
-  --once                 1回だけスキャンして終了する（継続ポーリングしない。テスト・手動実行用）
-
-Output (stdout):
-  検出・配送イベントを1行ずつ出力:
-    SCAN_START source=worker-supervisor.js scope=worker-delivery-scan orchestrator-inbox=separate-msg-poll.js
-    DETECTED:<workerName>:<commentId>
-    DELIVERED:<workerName>:<commentId>
-    DELIVERY_FAILED:<workerName>:<commentId>:<reason>
-    RETRYING:<workerName>:<commentId>:<attempt>
-    HANG_DETECTED:<workerName>:<pid> elapsed=<duration>
-    HANG_RESUMED:<workerName>:<pid>
-    STALE_REPORT_DETECTED:<workerName>:<pid> elapsed=<duration>
-    STOP_DETECTED:<workerName>:<pid>
-    REVIEW_MANAGER_STOP_DETECTED:<PR>:<pid>
-    REVIEW_MANAGER_STATE_UNKNOWN:<PR>
-    SCAN_END:<workers>:<detected> source=worker-supervisor.js scope=worker-delivery-scan workers=<workers> detected=<detected> orchestrator-inbox=separate-msg-poll.js
-
-Description:
-  workers.json に登録された全ワーカーのIssueを定期ポーリングし、
-  各ワーカー宛ての新着メッセージを検出・配送する。
-  カーソル・配送状態は .gh-maestro/records/ 配下に永続化され、
-  プロセス再起動後も未配送メッセージを失わずに再開できる。旧配置からの移行は
-  migrate-records.js が単一の責務として扱う。
-  ハング検知: ワーカーのログファイル更新（ただし現在のプロセスの起動時刻より前の
-    更新は基準にしない）が一定時間（--hang-threshold-sec）以上止まっている場合、
-    HANG_DETECTEDを出力しorchestratorへ通知する。その後、通知した本人（同一PID+
-    起動時刻）が復帰した場合のみHANG_RESUMEDを出力する。通知抑止にはworkers.jsonのPIDとworker起動時刻をカーソルキーとして使う。これは通知世代の補助情報であり、生死の判定は決定論的OS endpointを使う。
-  居座り検知: ワーカーが自分の直近の起動以降に既に報告を投稿済みで、報告から10秒以上経過してもendpointがaliveの場合、STALE_REPORT_DETECTEDを出力しorchestratorへ通知する（ハング検知とは独立）。通知抑止はPIDとworker起動時刻をカーソルキーとして使う。
-  停止検知: workers.json に登録されたワーカーのendpointがdeadと判定された場合、起動後のorchestrator宛て報告が確認できた停止では通知を省き、それ以外（未報告または判定不能）はSTOP_DETECTEDを出力してorchestratorへ停止の事実を通知する。該当起動回の停止記録（worker-stopped）が cycle-metrics.jsonl に未記録であれば停止時刻を記録する。プロセスの停止・再起動・削除等の自動介入は行わない。
-  Review Manager停止検知: records/pr/<PR>/review/manager.running を既存の同一性確認で調べる。結果artifactも終了フックの異常終了通知も無い停止だけを通知し、既存cursorで同じプロセスへの重複通知を抑える。判定不能もPR付きで知らせ、Review Managerの停止・再起動・workers.json登録は行わない。
-  orchestrator msg-poll の決定論的endpointと世代を確認し、monitor takeover中は新しいmsg-pollへの接続を待つ。
-  一定時間以内に再接続できなければ、通常終了して自分のleaseを解放する。`;
-
-/**
- * orchestrator msg-poll の生死と世代を、その role の決定論的 endpoint から観測する。
- *
- * role lease ファイルは停止用の補助メタデータであり、保存に失敗しても msg-poll の
- * 所有は失われない（worker-lease.js の acquireResidentEndpointLease）。lease を読んで
- * 判定すると、生きている msg-poll を「戻らない」と誤認して終了してしまうため、
- * endpoint と、claim と同時に書かれる manifest だけを正本にする。
- *
- * @returns {{ state: 'alive'|'dead'|'unknown', processRef: string|null, pid: number|null, error: Error|null }}
- */
-function observeOrchestratorMsgPoll(workspace, checker = processLiveness) {
-  let observed;
-  try {
-    observed = checker.observeResource({ workspace, kind: 'resident', name: msgPollRole('orchestrator') });
-  } catch (error) {
-    // manifest 破損（LIVENESS_CORRUPT）を含む。破損は修復せず unknown として報告する。
-    return { state: 'unknown', processRef: null, pid: null, error };
-  }
-  if (observed.state === 'alive') {
-    return { state: 'alive', processRef: observed.ref, pid: observed.manifest?.pid ?? null, error: null };
-  }
-  if (observed.state === 'dead') return { state: 'dead', processRef: null, pid: null, error: null };
-  return { state: 'unknown', processRef: null, pid: null, error: observed.error || null };
-}
-
-// ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
-
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', timeout: GH_TIMEOUT_MS, ...opts });
-};
-
-let _ghApiComments = (repo, issue, since, opts = {}) => {
-  const callOpts = { ...opts, per_page: 100 };
-  if (since) callOpts.since = since;
-  return listComments(repo, issue, callOpts);
-};
-
 // ── ワーカー生存確認（テストで注入可能） ──────────────────────────────────
 
 let _observeWorker = observeWorker;
@@ -200,14 +78,10 @@ function observeWorkerState(entry, workerName = null) {
   return state;
 }
 
-// 配送を断念した際に orchestrator へ通知する（テストで注入可能）。worker-supervisor.js は
-// ワーカーではないため GH_MAESTRO_WORKER は設定せず、--from/--issue を明示して投稿する。
-// msg-send.js は本文を位置引数で受け付けない（--stdin / --body-file のみ）ため、
-// spawnSync の input で stdin 経由に渡す。
-// 非ワーカーコンテキストの msg-send.js は宛先を位置引数（recipient）で受け取る。
-// 省略すると recipient が undefined になり usage エラーで必ず送信失敗する（PR #251 レビュー指摘）。
+// orchestrator への通知（テストで注入可能）。監査イベントに記録し、受信監視が次の巡回で
+// RESIDENT_NOTIFICATION として出力する。
 let _notifyOrchestrator = ({ workspace, issue, body }) => {
-  recordResidentNotification({ workspace, source: 'worker-supervisor', issue, body });
+  recordResidentNotification({ workspace, source: 'worker-delivery', issue, body });
   return { status: 0, stdout: '', stderr: '' };
 };
 
@@ -292,14 +166,48 @@ function cursorPath(workspace, workerName) {
   return recordPath(workspace, { ...owner, artifact: ARTIFACTS.CURSOR });
 }
 
-/**
- * ワーカーのカーソル状態を読み込む。
- * ファイルが無い・壊れている場合は初期状態を返す。
- *
- * @param {string} workspace
- * @param {string} workerName
- * @returns {{ since: string|null, seenIds: number[], deliveredIds: number[], pendingDeliveries: object, hangNotifiedPid: number|null, hangNotifiedStartTime: string|null, hangNotifiedAt: string|null, staleReportPendingPid: number|null, staleReportPendingStartTime: string|null, staleReportPendingCreatedAt: string|null, staleReportNotifiedPid: number|null, staleReportNotifiedStartTime: string|null, staleReportNotifiedAt: string|null, stoppedNotifiedPid: number|null, stoppedNotifiedStartTime: string|null, stoppedNotifiedAt: string|null, reportedPid: number|null, reportedStartTime: string|null, reportedCreatedAt: string|null }}
- */
+const isStringArrayOfIds = (value) => Array.isArray(value) && value.every((x) => Number.isFinite(x));
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isPid = (value) => Number.isSafeInteger(value) && value > 0;
+const isString = (value) => typeof value === 'string';
+
+// pending の1件を検証する。キーはコメントID。本文（lastBody）は古い記録には無く、無くてよい。
+function checkPendingDelivery([commentId, entry]) {
+  const invalid = (reason) => new Error(`pendingDeliveries のキー "${commentId}": ${reason}`);
+  if (!/^[1-9]\d*$/.test(commentId) || !Number.isSafeInteger(Number(commentId))) throw invalid('コメントIDではありません');
+  if (!isObject(entry)) throw invalid('値がオブジェクトではありません');
+  if (!Number.isSafeInteger(entry.retries) || entry.retries < 0) throw invalid('retries が0以上の整数ではありません');
+  for (const field of ['lastAttempt', 'lastError', 'lastMethod', 'lastFrom', 'lastBody']) {
+    if (entry[field] !== undefined && entry[field] !== null && !isString(entry[field])) throw invalid(`${field} が文字列ではありません`);
+  }
+  return true;
+}
+
+// cursor.json の項目ごとの型。項目が無い（または null の）場合は既定値を使う。
+const CURSOR_FIELDS = Object.freeze({
+  since: isString,
+  seenIds: isStringArrayOfIds,
+  deliveredIds: isStringArrayOfIds,
+  pendingDeliveries: (value) => isObject(value) && Object.entries(value).every(checkPendingDelivery),
+  hangNotifiedPid: isPid,
+  hangNotifiedStartTime: isString,
+  hangNotifiedAt: isString,
+  staleReportPendingPid: isPid,
+  staleReportPendingStartTime: isString,
+  staleReportPendingCreatedAt: isString,
+  staleReportNotifiedPid: isPid,
+  staleReportNotifiedStartTime: isString,
+  staleReportNotifiedAt: isString,
+  stoppedNotifiedPid: isPid,
+  stoppedNotifiedStartTime: isString,
+  stoppedNotifiedAt: isString,
+  reportedPid: isPid,
+  reportedStartTime: isString,
+  reportedCreatedAt: isString,
+  inFlightDelivery: (value) => isObject(value) && Number.isFinite(value.commentId)
+    && /^[A-Za-z0-9-]{1,128}$/.test(value.instanceId || '') && isString(value.startedAt),
+});
+
 function emptyCursor() {
   return {
     since: null, seenIds: [], deliveredIds: [], pendingDeliveries: {},
@@ -308,58 +216,54 @@ function emptyCursor() {
     staleReportNotifiedPid: null, staleReportNotifiedStartTime: null, staleReportNotifiedAt: null,
     stoppedNotifiedPid: null, stoppedNotifiedStartTime: null, stoppedNotifiedAt: null,
     reportedPid: null, reportedStartTime: null, reportedCreatedAt: null,
+    inFlightDelivery: null,
   };
 }
 
-function readCursor(workspace, workerName, { strict = false } = {}) {
+/**
+ * ワーカーのカーソル状態を読み込む。ファイルが無い場合だけ初期状態を返す。
+ *
+ * @param {string} workspace
+ * @param {string} workerName
+ * @returns {object} 配送状態
+ * @throws {Error} 読めない・壊れている。空として扱うと過去の指示をすべて再配送する
+ */
+function readCursor(workspace, workerName) {
   const cp = cursorPath(workspace, workerName);
   let raw;
   try {
     raw = fs.readFileSync(cp, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return emptyCursor();
-    if (strict) throw new Error(`worker cursor の読み取りに失敗しました: ${cp}: ${error.message}`);
-    return emptyCursor();
+    throw new Error(`worker cursor の読み取りに失敗しました: ${cp}: ${error.message}`);
   }
 
   try {
     const parsed = JSON.parse(raw);
-    if (strict && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
-      throw new Error('cursorのトップレベルがオブジェクトではありません');
+    if (!isObject(parsed)) throw new Error('cursorのトップレベルがオブジェクトではありません');
+    const state = emptyCursor();
+    for (const [field, isValid] of Object.entries(CURSOR_FIELDS)) {
+      const value = parsed[field];
+      if (value === undefined || value === null) continue;
+      if (!isValid(value)) throw new Error(`項目 ${field} の形式が不正です`);
+      state[field] = value;
     }
-    if (strict && ((parsed.stoppedNotifiedPid != null
-      && (!Number.isSafeInteger(parsed.stoppedNotifiedPid) || parsed.stoppedNotifiedPid <= 0))
-      || (parsed.stoppedNotifiedStartTime != null && typeof parsed.stoppedNotifiedStartTime !== 'string')
-      || (parsed.stoppedNotifiedAt != null && typeof parsed.stoppedNotifiedAt !== 'string'))) {
-      throw new Error('停止通知カーソルの形式が不正です');
-    }
-    return {
-      since: typeof parsed.since === 'string' ? parsed.since : null,
-      seenIds: Array.isArray(parsed.seenIds) ? parsed.seenIds : [],
-      deliveredIds: Array.isArray(parsed.deliveredIds) ? parsed.deliveredIds : [],
-      pendingDeliveries:
-        parsed.pendingDeliveries && typeof parsed.pendingDeliveries === 'object' && !Array.isArray(parsed.pendingDeliveries)
-          ? parsed.pendingDeliveries : {},
-      hangNotifiedPid: typeof parsed.hangNotifiedPid === 'number' ? parsed.hangNotifiedPid : null,
-      hangNotifiedStartTime: typeof parsed.hangNotifiedStartTime === 'string' ? parsed.hangNotifiedStartTime : null,
-      hangNotifiedAt: typeof parsed.hangNotifiedAt === 'string' ? parsed.hangNotifiedAt : null,
-      staleReportPendingPid: typeof parsed.staleReportPendingPid === 'number' ? parsed.staleReportPendingPid : null,
-      staleReportPendingStartTime: typeof parsed.staleReportPendingStartTime === 'string' ? parsed.staleReportPendingStartTime : null,
-      staleReportPendingCreatedAt: typeof parsed.staleReportPendingCreatedAt === 'string' ? parsed.staleReportPendingCreatedAt : null,
-      staleReportNotifiedPid: typeof parsed.staleReportNotifiedPid === 'number' ? parsed.staleReportNotifiedPid : null,
-      staleReportNotifiedStartTime: typeof parsed.staleReportNotifiedStartTime === 'string' ? parsed.staleReportNotifiedStartTime : null,
-      staleReportNotifiedAt: typeof parsed.staleReportNotifiedAt === 'string' ? parsed.staleReportNotifiedAt : null,
-      stoppedNotifiedPid: typeof parsed.stoppedNotifiedPid === 'number' ? parsed.stoppedNotifiedPid : null,
-      stoppedNotifiedStartTime: typeof parsed.stoppedNotifiedStartTime === 'string' ? parsed.stoppedNotifiedStartTime : null,
-      stoppedNotifiedAt: typeof parsed.stoppedNotifiedAt === 'string' ? parsed.stoppedNotifiedAt : null,
-      reportedPid: typeof parsed.reportedPid === 'number' ? parsed.reportedPid : null,
-      reportedStartTime: typeof parsed.reportedStartTime === 'string' ? parsed.reportedStartTime : null,
-      reportedCreatedAt: typeof parsed.reportedCreatedAt === 'string' ? parsed.reportedCreatedAt : null,
-    };
+    return state;
   } catch (error) {
-    if (strict) throw new Error(`worker cursor の解析に失敗しました: ${cp}: ${error.message}`);
-    return emptyCursor();
+    throw new Error(`worker cursor の解析に失敗しました: ${cp}: ${error.message}`);
   }
+}
+
+function receiptPathFor(workspace, workerName, instanceId) {
+  const dir = recordPath(workspace, { ...legacyWorkerOwner(workerName), artifact: ARTIFACTS.LAUNCH_RECEIPTS });
+  return path.join(dir, `${instanceId}.json`);
+}
+
+/** 役目を終えた `launched` の記録を消す。`cancelled` は遅れて来る shim を止めるため残す。 */
+function removeLaunchedReceipt(receiptPath) {
+  try {
+    if (readReceipt(receiptPath).state === 'launched') fs.unlinkSync(receiptPath);
+  } catch { /* 残っても配送の判定には使われない */ }
 }
 
 /**
@@ -394,30 +298,32 @@ function writeCursor(workspace, workerName, state) {
     reportedPid: typeof state.reportedPid === 'number' ? state.reportedPid : null,
     reportedStartTime: typeof state.reportedStartTime === 'string' ? state.reportedStartTime : null,
     reportedCreatedAt: typeof state.reportedCreatedAt === 'string' ? state.reportedCreatedAt : null,
+    inFlightDelivery: state.inFlightDelivery || null,
   });
 }
 
 // ── workers.json 読み込み ─────────────────────────────────────────────────
 
 /**
- * workers.json を読み込み、正規化情報と元の process identity record を Map に返す。
+ * workers.json の内容を、正規化情報と元の process identity record の Map にする。
  * orchestrator エントリは除外する。
  *
- * @param {string} workspace
- * @returns {Map<string, { pid: number|null, startTime: string|null, agentId: string|null, issue: number|null }>}
+ * @param {object|null} raw
+ * @returns {Map<string, object>}
  */
-function loadWorkers(workspace) {
+function toWorkerMap(raw) {
   const map = new Map();
-  const raw = readWorkersRaw(workspace);
   if (!raw) return map;
-
   for (const [name, entry] of Object.entries(raw)) {
     if (name === 'orchestrator') continue;
     const normalized = normalizeWorkerEntry(entry);
     map.set(name, { ...normalized, rawProcessEntry: entry });
   }
-
   return map;
+}
+
+function loadWorkers(workspace) {
+  return toWorkerMap(readWorkersRaw(workspace));
 }
 
 // ── 配送 ──────────────────────────────────────────────────────────────────
@@ -473,9 +379,11 @@ function markPlanningAfterPlanRevisionDelivered({ workspace, workerName, issue }
  * @param {string|null} params.baseBranch - workers.json に永続化されたこのワーカーのPRベースブランチ。
  *   初回起動（spawn-worker.js）が登録し、resume 時に GH_MAESTRO_BASE_BRANCH として再注入する
  *   （Issue #269）。レガシーレコードでは null。
- * @returns {{ success: boolean, method: string, error?: string, newPaneId?: string }}
+ * @param {object|null} [params.journal] - 起動の予定を保存する口。
+ *   begin(record) が false を返したら起動しない
+ * @returns {{ success: boolean, method: string, error?: string, receiptPath?: string }}
  */
-function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, workspace, homedir, baseBranch, repo, modelPhase }) {
+function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, workspace, homedir, baseBranch, repo, modelPhase, journal = null }) {
   let agentConfig;
   try {
     agentConfig = agentId ? resolveAgentConfig(agentId, { workspace, homedir }) : null;
@@ -588,6 +496,18 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
     contractArg = JSON.stringify({ ...contract, sinceTimestamp });
   }
 
+  // 起動の前に予定を保存する。保存できなければ起動しない（起動してから止められると、
+  // 配送したことがどこにも残らず二重に配送する）。
+  let instanceId;
+  let receiptPath = null;
+  if (journal) {
+    instanceId = processLiveness.newInstanceId();
+    receiptPath = receiptPathFor(workspace, workerName, instanceId);
+    if (!journal.begin({ instanceId, startedAt: sinceTimestamp, contract: contract || null })) {
+      return { success: false, method: 'cursor-unwritable', error: '配送状態を保存できないため起動しません' };
+    }
+  }
+
   let launched;
   try {
     launched = launchAgentHeadless({
@@ -608,22 +528,46 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
       onExit: {
         command: process.execPath,
         args: [
-          path.join(__dirname, 'worker-exit-hook.js'),
+          path.join(__dirname, '..', 'worker-exit-hook.js'),
           workspace, '', logPath, sinceTimestamp, String(logOffset),
           contractArg,
         ],
       },
+      // 受信監視が止められてもワーカーが止まらないように、中継を挟んで起動する。
+      viaRelay: true,
+      instanceId,
+      receiptPath,
     });
   } catch (e) {
-    return { success: false, method: 'resume-failed', error: `プロセス起動失敗: ${e.message}` };
+    // 中継の失敗後でも shim が起動していることがある。起動記録を先に取り消せなければ起動済み。
+    const receipt = receiptPath ? settleReceipt(receiptPath) : null;
+    if (receipt?.state === 'undetermined') return launchUndetermined(receiptPath, receipt.error);
+    if (receipt?.state !== 'launched') {
+      return { success: false, method: 'resume-failed', error: `プロセス起動失敗: ${e.message}`, receiptPath };
+    }
+    launched = {
+      pid: receipt.pid,
+      processRef: _parentLiveness.captureProcess(receipt.pid, {
+        resourceKey: receipt.resourceKey, instanceId: receipt.instanceId,
+      }),
+      logPath,
+    };
   }
 
   // spawn が pid を返したことは、起動先プロセスが生存し続けていることを保証しない
   // （実障害: resumeが成功と誤認識され、起動直後に消滅したワーカーが誰にも気づかれず
   // 放置された）。短い猶予を置いてから生存確認する。
   _sleep(RESUME_LIVENESS_GRACE_MS);
-  if (_parentLiveness.observe(launched.processRef) !== 'alive') {
-    return { success: false, method: 'resume-failed', error: `resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}` };
+  const observed = _parentLiveness.observe(launched.processRef);
+  let receipt = null;
+  if (observed !== 'alive' && receiptPath) {
+    // 起動が遅れただけの shim が、再試行の後に動き出さないようにする。
+    receipt = settleReceipt(receiptPath);
+    if (receipt.state === 'undetermined') return launchUndetermined(receiptPath, receipt.error);
+  }
+  // 起動記録があり、消失を確認できない（unknown）ワーカーは起動済みとする。再試行すると二重起動になりうる。
+  if (observed !== 'alive' && !(observed === 'unknown' && receipt?.state === 'launched')) {
+    return { success: false, method: 'resume-failed', error: `resume直後に pid ${launched.pid} が消失しました（起動直後のクラッシュの可能性）。ログ: ${logPath}`, receiptPath };
   }
 
   // ワーカーが計画用の引数で動き出したので、記録を計画中に変える。workers.json の更新より
@@ -635,18 +579,23 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
 
   // 登録（workers.json）と開始の記録に同じ時刻を使う。別々に採ると数ミリ秒ずれ、
   // 停止の記録と対応付かなくなる（Issue #692）。
-  const resumedAt = new Date().toISOString();
+  const resumedAt = sinceTimestamp;
+  // 起動済みなので、記録できなくても再試行しない。inFlightDelivery と起動記録を残し、
+  // 次の巡回の settleInFlight が台帳を更新してから配送を確定する。
+  const unregistered = (error, cause) => (receiptPath
+    ? { success: false, method: 'launch-unrecorded', stopsDelivery: true, error: unrecordedReason(cause), receiptPath }
+    : { success: false, method: 'resume-failed', error, receiptPath });
   try {
     const updated = updateWorkerProcess(workspace, workerName, { ...launched, startedAt: resumedAt });
     if (!updated) {
       // updateWorkerProcess の false はエントリ不在のみ（破損は throw でここに来ない）。
-      return { success: false, method: 'resume-failed', error: `workers.json に worker "${workerName}" のエントリがありません` };
+      return unregistered(`workers.json に worker "${workerName}" のエントリがありません`, NO_WORKER_ENTRY);
     }
   } catch (e) {
     // レジストリ破損・読み取り不能（readWorkersRaw の throw）。「エントリ不在」とは区別して
     // 報告しないと、破損が「ワーカーが見つからない」に化けて診断を誤誘導する（Issue #275
-    // 項目1）。resume-failed としてバックオフに乗せる。
-    return { success: false, method: 'resume-failed', error: `workers.json の読み取り・解析に失敗しました: ${e.message}` };
+    // 項目1）。
+    return unregistered(`workers.json の読み取り・解析に失敗しました: ${e.message}`, e.code || e.message);
   }
 
   // 配送試行が生存確認まで成功した確定的な終着点 → 契約を消費する。
@@ -669,7 +618,27 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
     } catch { /* best-effort */ }
   }
 
-  return { success: true, method: 'resume', pid: launched.pid };
+  return { success: true, method: 'resume', pid: launched.pid, receiptPath };
+}
+
+function launchUndetermined(receiptPath, error) {
+  return { success: false, method: 'launch-undetermined', stopsDelivery: true, error, receiptPath };
+}
+
+const NO_WORKER_ENTRY = 'エントリがありません';
+
+// 通知を1回に抑えるため、巡回ごとに変わる内容（一時ファイル名など）を含めない。
+function unrecordedReason(cause) {
+  return `起動したワーカーを workers.json に記録できません: ${cause}`;
+}
+
+// 次の巡回の settleInFlight が同じ理由で失敗するので、同じ文を使う。
+function deliveryStopError(reason) {
+  return Object.assign(new Error(reason), { stopsDelivery: true });
+}
+
+function settleReceipt(receiptPath) {
+  try { return cancelOrRead(receiptPath); } catch (error) { return { state: 'undetermined', error: error.message }; }
 }
 
 /**
@@ -690,7 +659,7 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
  * @param {string} [params.repo]     - main() が解決済みのリポジトリ名
  * @returns {{ success: boolean, method: string, workerState: 'alive'|'dead'|'unknown', error?: string }}
  */
-function deliverMessage({ workerName, entry, message, workspace, homedir, issue, repo }) {
+function deliverMessage({ workerName, entry, message, workspace, homedir, issue, repo, journal = null }) {
   const workerState = observeWorkerState(entry, workerName);
   if (workerState === 'unknown') {
     return {
@@ -723,6 +692,7 @@ function deliverMessage({ workerName, entry, message, workspace, homedir, issue,
     homedir,
     baseBranch: entry.baseBranch,
     repo,
+    journal,
   });
   if (resumeResult.method !== 'pending') {
     // resumeを試みた結果（成功 or 明確な失敗）。既存のpendingDeliveries/バックオフ機構にそのまま乗る。
@@ -778,215 +748,69 @@ function shouldRetry(pendingEntry, nowMs) {
   return (nowMs - lastAttempt) >= delay;
 }
 
-// ── メインロジック ────────────────────────────────────────────────────────
+// ── 巡回 ──
 
 /**
- * 引数バリデーションと初期化を行い、poll 実行に必要なオブジェクトを返す。
+ * 配送処理を作る。状態（通知の抑止・連続失敗の計数など）はこのオブジェクトが持つ。
  *
- * @param {string[]} [argsOverride]  省略時は process.argv.slice(2)
- * @param {{ streamOutput?: boolean }} [opts]
- * @returns {{
- *   code: number, lines: string[], errLines: string[],
- *   runOnce: (() => void) | null,
- *   onceMode: boolean,
- *   intervalMs: number,
- *   workspace: string,
- *   residentIdentity: string, 不透明なProcessRef
- * }}
+ * @param {object} params
+ * @param {string} params.workspace
+ * @param {string} params.repo
+ * @param {string} params.homedir
+ * @param {number} [params.hangThresholdMs]
+ * @param {(line:string)=>void} params.writeOut - 配送の出来事の記録先
+ * @param {(line:string)=>void} params.writeErr - 診断の記録先
+ * @returns {{ prepare: (rawWorkers:object|null)=>object, execute: (plan:object, snapshot:Map)=>void }}
  */
-function main(argsOverride, opts = {}) {
-  const { streamOutput = false, env = process.env } = opts;
-  const out = [];
-  const err = [];
-
-  const writeOut = (s) => {
-    out.push(s);
-    if (streamOutput) process.stdout.write(s + '\n');
-  };
-  const writeErr = (s) => {
-    err.push(s);
-    if (streamOutput) process.stderr.write(s + '\n');
-  };
-
-  const args = argsOverride || process.argv.slice(2);
-
-  let values;
-  try {
-    ({ values } = parseFlags(args, {
-    flags: { '--workspace': {}, '--interval': {}, '--hang-threshold-sec': {} },
-      booleans: ['--once', '--force', '--help', '-h'],
-      // 未知フラグ・位置引数はパーサ側で拒否される（argv-parsing-pitfalls参照）。
-      positionals: { min: 0, max: 0 },
-    }));
-  } catch (e) {
-    if (e.name !== 'ArgsValidationError') throw e;
-    if (e.helpRequested) {
-      writeOut(USAGE);
-      return { code: 0, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '' };
-    }
-    for (const ve of e.errors) writeErr(`worker-supervisor: ${ve.message}`);
-    writeErr(USAGE);
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '' };
-  }
-
-  if (values['--help'] || values['-h']) {
-    writeOut(USAGE);
-    return { code: 0, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '' };
-  }
-
-  const onceMode = values['--once'] === true;
-  const force = values['--force'] === true;
-
-  // ── 強制置き換えガード（Issue #384） ──────────────────────────────────
-  // 本番の常駐プロセスはワーカーの作業対象ではない。オーケストレーターまたは人間
-  // （GH_MAESTRO_WORKER=orchestrator / human）の名乗りがある場合のみ許可し、
-  // 名乗りが無い場合やワーカー名乗りは role lease 取得や停止要求の前に即座に拒否する。
-  if (force) {
-    const guardRes = checkResidentForceGuard(env);
-    if (!guardRes.allowed) {
-      writeErr(guardRes.message);
-      return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease: null };
-    }
-  }
-
-  const workspace = resolveWorkspace(values['--workspace']);
-  if (!workspace) {
-    writeErr('worker-supervisor: ワークスペースを解決できません。--workspace を指定するか、.gh-maestro/ のあるディレクトリで実行してください。');
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '' };
-  }
-
-  // 存在しない作業フォルダでは lease 取得（mkdir -p）や gh 呼び出しへ進ませない。
-  // 確認できないときも安全と判定できないため、起動を中止する（フェイルクローズ）。
-  try {
-    if (!isExistingWorkspaceDirectory(workspace)) {
-      writeErr(`worker-supervisor: ワークスペースのディレクトリが存在しません: ${workspace}`);
-      return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease: null };
-    }
-  } catch (error) {
-    writeErr(`worker-supervisor: ワークスペースの存在を確認できないため起動を中止しました: ${error.message}`);
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease: null };
-  }
-
-  // intervalMs/hangThresholdMs は lease 拒否・例外時の早期 return でも参照するため、
-  // role lease 取得より前に確定させる（TDZ 回避）。
-  const intervalMs = (parseInt(values['--interval'] || String(DEFAULT_INTERVAL_SEC)) || DEFAULT_INTERVAL_SEC) * 1000;
-  const hangThresholdMs = (parseInt(values['--hang-threshold-sec'] || String(Math.round(DEFAULT_HANG_THRESHOLD_MS / 1000))) || DEFAULT_HANG_THRESHOLD_MS / 1000) * 1000;
-
-  // Upgrade bridge: the old process uses a different script/role identity,
-  // so acquiring the new lease alone cannot prevent overlap.
-  let legacyPids = [];
-  try {
-    legacyPids = runningLegacyWorkerSupervisorPids(workspace);
-  } catch (error) {
-    writeErr(`worker-supervisor: 改名前の常駐プロセス状態を確認できないため起動を中止しました: ${error.message}`);
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode, intervalMs, workspace, residentLease: null };
-  }
-  if (legacyPids.length > 0 && !force) {
-    writeErr(`worker-supervisor: 改名前の常駐プロセスを検出したため起動を拒否しました（pid: ${legacyPids.join(', ')}）。`);
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode, intervalMs, workspace, residentLease: null };
-  }
-
-  // ── 常駐プロセス用 role lease（Issue #240） ─────────────────────────────
-  // 外部副作用（新着配送）を持つため --once でも排他する。取得は workspace 解決直後・
-  // gh 呼び出しより前に行い、多重起動時は無駄な外部呼び出しを避けて即拒否する。
-  // workspace 表記の差異（大文字小文字・末尾スラッシュ等）でもすり抜けないよう、
-  // role lease は workspace を canonicalWorkspace で正規化して排他する（Issue #240）。
-  // leaseとPID registryへ同じプロセスidentityを保存するため、OS endpoint参照はここで
-  // 一度だけ捕捉する。workerのstartTimeは経過時間と報告境界用の記録であり、生死判定には使わない。
-  const residentIdentity = _parentLiveness.prepareSelf({
-    workspace,
-    kind: 'resident',
-    name: WORKER_SUPERVISOR_ROLE,
-  });
-  let residentLease = null;
-  {
-    const role = WORKER_SUPERVISOR_ROLE;
-    const handoffTargets = () => {
-      const dup = findRunningInstance(workspace, {
-        script: 'worker-supervisor.js', workerName: null, failOnReadError: true,
-      });
-      return [...new Set([...(dup ? [dup.pid] : []), ...legacyPids])];
-    };
-    try {
-      const res = acquireResidentLease({
-        workspace,
-        role,
-        handoff: force,
-        handoffStopTargets: handoffTargets,
-        env,
-        processRef: residentIdentity,
-      });
-      if (!res.acquired) {
-        // 引き継ぎ期限超過（--force で既存所有者が終了しなかった）
-        writeErr(
-          `worker-supervisor: role "${role}" を引き継げませんでした（${res.reason}）` +
-          (res.ownerPid ? `。既存プロセス pid=${res.ownerPid} が終了しません` : '') +
-          `。既存プロセスを終了させてから再試行してください。`
-        );
-        return { code: 1, lines: out, errLines: err, runOnce: null, onceMode, intervalMs, workspace, residentLease: null };
-      }
-      residentLease = res;
-    } catch (e) {
-      writeErr(`worker-supervisor: 重複起動を検出しました。${e.message}`);
-      writeErr('既存プロセスを終了させてから再起動するか、--force で引き継いでください。');
-      return { code: 1, lines: out, errLines: err, runOnce: null, onceMode, intervalMs, workspace, residentLease: null };
-    }
-  }
-
-  // リポジトリ解決
-  const ghOpts = { cwd: workspace };
-  const repoResult = _ghRepoView(ghOpts);
-  if (repoResult.status !== 0) {
-    writeErr(`worker-supervisor: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease };
-  }
-  const repo = repoResult.stdout.trim();
-  if (!repo) {
-    writeErr('worker-supervisor: リポジトリを解決できません（空のレスポンス）。');
-    return { code: 1, lines: out, errLines: err, runOnce: null, onceMode: false, intervalMs: 0, workspace: '', residentLease };
-  }
-
-  // ホームディレクトリ（エージェント設定解決用）
-  const homedir = process.env.HOME || process.env.USERPROFILE || '';
-
+function createDeliveryEngine({
+  workspace, repo, homedir, hangThresholdMs = DEFAULT_HANG_THRESHOLD_MS, writeOut, writeErr,
+}) {
   // ── 書き込み連続失敗の警告（Issue #250） ─────────────────────────────
-  // カーソル永続化（writeCursor）の失敗（他プロセスがカーソルファイルを掴んでいる等の
-  // EPERM）は次のサイクルで再試行されるが、連続失敗が続くと配送済み状態がディスクに
-  // 永続化されない。連続失敗が閾値（5回≒約100秒）に達したら orchestrator へ警告する。
-  // カウンタはプロセス全体でなくワーカー単位で持つ（あるワーカーの成功が別ワーカーの
-  // 連続失敗をリセットしないようにするため）。
+  // カーソル永続化の失敗が連続して閾値に達したら orchestrator へ警告する。
+  // カウンタはワーカー単位（あるワーカーの成功が別ワーカーの連続失敗をリセットしないため）。
   const writeFailureMonitors = new Map(); // workerName → monitor
   const getWriteFailureMonitor = (workerName, issue) => {
     let monitor = writeFailureMonitors.get(workerName);
     if (!monitor) {
       monitor = createWriteFailureMonitor({
         notify: ({ count, detail }) => {
-          const body = `⚠️ ワーカー "${workerName}" のカーソル書き込みが ${count} 回連続で失敗しています（他プロセスが cursor ファイルを掴んでいる可能性）。最新のエラー: ${detail}`;
-          let res;
-          try {
-            res = _notifyOrchestrator({ workspace, issue, body });
-          } catch (e) {
-            writeErr(`worker-supervisor: 書き込み連続失敗の警告の送信に失敗: ${e.message}`);
-            return;
-          }
-          if (res.status !== 0) {
-            writeErr(`worker-supervisor: 書き込み連続失敗の警告の送信に失敗: ${(res.stderr || '').trim()}`);
-          }
+          const body = `⚠️ ワーカー "${workerName}" のカーソル書き込みが ${count} 回連続で失敗しています（他プロセスが cursor ファイルを掴んでいる可能性）。保存できるようになるまで、このワーカーへは配送しません。最新のエラー: ${detail}`;
+          notify(issue, body, '書き込み連続失敗の警告');
         },
       });
       writeFailureMonitors.set(workerName, monitor);
     }
     return monitor;
   };
+
+  const notify = (issue, body, label) => {
+    try {
+      const res = _notifyOrchestrator({ workspace, issue, body });
+      if (res.status === 0) return true;
+      writeErr(`worker-delivery: ${label}の送信に失敗: ${(res.stderr || '').trim()}`);
+    } catch (e) {
+      writeErr(`worker-delivery: ${label}の送信に失敗: ${e.message}`);
+    }
+    return false;
+  };
+
+  // 同じ対象の同じ失敗は1回だけ通知し、成功したら抑止を解く。
+  const reportedFailures = new Map(); // key → message
+  const reportFailure = (key, issue, message) => {
+    writeErr(`worker-delivery: ${message}`);
+    if (reportedFailures.get(key) === message) return;
+    if (notify(issue, `⚠️ ${message}`, '配送の失敗の通知')) reportedFailures.set(key, message);
+  };
+
   const persistCursor = (workerName, issue, cursor) => {
     cursor.seenIds = cursor.seenIds.slice(-MAX_SEEN_IDS);
     cursor.deliveredIds = cursor.deliveredIds.slice(-MAX_SEEN_IDS);
     try {
-      writeCursor(workspace, workerName, cursor);
+      _writeCursor(workspace, workerName, cursor);
       getWriteFailureMonitor(workerName, issue).onSuccess();
       return true;
     } catch (error) {
-      writeErr(`worker-supervisor: ${workerName} のカーソル保存に失敗しました: ${error.message}`);
+      writeErr(`worker-delivery: ${workerName} のカーソル保存に失敗しました: ${error.message}`);
       getWriteFailureMonitor(workerName, issue).onFailure(error.message);
       return false;
     }
@@ -1016,21 +840,21 @@ function main(argsOverride, opts = {}) {
       notification = { identity, notified: false };
       unknownWorkerNotifications.set(workerName, notification);
       writeErr(
-        `worker-supervisor: worker "${workerName}" (pid ${entry.pid ?? 'unknown'}) の生死が不明なため、この周回では処理をスキップします`
+        `worker-delivery: worker "${workerName}" (pid ${entry.pid ?? 'unknown'}) の生死が不明なため、この周回では処理をスキップします`
       );
     }
     if (notification.notified) return;
 
-    const body = `⚠️ ワーカー "${workerName}" (PID ${entry.pid ?? 'unknown'}) の生死を判定できないため、worker-supervisor はこの周回で再開せずスキップしました。停止・削除も行いません。`;
+    const body = `⚠️ ワーカー "${workerName}" (PID ${entry.pid ?? 'unknown'}) の生死を判定できないため、配送処理はこの周回で再開せずスキップしました。停止・削除も行いません。`;
     try {
       const result = _notifyOrchestrator({ workspace, issue, body });
       if (result && result.status === 0) {
         notification.notified = true;
       } else {
-        writeErr(`worker-supervisor: worker "${workerName}" の生死不明通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
+        writeErr(`worker-delivery: worker "${workerName}" の生死不明通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
       }
     } catch (notifyError) {
-      writeErr(`worker-supervisor: worker "${workerName}" の生死不明通知に失敗: ${notifyError.message}`);
+      writeErr(`worker-delivery: worker "${workerName}" の生死不明通知に失敗: ${notifyError.message}`);
     }
   };
   const recordWorkerLiveness = (workerName, entry, issue, state) => {
@@ -1065,10 +889,10 @@ function main(argsOverride, opts = {}) {
         notification.notified = true;
         writeOut(`REVIEW_MANAGER_STATE_UNKNOWN:${pr}`);
       } else {
-        writeErr(`worker-supervisor: PR #${pr} の Review Manager 判定不能通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
+        writeErr(`worker-delivery: PR #${pr} の Review Manager 判定不能通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
       }
     } catch (notifyError) {
-      writeErr(`worker-supervisor: PR #${pr} の Review Manager 判定不能通知に失敗: ${notifyError.message}`);
+      writeErr(`worker-delivery: PR #${pr} の Review Manager 判定不能通知に失敗: ${notifyError.message}`);
     }
   };
 
@@ -1127,24 +951,15 @@ function main(argsOverride, opts = {}) {
     return matches[0];
   };
 
-  const findAbnormalExitNotification = ({ issue, workerName, startTime }) => {
+  const findAbnormalExitNotification = ({ issue, workerName, startTime }, snapshot) => {
     if (!startTime || !Number.isFinite(Date.parse(startTime))) {
       return { status: 'unknown', error: '起動時刻が無いため異常終了通知の世代を照合できません' };
     }
-    const apiResult = _ghApiComments(repo, String(issue), null, { cwd: workspace });
-    if (!apiResult || apiResult.status !== 0) {
-      return { status: 'unknown', error: `Issue コメントを取得できません: ${apiResult?.stderr || apiResult?.error?.message || '(empty)'}` };
+    const fetched = snapshot.get(String(issue));
+    if (!fetched || !fetched.ok || fetched.truncated) {
+      return { status: 'unknown', error: `Issue コメントを取得できません: ${fetched?.error || '取得結果が欠けています'}` };
     }
-
-    let comments;
-    try {
-      comments = parseCommentsResponse(apiResult.stdout);
-    } catch (error) {
-      return { status: 'unknown', error: `Issue コメントのJSONを解析できません: ${error.message}` };
-    }
-    if (!Array.isArray(comments)) {
-      return { status: 'unknown', error: 'Issue コメントの応答が配列ではありません' };
-    }
+    const { comments } = fetched;
 
     const notified = comments.some((comment) => {
       const marker = parseMarker(comment.body);
@@ -1157,7 +972,9 @@ function main(argsOverride, opts = {}) {
     return { status: notified ? 'reported' : 'not-reported' };
   };
 
-  const scanReviewManagers = () => {
+  // 停止の疑いがある Review Manager を、コメントを見ないで分かるところまで調べる。
+  const collectStoppedReviewManagers = () => {
+    const stopped = [];
     const prRoot = path.join(recordRoot(workspace), 'pr');
     let prEntries;
     try {
@@ -1165,10 +982,10 @@ function main(argsOverride, opts = {}) {
     } catch (error) {
       if (error.code === 'ENOENT') {
         unknownReviewManagerNotifications.clear();
-        return;
+        return stopped;
       }
       reportUnknownReviewManager({ pr: 'unknown', reason: `records/pr を走査できません: ${error.message}` });
-      return;
+      return stopped;
     }
 
     const visiblePrs = new Set(prEntries
@@ -1290,7 +1107,7 @@ function main(argsOverride, opts = {}) {
 
       let cursor;
       try {
-        cursor = readCursor(workspace, owner.workerName, { strict: true });
+        cursor = readCursor(workspace, owner.workerName);
       } catch (error) {
         reportUnknownReviewManager({ pr, pid: manager.pid, startTime: owner.startTime, issue: owner.issue, reason: error.message });
         continue;
@@ -1302,10 +1119,23 @@ function main(argsOverride, opts = {}) {
         continue;
       }
 
-      const abnormalExit = findAbnormalExitNotification(owner);
+      stopped.push({ pr, manager, owner, stopGeneration });
+    }
+    return stopped;
+  };
+
+  const finishStoppedReviewManager = ({ pr, manager, owner, stopGeneration }, snapshot) => {
+      let cursor;
+      try {
+        cursor = readCursor(workspace, owner.workerName);
+      } catch (error) {
+        reportUnknownReviewManager({ pr, pid: manager.pid, startTime: owner.startTime, issue: owner.issue, reason: error.message });
+        return;
+      }
+      const abnormalExit = findAbnormalExitNotification(owner, snapshot);
       if (abnormalExit.status === 'unknown') {
         reportUnknownReviewManager({ pr, pid: manager.pid, startTime: owner.startTime, issue: owner.issue, reason: abnormalExit.error });
-        continue;
+        return;
       }
       if (abnormalExit.status === 'reported') {
         cursor.stoppedNotifiedPid = manager.pid;
@@ -1314,10 +1144,10 @@ function main(argsOverride, opts = {}) {
         const persisted = persistCursor(owner.workerName, owner.issue, cursor);
         if (!persisted) {
           stoppedReviewManagerNotificationsAwaitingCursor.set(owner.workerName, stopGeneration);
-          writeErr(`worker-supervisor: PR #${pr} の異常終了通知は確認済みですがカーソル保存に失敗しました。プロセス内でこの世代を通知済みに保持します`);
+          writeErr(`worker-delivery: PR #${pr} の異常終了通知は確認済みですがカーソル保存に失敗しました。プロセス内でこの世代を通知済みに保持します`);
         }
         unknownReviewManagerNotifications.delete(pr);
-        continue;
+        return;
       }
 
       // All state, cursor, and GitHub checks succeeded. A prior unknown-state notice
@@ -1330,10 +1160,10 @@ function main(argsOverride, opts = {}) {
         const result = _notifyOrchestrator({ workspace, issue: String(owner.issue), body });
         notified = result && result.status === 0;
         if (!notified) {
-          writeErr(`worker-supervisor: PR #${pr} の Review Manager 停止通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
+          writeErr(`worker-delivery: PR #${pr} の Review Manager 停止通知に失敗: ${(result?.stderr || '').trim() || '通知コマンドが成功を返しませんでした'}`);
         }
       } catch (error) {
-        writeErr(`worker-supervisor: PR #${pr} の Review Manager 停止通知に失敗: ${error.message}`);
+        writeErr(`worker-delivery: PR #${pr} の Review Manager 停止通知に失敗: ${error.message}`);
       }
       if (notified) {
         cursor.stoppedNotifiedPid = manager.pid;
@@ -1342,61 +1172,155 @@ function main(argsOverride, opts = {}) {
         const persisted = persistCursor(owner.workerName, owner.issue, cursor);
         if (!persisted) {
           stoppedReviewManagerNotificationsAwaitingCursor.set(owner.workerName, stopGeneration);
-          writeErr(`worker-supervisor: PR #${pr} の停止通知は届きましたがカーソル保存に失敗しました。プロセス内でこの世代を通知済みに保持します`);
+          writeErr(`worker-delivery: PR #${pr} の停止通知は届きましたがカーソル保存に失敗しました。プロセス内でこの世代を通知済みに保持します`);
         }
         writeOut(`REVIEW_MANAGER_STOP_DETECTED:${pr}:${manager.pid}`);
       }
-    }
   };
 
-  const observeMsgPollFn = opts.observeMsgPollFn || observeOrchestratorMsgPoll;
-  let connectedMsgPollRef = null;
-  let msgPollMissingSince = null;
-  let msgPollUnknownReported = false;
+  // ── 中断された配送の後始末 ────────────────────────────────────────────
+  // 予定が残っていれば、起動記録で「起動した／していない」を確定する。
+  const settleInFlight = (workerName, entry, issue, cursor) => {
+    const pending = cursor.inFlightDelivery;
+    const receiptPath = receiptPathFor(workspace, workerName, pending.instanceId);
+    const receipt = cancelOrRead(receiptPath);
+    if (receipt.state === 'cancelled') {
+      cursor.inFlightDelivery = null;
+      if (!persistCursor(workerName, issue, cursor)) return null;
+      return entry;
+    }
+
+    const previous = entry.rawProcessEntry?.instanceId ?? null;
+    let current = entry;
+    if (previous === (pending.previousInstanceId ?? null)) {
+      const processRef = _parentLiveness.captureProcess(receipt.pid, {
+        resourceKey: receipt.resourceKey, instanceId: receipt.instanceId,
+      });
+      let updated;
+      try {
+        updated = updateWorkerProcess(workspace, workerName, {
+          processRef, logPath: workerLogPath(workspace, workerName), startedAt: pending.startedAt,
+        });
+      } catch (error) {
+        throw new Error(unrecordedReason(error.code || error.message));
+      }
+      if (!updated) throw new Error(unrecordedReason(NO_WORKER_ENTRY));
+      current = loadWorkers(workspace).get(workerName) || entry;
+    }
+    const events = readCycleEvents(workspace, issue, { onError: () => {} });
+    if (!findLatestMatchingProjectedRun(events, { workerName, pid: receipt.pid })) {
+      _recordCycleEvent(workspace, issue, 'worker-started', {
+        workerName,
+        role: entry.skill ? deriveRoleFromSkill(entry.skill) : undefined,
+        skill: entry.skill,
+        agentId: entry.agentId,
+        pid: receipt.pid,
+        startTime: pending.startedAt,
+      });
+    }
+    if (parseMarker(pending.body || '')?.kind === 'plan-revision'
+        && (entry.skill === 'gh-maestro-coder' || entry.skill === 'gh-maestro-senior-coder')) {
+      markPlanningAfterPlanRevisionDelivered({ workspace, workerName, issue });
+    }
+    if (pending.contract && JSON.stringify(_readContract(workspace, workerName)) === JSON.stringify(pending.contract)) {
+      _clearContract(workspace, workerName);
+    }
+
+    cursor.deliveredIds.push(pending.commentId);
+    if (!cursor.seenIds.includes(pending.commentId)) cursor.seenIds.push(pending.commentId);
+    delete cursor.pendingDeliveries[String(pending.commentId)];
+    markDeliveredInMemory(workerName, pending.commentId);
+    cursor.inFlightDelivery = null;
+    if (persistCursor(workerName, issue, cursor)) removeLaunchedReceipt(receiptPath);
+    writeOut(`DELIVERED:${workerName}:${pending.commentId}`);
+    return current;
+  };
+
+  const journalFor = (workerName, entry, issue, cursor, { commentId, from, body }) => ({
+    begin: (record) => {
+      cursor.inFlightDelivery = {
+        ...record, commentId, from, body,
+        previousInstanceId: entry.rawProcessEntry?.instanceId ?? null,
+      };
+      if (persistCursor(workerName, issue, cursor)) return true;
+      cursor.inFlightDelivery = null;
+      return false;
+    },
+  });
+
+  // 配送の結果が出たら、次の処理を待たずに確定する。
+  const commitDelivery = (workerName, issue, cursor, receiptPath) => {
+    cursor.inFlightDelivery = null;
+    if (persistCursor(workerName, issue, cursor) && receiptPath) removeLaunchedReceipt(receiptPath);
+  };
 
   /**
-   * 1回のポーリングサイクル。
-   * 全ワーカーをスキャンし、新着メッセージの検出・配送を行う。
+   * 配送状態・ワーカーの生死・Review Manager の停止候補を調べ、必要なコメントの範囲を返す。
+   *
+   * @param {object|null} rawWorkers workers.json の内容
+   * @returns {{ requirements: Map<string,string|null>, workers: object[], reviewManagers: object[] }}
    */
-  function runOnce() {
-    if (!onceMode) {
-      const observedMsgPoll = observeMsgPollFn(workspace, _parentLiveness);
-      if (observedMsgPoll.state === 'alive') {
-        const changed = !connectedMsgPollRef
-          || !_parentLiveness.sameRef(connectedMsgPollRef, observedMsgPoll.processRef);
-        if (changed) {
-          writeOut(`${connectedMsgPollRef ? 'MSG_POLL_RECONNECTED' : 'MSG_POLL_CONNECTED'}:${observedMsgPoll.pid}`);
-          connectedMsgPollRef = observedMsgPoll.processRef;
-        }
-        msgPollMissingSince = null;
-        msgPollUnknownReported = false;
-      } else {
-        if (msgPollMissingSince === null) msgPollMissingSince = Date.now();
-        if (observedMsgPoll.state === 'unknown' && !msgPollUnknownReported) {
-          writeErr(`worker-supervisor: orchestrator msg-poll の生死を判定できません${observedMsgPoll.error ? `: ${observedMsgPoll.error.message}` : ''}`);
-          msgPollUnknownReported = true;
-        }
-        if (Date.now() - msgPollMissingSince >= MSG_POLL_RECONNECT_GRACE_MS) {
-          writeErr('worker-supervisor: orchestrator msg-poll が再接続猶予内に戻らなかったため終了します');
-          lifecycleCleanup(workspace);
-          if (residentLease && typeof residentLease.release === 'function') residentLease.release();
-          _parentDeathExit(0);
-          return { status: 'msg-poll-reconnect-timeout' };
-        }
-        return { status: 'waiting-for-msg-poll' };
+  function prepare(rawWorkers) {
+    const plan = { requirements: new Map(), workers: [], reviewManagers: [] };
+    if (isMigrationInProgress(workspace)) return plan;
+
+    for (const [workerName, loaded] of toWorkerMap(rawWorkers)) {
+      if (!loaded.issue) continue;
+      const issue = String(loaded.issue);
+      const key = `worker:${workerName}`;
+      try {
+        const cursor = readCursor(workspace, workerName);
+        const entry = cursor.inFlightDelivery
+          ? settleInFlight(workerName, loaded, issue, cursor)
+          : loaded;
+        if (!entry) continue;
+        const initialLiveness = checkWorkerLiveness(workerName, entry, issue);
+        if (initialLiveness === 'unknown') continue;
+        const needsAll = Object.values(cursor.pendingDeliveries).some((p) => !p.lastBody);
+        addRequirement(plan.requirements, issue, needsAll ? null : cursor.since);
+        plan.workers.push({ workerName, entry, issue, cursor, initialLiveness });
+      } catch (error) {
+        reportFailure(key, issue, `ワーカー "${workerName}" への配送を止めています: ${error.message}`);
       }
     }
 
-    writeOut('SCAN_START source=worker-supervisor.js scope=worker-delivery-scan orchestrator-inbox=separate-msg-poll.js');
+    try {
+      plan.reviewManagers = collectStoppedReviewManagers();
+      for (const { owner } of plan.reviewManagers) addRequirement(plan.requirements, owner.issue, null);
+      reportedFailures.delete('review-managers');
+    } catch (error) {
+      reportFailure('review-managers', null, `Review Manager の確認に失敗しました: ${error.message}`);
+    }
+    return plan;
+  }
 
-    const workers = loadWorkers(workspace);
-    let totalDetected = 0;
+  function execute(plan, snapshot) {
+    for (const item of plan.workers) {
+      const key = `worker:${item.workerName}`;
+      try {
+        if (isMigrationInProgress(workspace)) return;
+        processWorker(item, snapshot.get(item.issue));
+        reportedFailures.delete(key);
+      } catch (error) {
+        // 配送を止める失敗は、prepare と同じ文にして通知を1回にする。
+        const what = error.stopsDelivery ? 'への配送を止めています' : 'の配送処理で例外が発生しました';
+        reportFailure(key, item.issue, `ワーカー "${item.workerName}" ${what}: ${error.message}`);
+      }
+    }
+    for (const item of plan.reviewManagers) {
+      const key = `review-manager:${item.pr}`;
+      try {
+        finishStoppedReviewManager(item, snapshot);
+        reportedFailures.delete(key);
+      } catch (error) {
+        reportFailure(key, item.owner.issue, `PR #${item.pr} の Review Manager の確認で例外が発生しました: ${error.message}`);
+      }
+    }
+  }
 
-    for (const [workerName, entry] of workers) {
-      if (!entry.issue) continue;
-
-      const issue = String(entry.issue);
-      const cursor = readCursor(workspace, workerName);
+  function processWorker({ workerName, entry, issue, cursor, initialLiveness }, fetched) {
+      const usable = Boolean(fetched && fetched.ok && !fetched.truncated);
+      const allComments = usable ? fetched.comments : [];
 
       // ── ハング検知 ──────────────────────────────────────────────────
       // ワーカーが生存しているがログファイルの更新が一定時間止まっていれば「ハングの疑い」
@@ -1412,8 +1336,6 @@ function main(argsOverride, opts = {}) {
       // HANG_RESUMED として報告するのは誤り（ログが実際に動いたわけではない）。
       // pid+startTime の通知キーが現在のエントリと一致する場合のみ「復帰」として報告し、一致しない
       // （＝別プロセスの通知済み状態が残留しているだけの）場合は無言でクリアする。
-      const initialLiveness = checkWorkerLiveness(workerName, entry, issue);
-      if (initialLiveness === 'unknown') continue;
       if (initialLiveness === 'alive') {
         const logPath = workerLogPath(workspace, workerName);
         let mtimeMs = null;
@@ -1454,10 +1376,10 @@ function main(argsOverride, opts = {}) {
                 const notifyResult = _notifyOrchestrator({ workspace, issue, body });
                 notified = notifyResult.status === 0;
                 if (!notified) {
-                  writeErr(`worker-supervisor: hang通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
+                  writeErr(`worker-delivery: hang通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
                 }
               } catch (e) {
-                writeErr(`worker-supervisor: hang通知の投稿に失敗: ${e.message}`);
+                writeErr(`worker-delivery: hang通知の投稿に失敗: ${e.message}`);
               }
               // 通知成功時のみ通知済み状態を更新・永続化する。
               if (notified) {
@@ -1471,9 +1393,9 @@ function main(argsOverride, opts = {}) {
                 // いる等の EPERM でも停止せず、次サイクルの writeCursor 成功時にまとめて
                 // 永続化される（HANG_RESUMED と同じ扱い、Issue #250）。
                 try {
-                  writeCursor(workspace, workerName, cursor);
+                  _writeCursor(workspace, workerName, cursor);
                 } catch (e) {
-                  writeErr(`worker-supervisor: ${workerName} のカーソル保存に失敗しました: ${e.message}`);
+                  writeErr(`worker-delivery: ${workerName} のカーソル保存に失敗しました: ${e.message}`);
                   getWriteFailureMonitor(workerName, issue).onFailure(e.message);
                 }
               }
@@ -1497,9 +1419,9 @@ function main(argsOverride, opts = {}) {
             // 他プロセスがカーソルを掴んでいる等の EPERM でも停止せず、次サイクルの
             // writeCursor 成功時にまとめて永続化される（Issue #250）。
             try {
-              writeCursor(workspace, workerName, cursor);
+              _writeCursor(workspace, workerName, cursor);
             } catch (e) {
-              writeErr(`worker-supervisor: ${workerName} のカーソル保存に失敗しました: ${e.message}`);
+              writeErr(`worker-delivery: ${workerName} のカーソル保存に失敗しました: ${e.message}`);
               getWriteFailureMonitor(workerName, issue).onFailure(e.message);
             }
           }
@@ -1510,33 +1432,19 @@ function main(argsOverride, opts = {}) {
       const nowMs = Date.now();
       const pendingEntries = Object.entries(cursor.pendingDeliveries || {});
       for (const [commentIdStr, pending] of pendingEntries) {
-        const commentId = parseInt(commentIdStr, 10);
-        if (!Number.isFinite(commentId)) {
-          delete cursor.pendingDeliveries[commentIdStr];
-          continue;
-        }
+        const commentId = Number(commentIdStr);
 
         if (!shouldRetry(pending, nowMs)) continue;
 
-        writeOut(`RETRYING:${workerName}:${commentId}:${pending.retries + 1}`);
-
-        // メッセージ本文を再取得（pending 時に lastBody が保存されなかった古いエントリ対策）
+        // 本文が保存されていない古い pending は、取得済みのコメントから本文を引く。
         let messageBody = pending.lastBody || '';
         if (!messageBody) {
-          const bodyResult = _ghApiComments(repo, issue, null, { cwd: workspace });
-          if (bodyResult.status === 0) {
-            try {
-              const bodyComments = parseCommentsResponse(bodyResult.stdout);
-              if (bodyComments) {
-                const target = bodyComments.find(c => c.id === commentId);
-                if (target && target.body) {
-                  messageBody = target.body;
-                  cursor.pendingDeliveries[commentIdStr].lastBody = target.body;
-                }
-              }
-            } catch {
-              // body 再取得の parse 失敗 → 空で続行
-            }
+          const target = allComments.find(c => c.id === commentId);
+          if (target && target.body) {
+            messageBody = target.body;
+            cursor.pendingDeliveries[commentIdStr].lastBody = target.body;
+          } else if (!usable) {
+            continue;
           }
         }
 
@@ -1548,14 +1456,22 @@ function main(argsOverride, opts = {}) {
           homedir,
           issue,
           repo,
+          journal: journalFor(workerName, entry, issue, cursor, {
+            commentId, from: pending.lastFrom, body: messageBody,
+          }),
         });
         recordWorkerLiveness(workerName, entry, issue, deliveryResult.workerState);
+        if (deliveryResult.method === 'cursor-unwritable') continue;
+        // inFlightDelivery を残す。次の巡回の settleInFlight が確定させる。
+        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
+        writeOut(`RETRYING:${workerName}:${commentId}:${pending.retries + 1}`);
 
         if (deliveryResult.success) {
           cursor.deliveredIds.push(commentId);
           markDeliveredInMemory(workerName, commentId);
           delete cursor.pendingDeliveries[commentIdStr];
           writeOut(`DELIVERED:${workerName}:${commentId}`);
+          commitDelivery(workerName, issue, cursor, deliveryResult.receiptPath);
         } else {
           cursor.pendingDeliveries[commentIdStr] = {
             retries: pending.retries + 1,
@@ -1566,19 +1482,20 @@ function main(argsOverride, opts = {}) {
             lastBody: pending.lastBody,
           };
           writeOut(`DELIVERY_FAILED:${workerName}:${commentId}:${deliveryResult.error || 'unknown'}`);
+          commitDelivery(workerName, issue, cursor, deliveryResult.receiptPath);
 
           if (deliveryResult.method !== 'pending' && pending.retries + 1 >= MAX_RETRIES) {
-            writeErr(`worker-supervisor: ${workerName} comment ${commentId} — max retries (${MAX_RETRIES}) exceeded, giving up`);
+            writeErr(`worker-delivery: ${workerName} comment ${commentId} — max retries (${MAX_RETRIES}) exceeded, giving up`);
             // 断念を stderr に書くだけでは誰も読まない（detachedプロセスのstderrは通常誰も
             // 監視していない）。orchestrator自身のinboxに投稿し、確実に気づけるようにする。
             const giveUpBody = `⚠️ ワーカー "${workerName}" へのメッセージ配送に${MAX_RETRIES}回失敗し断念しました（comment ${commentId}）。最後のエラー: ${deliveryResult.error || 'unknown'}。ワーカーが応答不能になっている可能性があります。状態を確認し、必要なら再起動を検討してください。`;
             try {
               const notifyResult = _notifyOrchestrator({ workspace, issue, body: giveUpBody });
               if (notifyResult.status !== 0) {
-                writeErr(`worker-supervisor: 配送断念のorchestrator通知に失敗: ${(notifyResult.stderr || '').trim()}`);
+                writeErr(`worker-delivery: 配送断念のorchestrator通知に失敗: ${(notifyResult.stderr || '').trim()}`);
               }
             } catch (e) {
-              writeErr(`worker-supervisor: 配送断念のorchestrator通知に失敗: ${e.message}`);
+              writeErr(`worker-delivery: 配送断念のorchestrator通知に失敗: ${e.message}`);
             }
             // 5回のリトライを尽くした配送断念は確定的な終着点 → 契約を消費する。
             // これにより、別の新着メッセージで次回resumeされるときに不要な契約が残留しない。
@@ -1591,27 +1508,13 @@ function main(argsOverride, opts = {}) {
         }
       }
 
-      // ── 新着コメントのスキャン ─────────────────────────────────────
-      // カーソルが無い初回は since を指定せず全件取得（seenIds で重複防止）
+      if (!usable) {
+        persistCursor(workerName, issue, cursor);
+        return;
+      }
+      // 自分だけで取得したときと同じ範囲に絞る。
       const workerSince = cursor.since || null;
-      const apiResult = _ghApiComments(repo, issue, workerSince, { cwd: workspace });
-
-      if (apiResult.status !== 0) {
-        writeErr(`worker-supervisor: gh api エラー (worker ${workerName}, issue ${issue}): ${apiResult.stderr || apiResult.error?.message || '(empty)'}`);
-        continue;
-      }
-
-      let comments;
-      try {
-        comments = parseCommentsResponse(apiResult.stdout);
-      } catch {
-        writeErr(`worker-supervisor: JSON parse エラー (worker ${workerName}, issue ${issue})`);
-        continue;
-      }
-      if (comments === null) {
-        writeErr(`worker-supervisor: gh api の応答が配列ではありません (worker ${workerName}, issue ${issue})`);
-        continue;
-      }
+      const comments = filterSince(allComments, workerSince);
 
       // ── 未報告のまま居座るワーカーの検知（Issue #263） ─────────────────
       // ハング検知（ログ更新時刻ベース）とは独立の判定軸。ワーカーが自分の直近の起動
@@ -1638,9 +1541,9 @@ function main(argsOverride, opts = {}) {
         // Pending配送の再試行が先にカーソルを更新している場合がある。since は進めず、
         // その更新だけを残してからこのworkerの残りを飛ばす。
         persistCursor(workerName, issue, cursor);
-        continue;
+        return;
       }
-      const isAlive = staleCheckLiveness === 'alive';
+      const isAlive = staleCheckLiveness === 'alive' && initialLiveness === 'alive';
       if (isAlive && entry.startTime) {
         // 新プロセスが起動した場合は旧プロセスの停止通知キーをクリアする（同一プロセスなら保持し再通知を防ぐ）
         if (cursor.stoppedNotifiedPid !== null) {
@@ -1688,10 +1591,10 @@ function main(argsOverride, opts = {}) {
             const notifyResult = _notifyOrchestrator({ workspace, issue, body });
             notified = notifyResult.status === 0;
             if (!notified) {
-              writeErr(`worker-supervisor: 居座り通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
+              writeErr(`worker-delivery: 居座り通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
             }
           } catch (e) {
-            writeErr(`worker-supervisor: 居座り通知の投稿に失敗: ${e.message}`);
+            writeErr(`worker-delivery: 居座り通知の投稿に失敗: ${e.message}`);
           }
           // 通知成功時のみ通知済み状態を更新する（HANG_DETECTEDと同じ扱い）。永続化は
           // このワーカーの処理末尾にある共通の writeCursor に任せる（このブロックの後、
@@ -1714,7 +1617,17 @@ function main(argsOverride, opts = {}) {
           cursor.stoppedNotifiedStartTime = null;
           cursor.stoppedNotifiedAt = null;
         }
-      } else {
+      } else if (staleCheckLiveness === 'dead' && initialLiveness === 'alive') {
+        // 取得の後で終了した。この取得に無い報告がありうるので、停止の判定は次の巡回で行う。
+        const report = entry.startTime
+          ? getReportStatusSinceStart(comments, workerName, entry.startTime).report
+          : null;
+        if (report) {
+          cursor.reportedPid = entry.pid;
+          cursor.reportedStartTime = entry.startTime;
+          cursor.reportedCreatedAt = report.created_at;
+        }
+      } else if (staleCheckLiveness === 'dead') {
         // プロセスが終了した保留報告は次のPIDへ持ち越さない。
         cursor.staleReportPendingPid = null;
         cursor.staleReportPendingStartTime = null;
@@ -1765,10 +1678,10 @@ function main(argsOverride, opts = {}) {
               });
               if (recordResult && recordResult.ok === false) {
                 const reason = recordResult.error?.message || String(recordResult.error || 'unknown error');
-                writeErr(`worker-supervisor: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${reason}`);
+                writeErr(`worker-delivery: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${reason}`);
               }
             } catch (e) {
-              writeErr(`worker-supervisor: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${e.message}`);
+              writeErr(`worker-delivery: ワーカー "${workerName}" (PID ${entry.pid}) の停止記録に失敗: ${e.message}`);
             }
 
             if (reported === true) {
@@ -1782,10 +1695,10 @@ function main(argsOverride, opts = {}) {
                 const notifyResult = _notifyOrchestrator({ workspace, issue, body });
                 notified = notifyResult.status === 0;
                 if (!notified) {
-                  writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
+                  writeErr(`worker-delivery: 停止通知の投稿に失敗: ${(notifyResult.stderr || '').trim()}`);
                 }
               } catch (e) {
-                writeErr(`worker-supervisor: 停止通知の投稿に失敗: ${e.message}`);
+                writeErr(`worker-delivery: 停止通知の投稿に失敗: ${e.message}`);
               }
               if (notified) {
                 cursor.stoppedNotifiedPid = entry.pid;
@@ -1841,8 +1754,8 @@ function main(argsOverride, opts = {}) {
       }
 
       // ── 配送 ───────────────────────────────────────────────────────
+      let deferred = false;
       for (const candidate of candidates) {
-        totalDetected++;
         writeOut(`DETECTED:${workerName}:${candidate.cid}`);
 
         // 配送前に deliveredIds をチェック（重複防止）。writeCursor の失敗でディスクが
@@ -1861,8 +1774,17 @@ function main(argsOverride, opts = {}) {
           homedir,
           issue,
           repo,
+          journal: journalFor(workerName, entry, issue, cursor, {
+            commentId: candidate.cid, from: candidate.from, body: candidate.body,
+          }),
         });
         recordWorkerLiveness(workerName, entry, issue, deliveryResult.workerState);
+        if (deliveryResult.method === 'cursor-unwritable') {
+          // 保存できるようになった巡回で改めて検出する。
+          deferred = true;
+          continue;
+        }
+        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
 
         cursor.seenIds.push(candidate.cid);
 
@@ -1882,117 +1804,29 @@ function main(argsOverride, opts = {}) {
           };
           writeOut(`DELIVERY_FAILED:${workerName}:${candidate.cid}:${deliveryResult.error || 'unknown'}`);
         }
+        commitDelivery(workerName, issue, cursor, deliveryResult.receiptPath);
       }
 
       // ── カーソルを進める ──────────────────────────────────────────
       // candidates がいても既に配送済み（または配送失敗）の場合はカーソルを進める。
       // msg-poll.js と同様、since の境界に関する仮定を置かず seenIds で重複防止する。
-      if (maxCreated && maxCreated !== workerSince) {
+      if (!deferred && maxCreated && maxCreated !== workerSince) {
         cursor.since = maxCreated;
       }
 
-      // カーソル永続化は他プロセスがカーソルファイルを掴んでいる等で EPERM 失敗しうる
-      // （Issue #250）。例外はここで捕捉してこのワーカーの処理を終え、次サイクルで再試行
-      // する。ディスクが巻き戻っても deliveredIds はメモリキャッシュで重複配送を防ぐ。
+      // 保存の失敗は次の巡回で再試行する。
       persistCursor(workerName, issue, cursor);
-    }
-
-    scanReviewManagers();
-
-    writeOut(`SCAN_END:${workers.size}:${totalDetected} source=worker-supervisor.js scope=worker-delivery-scan workers=${workers.size} detected=${totalDetected} orchestrator-inbox=separate-msg-poll.js`);
   }
 
-  return {
-    code: 0,
-    lines: out,
-    errLines: err,
-    runOnce,
-    onceMode,
-    intervalMs,
-    workspace,
-    residentLease,
-    residentIdentity,
-  };
+  return { prepare, execute };
 }
 
+let _writeCursor = writeCursor;
 let _readContract = readContract;
 let _clearContract = clearContract;
 
-// ── CLI エントリポイント ──────────────────────────────────────────────────
-
-if (require.main === module) {
-  const rawArgs = process.argv.slice(2);
-
-  // --help/-h は role lease 取得等の副作用より前に判定する。
-  if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
-    process.stdout.write(USAGE + '\n');
-    process.exit(0);
-  }
-
-  const result = main(undefined, { streamOutput: true });
-
-  // role lease の解放は main() の成功・失敗を問わず、全 exit 経路で行う。
-  // main() が lease を取得していない（help・引数エラー）場合は null で no-op。
-  function releaseResidentLease() {
-    if (result.residentLease && typeof result.residentLease.release === 'function') {
-      result.residentLease.release();
-    }
-  }
-
-  for (const l of result.errLines) process.stderr.write(l + '\n');
-
-  if (result.code !== 0) {
-    releaseResidentLease();
-    for (const l of result.lines) process.stdout.write(l + '\n');
-    process.exit(result.code);
-  }
-
-  if (result.runOnce === null) {
-    // --help（main() が USAGE を返す場合）
-    releaseResidentLease();
-    for (const l of result.lines) process.stdout.write(l + '\n');
-    process.exit(0);
-  }
-
-  // PID registry に自己登録（表示・診断用途。排他の正本は role lease であり、二重化しない）
-  registerProcess(result.workspace, {
-    processRef: result.residentIdentity,
-    script: 'worker-supervisor.js',
-  });
-
-  const ru = result.runOnce;
-
-  function cleanup() {
-    lifecycleCleanup(result.workspace);
-    releaseResidentLease();
-    process.exit(0);
-  }
-
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
-
-  if (result.onceMode) {
-    // --once: 1回だけスキャンして終了
-    ru();
-    cleanup();
-  } else {
-    // 継続モード: 初回スキャンを即実行し、以降 intervalMs 間隔で継続
-    // 常駐監視の異常終了（非ゼロexit）を orchestrator へ通知する（Issue #301）。
-    // これまで worker-supervisor は異常終了時に一切通知していなかった。
-    // 正常終了（exit 0 = SIGINT / SIGTERM）では何もしない。
-    // --once 完了も exit 0 のため通知されない。
-    process.on('exit', () => { notifyWatchdogExit({ workspace: result.workspace, scriptName: 'worker-supervisor.js' }); });
-    ru();
-    setInterval(ru, result.intervalMs);
-  }
-}
-
-// ── テスト用 export ──────────────────────────────────────────────────────
-
 module.exports = {
-  _setGhRepoView: (fn) => { _ghRepoView = fn; },
-  _setGhApiComments: (fn) => { _ghApiComments = fn; },
-  _setObserveWorker: (fn) => { _observeWorker = fn; },
+  _setObserveWorker: (fn) => { _observeWorker = fn || observeWorker; },
   _setSleep: (fn) => { _sleep = fn; },
   _setNotifyOrchestrator: (fn) => { _notifyOrchestrator = fn; },
   // 実装を直接参照（テストが注入を戻す際の復元用。PR #251 の引数検証テストから使う）
@@ -2000,17 +1834,17 @@ module.exports = {
   _setReadContract: (fn) => { _readContract = fn || readContract; },
   _setClearContract: (fn) => { _clearContract = fn || clearContract; },
   _setParentLiveness: (value) => { _parentLiveness = value || processLiveness; },
-  _setParentDeathExit: (fn) => { _parentDeathExit = fn || defaultParentDeathExit; },
   _setRecordCycleEvent: (fn) => { _recordCycleEvent = fn || recordCycleEvent; },
-  main,
-  observeOrchestratorMsgPoll,
+  _setWriteCursor: (fn) => { _writeCursor = fn || writeCursor; },
+  DEFAULT_HANG_THRESHOLD_MS,
+  createDeliveryEngine,
   readCursor,
   writeCursor,
   cursorPath,
   stateDir,
+  receiptPathFor,
   loadWorkers,
   tryResumeAndDeliver,
   deliverMessage,
   shouldRetry,
-  USAGE,
 };
