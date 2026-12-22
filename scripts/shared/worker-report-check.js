@@ -9,7 +9,7 @@
 // require されるだけのモジュール（CLIエントリポイントなし）のため --help 対象外
 // （skill-asset-help ルール準拠）。
 
-const { parseMarker } = require('../msg-poll');
+const { parseMarker } = require('./message-marker');
 const { isTrustedCommentAuthor } = require('./comment-author-trust');
 
 /**

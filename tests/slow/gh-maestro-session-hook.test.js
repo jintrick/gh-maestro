@@ -10,7 +10,7 @@ const { spawn, spawnSync } = require('child_process');
 const processLiveness = require('../../scripts/shared/process-liveness');
 
 const SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'gh-maestro-session-hook.js');
-const SUPERVISOR_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'worker-supervisor.js');
+const MONITOR_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'msg-poll.js');
 const PROCESS_LIFECYCLE_SCRIPT = path.join(__dirname, '..', '..', 'scripts', 'process-lifecycle.js');
 const lifecycle = require('../../scripts/process-lifecycle');
 const TEST_PROCESS_START_TIME = '2026-07-25T00:00:00.000Z';
@@ -194,28 +194,28 @@ function waitFor(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForRunningSupervisors(workspace, timeoutMs = 20000) {
+async function waitForRunningMonitors(workspace, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let entries = [];
   while (Date.now() < deadline) {
     entries = lifecycle.findRunningInstances(workspace, {
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       allowSelf: true,
     });
     if (entries.length > 0) return entries;
     await waitFor(100);
   }
-  throw new Error(`worker-supervisor の起動を確認できません: ${JSON.stringify(entries)}`);
+  throw new Error(`msg-poll の起動を確認できません: ${JSON.stringify(entries)}`);
 }
 
-async function stopRunningSupervisors(workspace, processHandle) {
+async function stopRunningMonitors(workspace, processHandle) {
   const { killProcessTree } = require('../../scripts/shared/kill-tree');
   const hooks = createResidentRestartHooks();
   const targetPids = new Set();
   const checker = processLiveness.createLiveness({ startTimeCacheMs: 500 });
   const observePid = (pid) => {
-    const observed = checker.observeResource({ workspace, kind: 'resident', name: 'worker-supervisor' });
+    const observed = checker.observeResource({ workspace, kind: 'resident', name: 'msgpoll-orchestrator' });
     if (observed.state !== 'alive') return observed.state;
     return observed.manifest.pid === pid ? 'alive' : 'dead';
   };
@@ -227,7 +227,7 @@ async function stopRunningSupervisors(workspace, processHandle) {
   };
 
   const initialEntries = lifecycle.findRunningInstances(workspace, {
-    script: 'worker-supervisor.js',
+    script: 'msg-poll.js',
     workerName: null,
     allowSelf: true,
   });
@@ -242,7 +242,7 @@ async function stopRunningSupervisors(workspace, processHandle) {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     const entries = lifecycle.findRunningInstances(workspace, {
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       allowSelf: true,
     });
@@ -255,7 +255,7 @@ async function stopRunningSupervisors(workspace, processHandle) {
 
   const remainingPids = [...targetPids].filter((pid) => observePid(pid) === 'alive');
   if (remainingPids.length === 0) return;
-  throw new Error(`worker-supervisor の停止確認がタイムアウトしました。残存PID: ${JSON.stringify(remainingPids)}`);
+  throw new Error(`msg-poll の停止確認がタイムアウトしました。残存PID: ${JSON.stringify(remainingPids)}`);
 }
 
 function removeDirectory(directory) {
@@ -373,7 +373,7 @@ test('CLI通し: 段階失敗時は終了コード0で失敗段階と理由をst
   }
 });
 
-test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset・再起動を完了する', async () => {
+test('CLI通し: 生存中のplugin monitor msg-pollを維持したままhookがreset・再起動を完了する', async () => {
   const workspace = createWorkspace();
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghm-session-hook-resident-bin-'));
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghm-session-hook-resident-runtime-'));
@@ -387,7 +387,7 @@ test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset�
   try {
     const fakeGh = createFakeGh(binDir);
     const env = hookEnv(binDir, runtimeDir, fakeGh);
-    supervisor = spawn(process.execPath, [SUPERVISOR_SCRIPT, '--workspace', workspace, '--interval', '1'], {
+    supervisor = spawn(process.execPath, [MONITOR_SCRIPT, 'orchestrator', '--workspace', workspace, '--interval', '1', '--plugin-monitor'], {
       cwd: workspace,
       env: { ...env, GH_MAESTRO_WORKER: 'orchestrator' },
       // The downstream resident is a real child of this test process. Keep stdin
@@ -395,8 +395,8 @@ test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset�
       stdio: ['pipe', 'ignore', 'ignore'],
     });
 
-    const initialEntries = await waitForRunningSupervisors(workspace);
-    assert.equal(initialEntries.length, 1, 'hook開始前にworker-supervisorが1つだけ生存している');
+    const initialEntries = await waitForRunningMonitors(workspace);
+    assert.equal(initialEntries.length, 1, 'hook開始前にmsg-pollが1つだけ生存している');
 
     const sweepResult = spawnSync(process.execPath, [PROCESS_LIFECYCLE_SCRIPT, 'sweep', '--workspace', workspace], {
       cwd: workspace,
@@ -404,8 +404,8 @@ test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset�
       encoding: 'utf8',
     });
     assert.equal(sweepResult.status, 0, `稼働中常駐を含むsweepが成功する: ${sweepResult.stderr}`);
-    const afterSweepEntries = await waitForRunningSupervisors(workspace);
-    assert.equal(afterSweepEntries.length, 1, '単独sweep後もworker-supervisorが1つだけ生存する');
+    const afterSweepEntries = await waitForRunningMonitors(workspace);
+    assert.equal(afterSweepEntries.length, 1, '単独sweep後もmsg-pollが1つだけ生存する');
 
     const result = runHook(workspace, env);
     assert.equal(result.status, 0, `hookは常駐生存中でも成功する: ${result.stderr}`);
@@ -427,13 +427,13 @@ test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset�
     assert.equal(stateResult.status, 'ok');
     assert.equal(outputSessionId, stateResult.state.sessionId);
 
-    const replacementEntries = await waitForRunningSupervisors(workspace);
-    assert.equal(replacementEntries.length, 1, 'hook後のworker-supervisorは1つだけ生存する');
+    const replacementEntries = await waitForRunningMonitors(workspace);
+    assert.equal(replacementEntries.length, 1, 'hook後のmsg-pollは1つだけ生存する');
     assert.equal(processLiveness.observe(processLiveness.readRef(replacementEntries[0])), 'alive');
   } finally {
     let stopError = null;
     try {
-      await stopRunningSupervisors(workspace, supervisor);
+      await stopRunningMonitors(workspace, supervisor);
     } catch (error) {
       stopError = error;
     }
@@ -442,10 +442,10 @@ test('CLI通し: 生存中のworker-supervisorを維持したままhookがreset�
       if (!stopError) {
         assertNoResidentLeases(workspace);
         assert.deepEqual(lifecycle.findRunningInstances(workspace, {
-          script: 'worker-supervisor.js',
+          script: 'msg-poll.js',
           workerName: null,
           allowSelf: true,
-        }), [], 'worker-supervisorのPID registryがteardown後に残っていないこと');
+        }), [], 'msg-pollのPID registryがteardown後に残っていないこと');
       }
     } catch (error) {
       cleanupError ||= error;
@@ -471,7 +471,8 @@ test('CLI通し: 常駐プロセスのOS endpoint identity取得に失敗した�
     const env = hookEnv(binDir, runtimeDir, fakeGh);
     supervisor = spawn(process.execPath, [
       '-r', RESIDENT_IDENTITY_FAILURE_PRELOAD,
-      SUPERVISOR_SCRIPT,
+      MONITOR_SCRIPT,
+      'orchestrator',
       '--workspace', workspace,
       '--interval', '1',
     ], {
@@ -481,7 +482,7 @@ test('CLI通し: 常駐プロセスのOS endpoint identity取得に失敗した�
     });
 
     const registryPath = lifecycle.pidFilePath(workspace, supervisor.pid);
-    const leasePath = path.join(workspace, '.gh-maestro', 'leases', 'resident-role-worker-supervisor.json');
+    const leasePath = path.join(workspace, '.gh-maestro', 'leases', 'resident-role-msgpoll-orchestrator.json');
     const stderr = [];
     supervisor.stdout.on('data', () => {});
     supervisor.stderr.on('data', (chunk) => stderr.push(String(chunk)));
@@ -500,7 +501,7 @@ test('CLI通し: 常駐プロセスのOS endpoint identity取得に失敗した�
   } finally {
     let stopError = null;
     try {
-      if (supervisor) await stopRunningSupervisors(workspace, supervisor);
+      if (supervisor) await stopRunningMonitors(workspace, supervisor);
     } catch (error) {
       stopError = error;
     }

@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const migrateRecords = require('../scripts/migrate-records');
-const workerSupervisor = require('../scripts/worker-supervisor');
+const workerDelivery = require('../scripts/shared/worker-delivery');
 const { planMigration } = migrateRecords;
 const inboxSupervisorControl = require('../scripts/shared/worker-supervisor-control');
 const { findRunningInstance } = require('../scripts/process-lifecycle');
@@ -160,7 +160,7 @@ test('migration classifies inbox-supervisor cursors vs contracts by their direct
   assert.equal(fs.existsSync(path.join(dir, '.gh-maestro', 'records', 'issue', '5', 'workers', 'issue-5-coder-fix', 'contract.json')), true);
   const cursorDestination = path.join(dir, '.gh-maestro', 'records', 'issue', '5', 'workers', 'issue-5-coder-fix', 'cursor.json');
   assert.deepEqual(JSON.parse(fs.readFileSync(cursorDestination, 'utf8')), cursorState);
-  assert.deepEqual(workerSupervisor.readCursor(dir, 'issue-5-coder-fix'), cursorState);
+  assert.deepEqual(workerDelivery.readCursor(dir, 'issue-5-coder-fix'), { ...cursorState, inFlightDelivery: null });
 });
 
 test('migration moves an assistant-watch record without an assistant registry', () => {

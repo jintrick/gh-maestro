@@ -16,6 +16,8 @@ const ARTIFACTS = Object.freeze({
   // 旧形式（Issue #835 以前）の実装承認記録。旧形式のワーカーの読み替えにだけ使う。
   IMPLEMENTATION_APPROVAL: 'implementationApproval',
   MODEL_PHASE: 'modelPhase',
+  // 配送で再開するワーカーの起動記録（launch-receipt.js）を置くディレクトリ。
+  LAUNCH_RECEIPTS: 'launchReceipts',
   ASSISTANT_WATCH: 'assistantWatch',
   REVIEW_MANAGER_JSON: 'reviewManagerJson',
   REVIEW_MANAGER_CLAIM: 'reviewManagerClaim',
@@ -108,6 +110,9 @@ function recordPath(workspace, params) {
       break;
     case ARTIFACTS.MODEL_PHASE:
       candidate = path.join(worker(), 'model-phase.json');
+      break;
+    case ARTIFACTS.LAUNCH_RECEIPTS:
+      candidate = path.join(worker(), 'launch-receipts');
       break;
     case ARTIFACTS.ASSISTANT_WATCH:
       if (params.ownerKind !== 'issue' || params.workerName !== undefined) {

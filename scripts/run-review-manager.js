@@ -1340,7 +1340,7 @@ async function superviseReviewManager({
     beginReviewManagerGeneration(workspace, pr, startedAt);
     writeRunningReviewManager(lockFile, { processRef: owner, startTime: startedAt, issue });
     // manager.starting はReview Managerの終了フックを含むshimが所有する。
-    // hookが異常終了通知を投稿し終える前にsupervisorが停止通知を送らないよう、
+    // hookが異常終了通知を投稿し終える前にワーカーへの配送が停止通知を送らないよう、
     // manager.runningの書き込み後もここでは予約を解放しない。
   } catch (e) {
     return { outcome: 'setup-failed', exitCode: 1, artifact: null, agentPid: null, reviewWtDir: null, reason: `初期化失敗: ${e.message}` };

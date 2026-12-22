@@ -1857,3 +1857,44 @@ test('acquireLease: EEXIST 後に不明な lease が現れても削除しない'
     assert.deepEqual(store.read('race'), existing);
   } finally { installTestLiveness(null); cleanupStore(store); }
 });
+
+test('acquireResidentLease: beforeClaim は旧monitorの停止後・leaseの確保前に呼ぶ', () => {
+  const store = tempStore();
+  const workspace = store._tmpDir;
+  let oldMonitorAlive = true;
+  const checker = createTestLiveness({
+    probePid: (pid) => pid === process.pid ? 'alive' : pid === 4242 && oldMonitorAlive ? 'alive' : 'dead',
+  });
+  try {
+    installTestLiveness(checker);
+    const role = lease.POLL_PR_MONITOR_ROLE;
+    const oldRef = checker.captureProcess(4242, {
+      workspace, kind: 'resident', name: role, instanceId: 'old-instance',
+    });
+    const residentStore = lease.createResidentLeaseStore(workspace);
+    residentStore.write(lease.roleLeaseKey(role), checker.writeRef({
+      workerName: role, phase: 'active', createdAt: '2026-10-29T00:00:00.000Z',
+    }, oldRef));
+    lease._setKillProcessTree(() => { oldMonitorAlive = false; });
+    lease._setSleep(() => {});
+
+    const seen = [];
+    const result = lease.acquireResidentLease({
+      workspace,
+      role,
+      handoff: true,
+      takeover: true,
+      processRef: checker.prepareSelf({ workspace, kind: 'resident', name: role }),
+      beforeClaim: () => seen.push({
+        oldMonitorAlive, leaseOwner: residentStore.read(lease.roleLeaseKey(role))?.pid ?? null,
+      }),
+    });
+
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].oldMonitorAlive, false);
+    assert.notEqual(seen[0].leaseOwner, process.pid);
+    result.release();
+  } finally {
+    cleanupStore(store);
+  }
+});

@@ -53,7 +53,7 @@ test('model phase integration: 計画中の再開・工程6の承認・計画修
     fs.writeFileSync(path.join(meta, 'workers.json'), JSON.stringify(originalWorkers, null, 2), 'utf8');
 
     const launchArgs = [];
-    // 起動の失敗を差し込むための口。worker-supervisor は読み込み時に起動関数を取り込むため、
+    // 起動の失敗を差し込むための口。worker-delivery は読み込み時に起動関数を取り込むため、
     // 差し替えた関数そのものは入れ替えず、この口で失敗させる。
     let failNextLaunch = null;
     const originalLaunch = headlessLaunch.launchAgentHeadless;
@@ -70,10 +70,10 @@ test('model phase integration: 計画中の再開・工程6の承認・計画修
     closedPrGuard._setListFn(() => ({ status: 0, stdout: '[]', stderr: '' }));
 
     try {
-      const supervisor = require('../scripts/worker-supervisor');
-      supervisor._setSleep(() => {});
+      const delivery = require('../scripts/shared/worker-delivery');
+      delivery._setSleep(() => {});
 
-      const deliver = (body, { modelPhase = null } = {}) => supervisor.tryResumeAndDeliver({
+      const deliver = (body, { modelPhase = null } = {}) => delivery.tryResumeAndDeliver({
         workerName,
         agentId,
         skill,
@@ -190,7 +190,7 @@ test('model phase integration: 計画中の再開・工程6の承認・計画修
       }
       assert.equal(orchestratorBodies.length, 1);
       assert.equal(readModelPhase(workspace, workerName), 'implementation', '送信しただけでは記録を変えない');
-      assert.equal(parseMarker(orchestratorBodies[0]).to, workerName, 'worker-supervisor は宛先がこのワーカーのコメントを配送する');
+      assert.equal(parseMarker(orchestratorBodies[0]).to, workerName, '配送は宛先がこのワーカーのコメントを届ける');
       const replanBody = orchestratorBodies[0];
 
       const afterReplanRequest = deliver(replanBody);
@@ -249,7 +249,7 @@ test('model phase integration: 計画中の再開・工程6の承認・計画修
       // (c) 起動後に記録を書けなければ、依頼は届いているので配送は成功とし、orchestrator に1回知らせる。
       approve();
       const notifications = [];
-      supervisor._setNotifyOrchestrator((params) => {
+      delivery._setNotifyOrchestrator((params) => {
         notifications.push(params);
         return { status: 0, stdout: '', stderr: '' };
       });
@@ -263,7 +263,7 @@ test('model phase integration: 計画中の再開・工程6の承認・計画修
       try {
         writeFailure = deliver(replanBody);
       } finally {
-        supervisor._setNotifyOrchestrator(supervisor._notifyOrchestrator);
+        delivery._setNotifyOrchestrator(delivery._notifyOrchestrator);
       }
       assert.equal(writeFailure.success, true, writeFailure.error);
       assertLaunchedWith('planning', '記録の書き込み失敗時の起動');

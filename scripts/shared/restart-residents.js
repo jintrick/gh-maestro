@@ -11,24 +11,22 @@
 // stdout が呼び出し元の Monitor へ届く契約を持つため、旧形式の通常Monitor常駐はdetached
 // 起動せず、停止後にMonitorから同じ引数で張り直すコマンドを返す。現行plugin monitorは
 // pluginのセッションライフサイクルが正本なので通常のinstall/resetでは保持する。
-// installのPR1移行だけはendpointを持たない旧plugin常駐を停止し、次の対話型plugin sessionが
-// 現行コードを起動する。
+// 旧版の独立常駐 worker-supervisor.js（改名前は inbox-supervisor.js）は、配送を担う唯一の
+// プロセスになりうるので検出だけ行い、停止しない。配送を引き継ぐ受信監視は、セッションの
+// 起動し直しで現行コードになる。
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('./child-process');
+const { spawnSync } = require('./child-process');
 const { killProcessTree } = require('./kill-tree');
 const { loadStatusPane } = require('./status-pane-registry');
 const processLiveness = require('./process-liveness');
-const { createChildLivenessEnv } = processLiveness;
 const {
   findRunningInstances,
   unregisterProcess,
   pidFilePath,
 } = require('../process-lifecycle');
 const {
-  LEGACY_INBOX_SUPERVISOR_ROLE,
-  WORKER_SUPERVISOR_ROLE,
   msgPollRole,
   roleLeaseKey,
   createResidentLeaseStore,
@@ -45,15 +43,14 @@ const {
 } = require('./pane-launch');
 
 const RESIDENT_SPECS = Object.freeze([
-  Object.freeze({ script: 'worker-supervisor.js', workerName: null, monitorRequired: false }),
-  Object.freeze({ script: 'msg-poll.js', workerName: null, monitorRequired: true }),
-  Object.freeze({ script: 'poll-pr.js', workerName: null, monitorRequired: true }),
-  Object.freeze({ script: 'poll-reviews.js', workerName: null, monitorRequired: true }),
+  Object.freeze({ script: 'msg-poll.js', workerName: null }),
+  Object.freeze({ script: 'poll-pr.js', workerName: null }),
+  Object.freeze({ script: 'poll-reviews.js', workerName: null }),
 ]);
 
-const LEGACY_RESIDENT_SCRIPT_ALIASES = Object.freeze(new Map([
-  ['inbox-supervisor.js', 'worker-supervisor.js'],
-]));
+// 旧版の独立常駐。検出して報告するだけで、停止も起動もしない。
+const LEGACY_DELIVERY_SPEC = Object.freeze({ script: 'worker-supervisor.js', workerName: null });
+const LEGACY_DELIVERY_SCRIPTS = Object.freeze(['worker-supervisor.js', 'inbox-supervisor.js']);
 
 const DEFAULT_MAX_ATTEMPTS = 20;
 const DEFAULT_WAIT_MS = 100;
@@ -71,14 +68,13 @@ function createResidentRestartHooks() {
     pidFilePath,
     killProcessTree,
     releaseResidentLeaseForProcess,
-    spawn,
     sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   };
 }
 
 function specForScript(script) {
-  const canonicalScript = LEGACY_RESIDENT_SCRIPT_ALIASES.get(script) || script;
-  return RESIDENT_SPECS.find((spec) => spec.script === canonicalScript) || null;
+  if (LEGACY_DELIVERY_SCRIPTS.includes(script)) return LEGACY_DELIVERY_SPEC;
+  return RESIDENT_SPECS.find((spec) => spec.script === script) || null;
 }
 
 function isResidentEntry(entry) {
@@ -94,7 +90,7 @@ function isPluginManagedEntry(entry) {
 }
 
 /**
- * 常駐4種のうち、現在生存している registry エントリを捕捉する。
+ * 常駐（旧版の独立した配送常駐を含む）のうち、現在生存している registry エントリを捕捉する。
  * 読み取りに失敗した場合は空集合にせず例外を伝播し、kill/startを行わない。
  * session-pidが引数に無い旧プロセスについては、停止前にそのPIDの親チェーンから
  * 解決した値をエントリへ保持する。
@@ -112,7 +108,6 @@ function captureResidentEntries(workspace, hooks = createResidentRestartHooks(),
 }
 
 function fallbackArgs(spec, workspace) {
-  if (spec.script === 'worker-supervisor.js') return ['--workspace', workspace];
   if (spec.script === 'msg-poll.js') return ['orchestrator', '--workspace', workspace];
   return null;
 }
@@ -138,12 +133,6 @@ function buildRestartArgs(spec, entry, workspace, hooks, opts = {}) {
   };
 }
 
-function residentLogPath(workspace, script) {
-  const dir = path.join(workspace, '.gh-maestro', 'resident-restart-logs');
-  fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, `${script}-${Date.now()}-${process.pid}.log`);
-}
-
 function formatCommand(scriptPath, args) {
   return [process.execPath, scriptPath, ...args].map((part) => JSON.stringify(String(part))).join(' ');
 }
@@ -151,11 +140,6 @@ function formatCommand(scriptPath, args) {
 function residentLeaseRoles(entry) {
   const spec = specForScript(entry.script);
   if (!spec) return [];
-  if (spec.script === 'worker-supervisor.js') {
-    // inbox-supervisor.js は移行前の互換leaseも残し得るため、canonical roleと
-    // legacy roleを同じ所有者同一性で回収する。
-    return [WORKER_SUPERVISOR_ROLE, LEGACY_INBOX_SUPERVISOR_ROLE];
-  }
   if (spec.script === 'msg-poll.js') return [msgPollRole(entry.workerName ?? 'orchestrator')];
   return [];
 }
@@ -325,114 +309,6 @@ function ensureCapturedEntriesStopped(entries, hooks, opts = {}) {
     return `旧PID ${entry.pid} の生死を判定できないため、重複起動を防止して中断しました`;
   }
   return null;
-}
-
-function findReplacementEntry(workspace, spec, oldPids, hooks) {
-  const entries = hooks.findRunningInstances(workspace, {
-    script: spec.script,
-    workerName: spec.workerName,
-    failOnReadError: true,
-  });
-  return entries.find((entry) => !oldPids.has(entry.pid)) || null;
-}
-
-function missingReplacementError(spec, processRef, childPid, logPath, hooks) {
-  const state = (hooks.liveness || processLiveness).observe(processRef);
-  if (state === 'unknown') {
-    return `${spec.script} の新しいregistry登録を確認できず、起動PID ${childPid} の生死も判定できません（起動ログ: ${logPath}）`;
-  }
-  if (state === 'alive') {
-    return `${spec.script} の起動PID ${childPid} は生存していますが、新しいregistry登録を確認できませんでした（登録遅延またはregistry可視化遅延。起動ログ: ${logPath}）`;
-  }
-  return `${spec.script} の起動PID ${childPid} はregistry登録を確認する前に終了しました（起動ログ: ${logPath}）`;
-}
-
-function startEntry(workspace, scriptsPath, spec, entry, oldPids, hooks, opts = {}, prebuilt = null) {
-  let built = prebuilt;
-  if (!built) {
-    try {
-      built = buildRestartArgs(spec, entry, workspace, hooks, opts);
-    } catch (e) {
-      return { ok: false, error: e.message };
-    }
-  }
-
-  const scriptPath = path.join(scriptsPath, spec.script);
-  let logPath;
-  let logFd;
-  let child;
-  let processRef;
-  try {
-    logPath = residentLogPath(workspace, spec.script);
-    logFd = fs.openSync(logPath, 'a');
-    const residentName = spec.script === 'msg-poll.js'
-      ? msgPollRole(entry.workerName ?? 'orchestrator')
-      : spec.script === 'worker-supervisor.js'
-        ? WORKER_SUPERVISOR_ROLE
-        : spec.script === 'poll-pr.js'
-          ? `poll-pr:${built.args[0]}`
-          : spec.script === 'poll-reviews.js'
-            ? `poll-reviews:${built.args[0]}`
-            : `${spec.script}:${entry.workerName ?? 'orchestrator'}`;
-    const childLiveness = createChildLivenessEnv({
-      env: process.env,
-      workspace,
-      kind: 'resident',
-      name: residentName,
-    });
-    child = hooks.spawn(process.execPath, [scriptPath, ...built.args], {
-      detached: true,
-      windowsHide: true,
-      stdio: ['ignore', logFd, logFd],
-      env: {
-        ...process.env,
-        GH_MAESTRO_WORKER: process.env.GH_MAESTRO_WORKER || 'orchestrator',
-        ...childLiveness.env,
-      },
-    });
-    if (!child || !isValidPid(child.pid)) {
-      return { ok: false, error: `${spec.script} のspawn結果から有効なPIDを取得できません` };
-    }
-    processRef = (hooks.liveness || processLiveness).captureProcess(child.pid, childLiveness);
-    if (typeof child.unref === 'function') child.unref();
-  } catch (e) {
-    return { ok: false, error: `${spec.script} の起動に失敗しました: ${e.message}` };
-  } finally {
-    if (logFd !== undefined) {
-      try { fs.closeSync(logFd); } catch {}
-    }
-  }
-
-  let replacement;
-  try {
-    replacement = findReplacementEntry(workspace, spec, oldPids, hooks);
-  } catch (e) {
-    return { ok: false, error: `${spec.script} の起動後registry確認に失敗しました: ${e.message}` };
-  }
-
-  const maxAttempts = opts.startupConfirmAttempts ?? opts.maxAttempts ?? DEFAULT_STARTUP_CONFIRM_ATTEMPTS;
-  const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
-  for (let attempt = 0; !replacement && attempt < maxAttempts; attempt++) {
-    hooks.sleep(waitMs);
-    try {
-      replacement = findReplacementEntry(workspace, spec, oldPids, hooks);
-    } catch (e) {
-      return { ok: false, error: `${spec.script} の起動後registry確認に失敗しました: ${e.message}` };
-    }
-  }
-
-  if (!replacement) {
-    return {
-      ok: false,
-      error: missingReplacementError(spec, processRef, child.pid, logPath, hooks),
-    };
-  }
-  return {
-    ok: true,
-    pid: replacement.pid,
-    args: built.args,
-    command: formatCommand(scriptPath, built.args),
-  };
 }
 
 function monitorCommandForEntry(scriptsPath, spec, entry, hooks = createResidentRestartHooks(), opts = {}) {
@@ -614,14 +490,13 @@ function restartStatusPane(workspace, scriptsPath, opts = {}) {
 }
 
 /**
- * 常駐4種を入れ替える。
+ * 常駐3種を入れ替える。旧版の独立した配送常駐は、検出したら `session-restart-required` を返す。
  *
  * @param {string} workspace
  * @param {object} opts
  * @param {string} opts.scriptsPath 現行スクリプトのディレクトリ
  * @param {object[]} [opts.preCapturedEntries] reset-sessionが停止前に捕捉したエントリ
  * @param {boolean} [opts.skipStop=false] preCapturedEntriesが既に停止済みの場合にtrue
- * @param {number} [opts.startupConfirmAttempts] detached起動後のregistry確認回数
  * @param {object} [opts.hooks] テスト用依存注入
  * @returns {{results: object[], errors: string[], entries: object[]}}
  *   通常Monitor常駐のstatusは `monitor-required` となり、commandsにMonitorで実行する
@@ -644,7 +519,9 @@ function restartResidents(workspace, opts = {}) {
     };
   }
 
-  const capturedEntries = entries;
+  // 旧版の配送常駐が居る間は、配送が受信監視の endpoint を頼るので、旧形式の msg-poll も止めない。
+  const legacyDelivery = entries.filter((entry) => specForScript(entry.script) === LEGACY_DELIVERY_SPEC);
+  const capturedEntries = entries.filter((entry) => specForScript(entry.script) !== LEGACY_DELIVERY_SPEC);
   const pluginManagedEntries = capturedEntries.filter(isPluginManagedEntry);
   const pluginManagedScripts = new Set(pluginManagedEntries.map((entry) => entry.script));
   const hasPluginManagedPollPr = pluginManagedScripts.has('poll-pr.js');
@@ -652,6 +529,7 @@ function restartResidents(workspace, opts = {}) {
   // poll-pr が plugin 管理なら poll-reviews も停止対象から外す。
   const entriesToRestart = capturedEntries.filter((entry) => {
     if (isPluginManagedEntry(entry)) return false;
+    if (legacyDelivery.length > 0 && entry.script === 'msg-poll.js') return false;
     if (hasPluginManagedPollPr && entry.script === 'poll-reviews.js') return false;
     return true;
   });
@@ -689,6 +567,20 @@ function restartResidents(workspace, opts = {}) {
       } : {}),
     };
   });
+  if (legacyDelivery.length > 0) {
+    const msgPoll = results.find((result) => result.script === 'msg-poll.js');
+    if (msgPoll.status === 'pending') {
+      msgPoll.status = 'session-restart-required';
+      msgPoll.reason = '旧版の配送常駐が受信監視を必要とするため停止しません';
+    }
+    results.unshift({
+      script: LEGACY_DELIVERY_SPEC.script,
+      status: 'session-restart-required',
+      oldPids: legacyDelivery.map((entry) => entry.pid),
+      monitorRequired: false,
+      reason: '配送を担っているため停止しません。セッションを起動し直すと受信監視へ引き継がれます',
+    });
+  }
   const resultByScript = new Map(results.map((result) => [result.script, result]));
   const errors = [];
 
@@ -739,7 +631,7 @@ function restartResidents(workspace, opts = {}) {
     }
   }
 
-  const pollPrWasScheduled = () => ['replaced', 'monitor-required', 'plugin-managed']
+  const pollPrWasScheduled = () => ['monitor-required', 'plugin-managed']
     .includes(resultByScript.get('poll-pr.js').status);
   for (const spec of RESIDENT_SPECS) {
     const result = resultByScript.get(spec.script);
@@ -759,42 +651,18 @@ function restartResidents(workspace, opts = {}) {
       continue;
     }
 
-    const oldPids = new Set(capturedEntries.flatMap((entry) => entry.script === spec.script ? [entry.pid] : []));
     const readyEntries = oldEntries.filter((entry) => plans.get(entry)?.ok);
 
-    if (spec.monitorRequired) {
-      const commands = readyEntries.map((entry) => plans.get(entry).command);
-      if (commands.length !== oldEntries.length) {
-        result.status = 'failed';
-        result.reason = result.reason || `${spec.script} のMonitor再接続コマンドを構築できません`;
-        continue;
-      }
-      result.status = 'monitor-required';
-      result.monitorRequired = true;
-      result.monitorScript = spec.script;
-      result.commands = commands;
+    const commands = readyEntries.map((entry) => plans.get(entry).command);
+    if (commands.length !== oldEntries.length) {
+      result.status = 'failed';
+      result.reason = result.reason || `${spec.script} のMonitor再接続コマンドを構築できません`;
       continue;
     }
-
-    const startedEntries = [];
-    const replacementPids = new Set(oldPids);
-    for (const entry of readyEntries) {
-      const started = startEntry(workspace, opts.scriptsPath, spec, entry, replacementPids, hooks, opts, plans.get(entry));
-      if (!started.ok) {
-        result.status = 'failed';
-        result.reason = started.error;
-        errors.push(`${spec.script}: ${started.error}`);
-        break;
-      }
-      startedEntries.push(started);
-      replacementPids.add(started.pid);
-    }
-    if (result.status === 'failed') continue;
-
-    result.status = 'replaced';
-    result.verified = true;
-    result.newPids = startedEntries.map((started) => started.pid);
-    result.commands = startedEntries.map((started) => started.command);
+    result.status = 'monitor-required';
+    result.monitorRequired = true;
+    result.monitorScript = spec.script;
+    result.commands = commands;
   }
 
   const result = { entries, results, errors };
@@ -813,6 +681,21 @@ function restartResidents(workspace, opts = {}) {
     }
   }
   return result;
+}
+
+/**
+ * セッションの起動し直しが要るかを返す。要らなければ null。
+ * @param {object[]} results restartResidents の results
+ */
+function sessionRestartReason(results) {
+  const reasons = [];
+  if (results.some((result) => result.script === LEGACY_DELIVERY_SPEC.script)) {
+    reasons.push('旧版の worker-supervisor.js が稼働中です');
+  }
+  if (results.some((result) => result.script === 'msg-poll.js' && result.pluginManaged)) {
+    reasons.push('plugin monitor の msg-poll.js は起動中のコードのまま動いています');
+  }
+  return reasons.length > 0 ? reasons.join(' / ') : null;
 }
 
 function formatResidentResult(result) {
@@ -846,6 +729,7 @@ module.exports = {
   isPluginManagedEntry,
   cleanupLegacyResidentLease,
   restartResidents,
+  sessionRestartReason,
   formatCommand,
   formatResidentResult,
   monitorCommandForEntry,

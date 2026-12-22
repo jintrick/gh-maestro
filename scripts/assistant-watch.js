@@ -30,8 +30,8 @@ const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 // parseMarker は副作用の無い純粋なパース関数（gh呼び出し・state永続化・
 // プロセスレジストリ登録は一切含まない）なので、上記の「msg-poll.js を流用しない」制約とは
-// 矛盾しない。DRYのため素直に再利用する。
-const { parseMarker } = require('./msg-poll');
+// 矛盾しない。DRYのため共有モジュールを再利用する。
+const { parseMarker } = require('./shared/message-marker');
 const { listRunningReviewManagers } = require('./shared/running-review-managers');
 const { ARTIFACTS, recordPath } = require('./shared/record-paths');
 
@@ -350,7 +350,7 @@ function parseArgs(args) {
 // ── メインロジック ──────────────────────────────────────────────────────
 
 // orchestrator への書き込み連続失敗の警告（Issue #250）。テストで注入可能。
-// worker-supervisor.js の _notifyOrchestrator と同型。msg-send.js は本文を位置引数で
+// worker-delivery.js の _notifyOrchestrator と同型。msg-send.js は本文を位置引数で
 // 受け付けない（--stdin / --body-file のみ）ため、spawnSync の input で stdin 経由に渡す。
 let _notifySpawn = spawnSync;
 let _notifyOrchestrator = ({ workspace, issue, body }) => {

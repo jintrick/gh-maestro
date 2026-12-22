@@ -236,12 +236,12 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 
 | 到着イベント・契機 | 一次対応 | 次の工程・処理先 |
 |---|---|---|
-| セッション開始、/gh-maestro起動 | plugin monitorがロードされたことを確認する。受信monitorを手動で張り直さない。 | 横断手続き「セッションの受信monitorとInbox Supervisor」および「中断中の作業の再開」 |
+| セッション開始、/gh-maestro起動 | plugin monitorがロードされたことを確認する。受信monitorを手動で張り直さない。 | 横断手続き「セッションの受信monitorとワーカーへの配送」および「中断中の作業の再開」 |
 | コンパクション直後（hookが手順書の再読込を指示する） | このスキルを読み込み直し、現在工程の手順書を開き直す。 | 横断手続き「コンパクション後の再開」 |
-| セッション開始時の$WORKSPACE/.gh-maestro/sync-failures/確認 | 失敗記録があれば、対象ファイルの確認と再同期という人間の次の操作を依頼する。 | 横断手続き「セッションの受信monitorとInbox Supervisor」 |
+| セッション開始時の$WORKSPACE/.gh-maestro/sync-failures/確認 | 失敗記録があれば、対象ファイルの確認と再同期という人間の次の操作を依頼する。 | 横断手続き「セッションの受信monitorとワーカーへの配送」 |
 | PLAN_REPORTED:<issue>:<planCommentId> | 計画URL報告のcarrierコメントは既読化済み。`msg-read.js --plan --issue <issue> --workspace $WORKSPACE` でpin済み計画を読む。 | 工程5。NEW_MESSAGEは重ねて出力されない。 |
 | NEW_MESSAGE:<issue>:<commentId> | `msg-read.js <commentId> --workspace $WORKSPACE` で本文を読む。plan-report以外の報告・障害を本文から判定する。 | 該当工程、PR/Review Manager通知、または障害対応。 |
-| msg-poll未初期化・旧形式(v1) | `reset-session.js --workspace $WORKSPACE` で初期化して受信を再開する。 | 横断手続き「セッションの受信monitorとInbox Supervisor」 |
+| msg-poll未初期化・旧形式(v1) | `reset-session.js --workspace $WORKSPACE` で初期化して受信を再開する。 | 横断手続き「セッションの受信monitorとワーカーへの配送」 |
 | worker起動失敗・異常終了、または配送断念 | 異常終了時は `worker-status.js list --issue <N> --json` で `status` と `running` を確認し、通常workerの `$WORKSPACE/.gh-maestro/records/issue/<N>/workers/<workerName>/worker.log` の末尾と照合する。状態表示や状態ファイルだけで稼働中と判断しない。 | monitor-recovery.mdまたは横断手続き「ワーカーの稼働監視」 |
 | 自動代理送信マーカー | msg-send.jsの呼び忘れとして本文を通常どおり評価する。 | 該当工程 |
 | 報告後のプロセス残留 | `stop-worker.js`でプロセスだけを止め、成果を保持する。 | 横断手続き「ワーカーの停止と削除」 |
@@ -253,8 +253,11 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 | PR_BASE_MISMATCH:<PR>:<expected>:<actual> | PRは処理対象として保持し、baseの差異を記録してマージ判断時の材料にする。 | 工程7-[1/6] |
 | PR_DETECTED:<PR> | PRを記録する。通常経路ではReview Managerとslow層を起動し、軽量PRはlightweight-pr.mdに従う。 | 工程7-[1/6] |
 | REVIEW_MANAGER_STARTED / REVIEW_MANAGER_ALREADY_RUNNING / REVIEW_MANAGER_ALREADY_CLAIMED | 起動・稼働・claim済みを記録する。必要時はmonitor-recovery.mdを確認する。 | 工程7-[1/6] |
-| RESIDENT_NOTIFICATION（source=worker-supervisor、Review Manager停止・PR番号あり） | JSONのsourceとbodyを読み、PRのReview Manager停止通知としてmonitor-recovery.mdの確認手順へ進む。成果と停止理由を確認し、再起動は自動で行わない。 | 工程7-[2/6] |
-| RESIDENT_NOTIFICATION（source=worker-supervisor、Review Managerの状態判定不能） | PR番号と判定不能の理由を保持し、manager.runningと関連記録を削除・修復せずmonitor-recovery.mdに従う。判定できない間は再開しない。 | 工程7-[2/6] |
+| RESIDENT_NOTIFICATION（source=worker-delivery、Review Manager停止・PR番号あり） | JSONのsourceとbodyを読み、PRのReview Manager停止通知としてmonitor-recovery.mdの確認手順へ進む。成果と停止理由を確認し、再起動は自動で行わない。 | 工程7-[2/6] |
+| RESIDENT_NOTIFICATION（source=worker-delivery、Review Managerの状態判定不能） | PR番号と判定不能の理由を保持し、manager.runningと関連記録を削除・修復せずmonitor-recovery.mdに従う。判定できない間は再開しない。 | 工程7-[2/6] |
+| RESIDENT_NOTIFICATION（source=msg-poll、workers.jsonが読めない・壊れている） | 本文のパスと壊れ方を人間へ示す。自動修復・削除をしない。直るまで受信も配送も止まっている。 | monitor-recovery.md |
+| RESIDENT_NOTIFICATION（source=worker-delivery、配送の停止・失敗） | 本文の対象ワーカー・ファイル・理由を読む。cursor.jsonの破損・保存失敗はそのワーカーへの配送だけを止めているので、記録を削除・修復せず人間へ示す。詳細は `$WORKSPACE/.gh-maestro/worker-delivery.log`。 | monitor-recovery.md |
+| RESIDENT_NOTIFICATION（source=worker-delivery、配送を引き継げていない）、または `SESSION_RESTART_REQUIRED` 行 | 受信は続くが配送は旧版の常駐のまま、または止まっている。強制停止せず、対象ワークスペースのClaude Codeセッションの起動し直しを人間へ依頼する。 | monitor-recovery.md |
 | Review Manager異常終了のNEW_MESSAGE（fromがissue-<N>-review-manager-pr-<PR>） | `worker-status.js list --issue <N> --json` の該当PR行で `status` と `running` を確認し、`$WORKSPACE/.gh-maestro/records/pr/<PR>/workers/issue-<N>-review-manager-pr-<PR>/worker.log` の末尾と照合する。状態ファイルだけで稼働中と判断せず、失敗状態を通知抑止の根拠にしない。 | 工程7-[2/6] |
 | SLOW_TEST_STARTED / SLOW_TEST_ALREADY_RECORDED / SLOW_TEST_RESULT | PR/HEAD/layerを照合し、状態・件数・ログ識別子を記録する。unavailableや申告更新失敗を再試行・診断しない。軽量PRでは発生しない。 | 工程7-[1/6] |
 | REVIEW_COMMENT / PR_REVIEW | 投稿者と本文を保持する。APPROVEDはマージ許可シグナル、CHANGES_REQUESTEDは指摘、COMMENTEDはPR_COMMENT同様に扱う。Review Managerのレビュー（本文が `Review Manager completed.` で始まるもの）の指摘は、通知本文ではなく `node "{{SCRIPTS_PATH}}/read-review-findings.js" --pr <PR> --workspace $WORKSPACE` の全文を入力にしてトリアージする（終了コード2・3は「指摘なし」ではない。ADR 0059）。 | triage.mdと工程7-[3/6]。 |
@@ -312,9 +315,9 @@ coder・senior-coder・explorer・diagnosticianは起動可否を人間に尋ね
 
 coder / senior-coder には計画中と実装中で異なるモデルを割り当てられる。`agents.<id>.planExtraArgs` が設定されていれば、計画中の起動・再開（初回起動、承認前の差し戻し、計画修正の依頼）に限り、その定義自身の `extraArgs` 部分を置き換える。`extends` で受け継いだ引数は残る。未設定ならその定義の `extraArgs` を使う。設定値が文字列配列でない場合は警告して `extraArgs` に戻し、config.json は変更しない。workspace config からこの起動引数を上書きできない。書き方は `config.js --help` を参照する。
 
-coder / senior-coder をどちらの引数で再開するかは、ワーカーごとの計画中／実装中の記録（`model-phase.json`）だけで決まる。spawn-worker.js が初回起動の前に計画中を書き、書けなければ起動しない。工程6で計画を承認すると、`set-response-contract.js` が記録を実装中にする。記録が壊れている・読めない、または書けないときは記録を変えずに非ゼロ終了するので、承認指示を送らない。応答契約が消費されても記録は変わらない。worker-supervisor.js は再開のたびに記録を読み、計画中なら計画用の引数、実装中なら `extraArgs` を使う。記録が壊れているときはワーカーを起動しない。記録が無い旧形式のワーカー（この仕組みより前に起動したもの）は、旧形式の承認記録があれば実装中、無ければ workers.json の `modelPhase` が `planning` のとき計画中、それも無ければ実装中として読み替える。工程6の操作は `stage-6-implementation-start.md` に従う。
+coder / senior-coder をどちらの引数で再開するかは、ワーカーごとの計画中／実装中の記録（`model-phase.json`）だけで決まる。spawn-worker.js が初回起動の前に計画中を書き、書けなければ起動しない。工程6で計画を承認すると、`set-response-contract.js` が記録を実装中にする。記録が壊れている・読めない、または書けないときは記録を変えずに非ゼロ終了するので、承認指示を送らない。応答契約が消費されても記録は変わらない。配送側は再開のたびに記録を読み、計画中なら計画用の引数、実装中なら `extraArgs` を使う。記録が壊れているときはワーカーを起動しない。記録が無い旧形式のワーカー（この仕組みより前に起動したもの）は、旧形式の承認記録があれば実装中、無ければ workers.json の `modelPhase` が `planning` のとき計画中、それも無ければ実装中として読み替える。工程6の操作は `stage-6-implementation-start.md` に従う。
 
-計画修正の依頼（`msg-send.js --plan-revision`）は、実装担当が自分で送るほか、承認後に orchestrator が計画を立て直させるときにも使う。通常のメッセージで送ると、コーダーは実装用の引数で再開し、実装用のモデルが計画を書いてしまう。worker-supervisor.js は依頼を宛先へ配送するとき計画用の引数で再開し、ワーカーが起動したことを確かめた後で記録を計画中にする。宛先が coder / senior-coder でないとき、投稿先の Issue が宛先ワーカーの Issue と一致しないとき・確かめられないときは送らずに失敗する。失敗したら依頼は届いていない。通常のメッセージで代わりに送らず、エラーを人間に示す。起動または起動後の生存確認に失敗したときは記録を変えず、配送失敗（`DELIVERY_FAILED`）として再試行され、再試行を尽くすと配送断念が通知される。起動した後で記録を書けなかったときは、記録が実装中のまま残ったことが通知される。そのワーカーへの次の通常のメッセージは実装用の引数で再開されるので、計画を直させ続けるなら差し戻しも `--plan-revision` で送る。orchestrator が依頼を使う場面は次のとおり。
+計画修正の依頼（`msg-send.js --plan-revision`）は、実装担当が自分で送るほか、承認後に orchestrator が計画を立て直させるときにも使う。通常のメッセージで送ると、コーダーは実装用の引数で再開し、実装用のモデルが計画を書いてしまう。配送側は依頼を宛先へ配送するとき計画用の引数で再開し、ワーカーが起動したことを確かめた後で記録を計画中にする。宛先が coder / senior-coder でないとき、投稿先の Issue が宛先ワーカーの Issue と一致しないとき・確かめられないときは送らずに失敗する。失敗したら依頼は届いていない。通常のメッセージで代わりに送らず、エラーを人間に示す。起動または起動後の生存確認に失敗したときは記録を変えず、配送失敗（`DELIVERY_FAILED`）として再試行され、再試行を尽くすと配送断念が通知される。起動した後で記録を書けなかったときは、記録が実装中のまま残ったことが通知される。そのワーカーへの次の通常のメッセージは実装用の引数で再開されるので、計画を直させ続けるなら差し戻しも `--plan-revision` で送る。orchestrator が依頼を使う場面は次のとおり。
 - 人間が計画の立て直しや修正計画を求めたとき
 - 工程7のトリアージで、指摘への対応が承認済みの計画の前提の誤りを正すこと、または計画に無い外から見える動き・ファイル・関数の引数や戻り値を決めることを伴うとき（実装担当が自分で計画修正の依頼を送る基準と同じ。triage.md「コーダーに計画の立て直しを依頼」）
 - 承認後・PR作成前に、要件の変更などで承認済みの計画が使えなくなったとき（stage-6-implementation-start.md）
@@ -368,14 +371,14 @@ node "{{SCRIPTS_PATH}}/spawn-assistant.js" --issue <N> --workspace $WORKSPACE --
 
 repoはworkspaceのgit remoteから解決してもよい。assistantはorchestrator管理対象外で、workers.jsonに登録されず、msg-send.js / remove-worker.jsの対象でもない。人間が直接質問・雑務を依頼する存在で、通常のIssue作成やfinalize-issue.jsで起動・終了しない。起動済みregistryはなく、終了は人間が手動で行う。
 
-### セッションの受信monitorとInbox Supervisor
+### セッションの受信monitorとワーカーへの配送
 
 セッション開始時、他のタスクより前に/gh-maestroを実行する。インストール済みpluginの固定monitorがinbox監視を保持する。通常のMonitorを手動で張り直したり、msg-poll.jsにIssue別引数を追加したりしない。
 理由と経緯: docs/adr/0041-monitors-run-as-plugin-for-session-lifetime.md
 
 plugin monitorは対話型セッションでだけ起動する。通常のセッション終了はClaude Codeがmonitorとその子を停止する。Claude Codeを強制終了した場合はmonitorが残ることがあり、次のセッションで同じ役割のmonitorが起動すると、残ったmonitorと子を止めて引き継ぐ。後から起動したmonitorが有効な世代となる。現在のセッションでNEW_MESSAGEがstdoutへ届くことを確認し、前セッションのstdoutには依存しない。重複・停止時の確認はmonitor-recovery.mdを参照し、plugin管理monitorを手動で重複起動しない。
 
-msg-send.jsの追加指示はworker-supervisor.jsが配送する。作業中で未報告のworkerには追加指示を送れず、拒否本文はファイルへ退避される。報告を待ち、報告と退避本文を統合して一度に送る。worker終了後に送る、gh issue commentで直接投稿する等の迂回はしない。
+msg-send.jsの追加指示は、orchestratorのinbox監視（plugin monitorの `msg-poll.js`）が配送する。配送のために起動する常駐はなく、監視が動いていない間の指示はIssueに残り、次に監視が起動した後で届く。配送の出来事と診断は `$WORKSPACE/.gh-maestro/worker-delivery.log` に追記され、stdoutには出ない。作業中で未報告のworkerには追加指示を送れず、拒否本文はファイルへ退避される。報告を待ち、報告と退避本文を統合して一度に送る。worker終了後に送る、gh issue commentで直接投稿する等の迂回はしない。
 
 #### ワーカーの停止と削除
 

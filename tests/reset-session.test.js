@@ -160,36 +160,24 @@ test('rebuildOrchestratorBaseline: 取得したIDは数値のみ（非数値ID�
   });
 });
 
-test('restartCapturedResidents: 全体掃除後も生存する捕捉済み常駐を停止してから立て直す', () => {
+test('restartCapturedResidents: 全体掃除後も生存する捕捉済み常駐を停止して再接続を要求する', () => {
   withTempDir(workspace => {
     const resident = {
       pid: 101,
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       workspace,
       startTime: TEST_START_TIME,
-      args: ['--workspace', workspace],
+      args: ['orchestrator', '--workspace', workspace],
     };
-    let replacement = null;
     let oldAlive = true;
     let killed = false;
     const hooks = {
-      findRunningInstances: () => replacement ? [replacement] : [],
+      findRunningInstances: () => [],
       liveness: processLiveness.createLiveness({
-        probePid: (pid) => ((pid === 101 && oldAlive) || pid === 9000 || pid === replacement?.pid) ? 'alive' : 'dead',
-        readStartTime: (pid) => pid === 101 ? TEST_START_TIME : '2026-07-25T00:00:00.101Z',
+        probePid: (pid) => (pid === 101 && oldAlive) ? 'alive' : 'dead',
+        readStartTime: () => TEST_START_TIME,
       }),
-      spawn: (cmd, args) => {
-        replacement = {
-          pid: 200,
-          script: 'worker-supervisor.js',
-          workerName: null,
-          workspace,
-          startTime: '2026-07-25T00:00:00.200Z',
-          args: args.slice(1),
-        };
-        return { pid: 200, unref() {} };
-      },
       killProcessTree: () => { killed = true; oldAlive = false; },
       unregisterProcess: () => {},
       sleep: () => {},
@@ -200,12 +188,10 @@ test('restartCapturedResidents: 全体掃除後も生存する捕捉済み常駐
       maxAttempts: 1,
       waitMs: 0,
     });
-    assert.equal(killed, true, 'sweepが保護した常駐はreset-session側で停止してから立て直す');
+    assert.equal(killed, true, 'sweepが保護した常駐はreset-session側で停止する');
     assert.equal(result.errors.length, 0);
-    assert.equal(result.results[0].status, 'replaced');
-    assert.deepEqual(result.results[0].newPids, [200]);
-    assert.equal('newPid' in result.results[0], false);
-    assert.equal('command' in result.results[0], false);
+    assert.equal(result.results[0].status, 'monitor-required');
+    assert.equal(result.results[0].commands.length, 1);
   });
 });
 
@@ -213,27 +199,24 @@ test('restartCapturedResidents: skipStopを明示すると旧常駐の生存時�
   withTempDir(workspace => {
     const resident = {
       pid: 101,
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       workspace,
       startTime: TEST_START_TIME,
-      args: ['--workspace', workspace],
+      args: ['orchestrator', '--workspace', workspace],
     };
-    let spawnCalled = false;
     const hooks = {
       findRunningInstances: () => [],
       liveness: processLiveness.createLiveness({
         probePid: (pid) => pid === 101 || pid === 9000 ? 'alive' : 'dead',
         readStartTime: (pid) => pid === 101 ? TEST_START_TIME : '2026-07-25T00:00:00.900Z',
       }),
-      spawn: () => { spawnCalled = true; throw new Error('must not spawn'); },
       killProcessTree: () => {},
       unregisterProcess: () => {},
       sleep: () => {},
     };
 
     const result = restartCapturedResidents(workspace, [resident], workspace, { hooks, skipStop: true });
-    assert.equal(spawnCalled, false);
     assert.equal(result.results[0].status, 'failed');
     assert.match(result.errors[0], /重複起動/);
   });

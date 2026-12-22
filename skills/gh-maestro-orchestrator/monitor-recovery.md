@@ -31,7 +31,7 @@ Review Managerを起動しない軽量経路では、上のコマンドへ `--no
 
 ### Review Manager停止通知
 
-`RESIDENT_NOTIFICATION` の `source` が `worker-supervisor` で、本文にReview ManagerとPR番号がある場合は停止検知の通知である。PR単位の `<workspace>/.gh-maestro/records/pr/<PR>/review/` 配下にある `manager.running`、`manager.json`、`manager.incomplete`、`manager.generation.json` と `runs/latest.json` を確認する。Review Managerの実行ログは `<workspace>/.gh-maestro/records/pr/<PR>/workers/issue-<N>-review-manager-pr-<PR>/worker.log` にある。
+`RESIDENT_NOTIFICATION` の `source` が `worker-delivery`（旧版の独立常駐が稼働中は `worker-supervisor`）で、本文にReview ManagerとPR番号がある場合は停止検知の通知である。PR単位の `<workspace>/.gh-maestro/records/pr/<PR>/review/` 配下にある `manager.running`、`manager.json`、`manager.incomplete`、`manager.generation.json` と `runs/latest.json` を確認する。Review Managerの実行ログは `<workspace>/.gh-maestro/records/pr/<PR>/workers/issue-<N>-review-manager-pr-<PR>/worker.log` にある。
 
 通知または状態ファイルの内容だけでReview Managerが稼働中と判断しない。`worker-status.js list --issue <N> --json --workspace "$WORKSPACE"` の該当PR行で `status` と `running` を確認し、worker.logの末尾にある終了結果・失敗原因と照合する。プロセスの生存確認が判定不能なら稼働・停止のどちらにも決めず、再開しない。失敗状態（`failed`）は成果の確定を意味しないため、異常終了通知の抑止には使わない。
 

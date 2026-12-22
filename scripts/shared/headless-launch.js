@@ -18,7 +18,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, realSpawnDisabledReason } = require('./child-process');
+const { spawn, spawnSync, realSpawnDisabledReason } = require('./child-process');
 const { buildLoginShellExecArgs } = require('./agent-exec');
 const { ARTIFACTS, legacyWorkerLogPath, recordPath } = require('./record-paths');
 const processLiveness = require('./process-liveness');
@@ -26,6 +26,8 @@ const { RESOURCE_KEY_ENV, INSTANCE_ID_ENV } = processLiveness;
 let liveness = processLiveness;
 
 const SHIM_PATH = path.join(__dirname, 'headless-shim.js');
+const RELAY_PATH = path.join(__dirname, 'headless-relay.js');
+const RELAY_TIMEOUT_MS = 10000;
 
 // headless実行の出力先はログファイルであり端末ではない。ANSIカラーコードは可読性を下げ、
 // resume応答の代理送信でGitHubへ転記されたときには制御文字がそのまま本文に混ざる。
@@ -48,6 +50,7 @@ const HEADLESS_ENV = Object.freeze({ NO_COLOR: '1' });
 
 // テストで注入可能にする（実プロセスを spawn しない）。
 let _spawn = spawn;
+let _relaySpawnSync = spawnSync;
 
 /**
  * ワーカーのログファイルパスを返す。
@@ -87,16 +90,23 @@ function workerLogPath(workspace, workerName, owner = null) {
  * @param {string} params.logPath      - 標準出力/標準エラーの書き込み先（追記。親ディレクトリは自動作成）
  * @param {object} [params.env={}]     - 起動プロセスに注入する環境変数
  * @param {object|null} [params.onExit=null] - 子終了後にshimがログfd閉鎖後に実行する終了フック
+ * @param {boolean} [params.viaRelay=false] - 短命な中継（headless-relay.js）を挟み、shim を
+ *   呼び出し元のプロセスツリーから外す。呼び出し元が長く動き続ける場合に使う
+ * @param {string} [params.instanceId] - 起動前に決めたプロセス世代ID
+ * @param {string|null} [params.receiptPath] - shim がエージェントの起動前に書く起動記録
  * @returns {{ pid: number, processRef: string, logPath: string }}
  * @throws {Error} ログを準備できない場合、または spawn に失敗した場合
  */
-function launchAgentHeadless({ argv, cwd, logPath, env = {}, onExit = null }) {
+function launchAgentHeadless({
+  argv, cwd, logPath, env = {}, onExit = null, viaRelay = false, instanceId = undefined, receiptPath = null,
+}) {
   // spawn が注入済み（テストが明示的に差し替えた）なら実プロセスは起きないので通す。
-  const disabledReason = _spawn === spawn ? realSpawnDisabledReason() : null;
+  const injected = viaRelay ? _relaySpawnSync !== spawnSync : _spawn !== spawn;
+  const disabledReason = injected ? null : realSpawnDisabledReason();
   if (disabledReason) {
     throw new Error(
       `実ワーカーを起動しません: ${disabledReason}。` +
-      `起動経路をテストから検証する場合は _setSpawn で spawn を注入してください。`
+      `起動経路をテストから検証する場合は _setSpawn / _setRelaySpawnSync で注入してください。`
     );
   }
 
@@ -110,6 +120,7 @@ function launchAgentHeadless({ argv, cwd, logPath, env = {}, onExit = null }) {
     workspace,
     kind: 'worker',
     name: workerName || `headless-shim:${path.basename(argv[0] || 'agent')}:${process.pid}`,
+    instanceId,
   });
   const shimEnv = childLiveness.env;
   const agentEnv = { ...launchEnv };
@@ -134,13 +145,35 @@ function launchAgentHeadless({ argv, cwd, logPath, env = {}, onExit = null }) {
     throw new Error(`ログファイルを開けません: ${logPath} — ${e.message}`);
   }
 
+  const shimArgs = [SHIM_PATH, JSON.stringify(shellArgs), logPath];
+  if (onExit || receiptPath) shimArgs.push(JSON.stringify(onExit));
+  if (receiptPath) shimArgs.push(receiptPath);
+  const shimProcessEnv = { ...process.env, ...shimEnv };
+
+  if (viaRelay) {
+    const result = _relaySpawnSync(process.execPath, [RELAY_PATH], {
+      env: shimProcessEnv,
+      input: JSON.stringify({ shimArgs, cwd }),
+      encoding: 'utf8',
+      timeout: RELAY_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    let pid = null;
+    if (result && result.status === 0) {
+      try { pid = JSON.parse(String(result.stdout).trim()).pid; } catch {}
+    }
+    if (!Number.isInteger(pid) || pid <= 0) {
+      const detail = result?.error?.message || String(result?.stderr || '').trim() || `exit ${result?.status}`;
+      throw new Error(`エージェントプロセスの起動に失敗しました: ${detail}`);
+    }
+    return { pid, processRef: liveness.captureProcess(pid, childLiveness), logPath };
+  }
+
   let child;
   try {
-    const shimArgs = [SHIM_PATH, JSON.stringify(shellArgs), logPath];
-    if (onExit) shimArgs.push(JSON.stringify(onExit));
     child = _spawn(process.execPath, shimArgs, {
       cwd,
-      env: { ...process.env, ...shimEnv },
+      env: shimProcessEnv,
       // 起動元の使い捨てCLIが終了してもワーカーを生かすために detached が要る。
       // node は detached でも正常に動く（pwsh は動かない。だからシムを挟んでいる）。
       detached: true,
@@ -178,6 +211,8 @@ module.exports = {
   launchAgentHeadless,
   workerLogPath,
   SHIM_PATH,
+  RELAY_PATH,
+  _setRelaySpawnSync: (fn) => { _relaySpawnSync = fn || spawnSync; },
   _setSpawn: (fn) => { _spawn = fn; },
   _setLiveness: (value) => { liveness = value || processLiveness; },
 };

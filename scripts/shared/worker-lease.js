@@ -12,7 +12,7 @@
 //   - リース解放・アクティベート
 //
 // Phase 5（本ファイル、Issue #240）:
-//   - 常駐プロセス用 role lease（msg-poll.js / worker-supervisor.js の多重起動を、
+//   - 常駐プロセス用 role lease（msg-poll.js の多重起動を、
 //     workspace 表記の差異に依存せず workspace の正規化 + 固定role で排他する）
 //   - 拒否・引き継ぎ（handoff）時の監査イベント記録（resident-audit.js）
 //
@@ -474,7 +474,7 @@ function activateLease(store, key, processRef, { waitMs = 0 } = {}) {
 
 // ── 常駐プロセス用 role lease（Issue #240） ────────────────────────────────
 //
-// msg-poll.js / worker-supervisor.js などの常駐プロセスは、固定の role 名を
+// msg-poll.js などの常駐プロセスは、固定の role 名を
 // リースキーとして workspace ごとに排他する。通常ワーカー lease と異なり
 // 起動元（launcher）がいないため、lease の PID/resourceKey は実際に稼働する
 // プロセス自身（= このコードを実行するプロセス）が記録する。
@@ -484,7 +484,7 @@ function activateLease(store, key, processRef, { waitMs = 0 } = {}) {
 // storage-layout.js の canonicalWorkspace() で正規化する。createNormalWorkerStore は
 // 生の workspace 文字列でディレクトリを組むため、この層で必ず正規化してから渡す。
 
-/** worker-supervisor.js の固定 role 名。 */
+/** ワーカーへの配送の endpoint 名（旧版の worker-supervisor.js の role 名と同じ）。 */
 const WORKER_SUPERVISOR_ROLE = 'worker-supervisor';
 
 // Upgrade bridge for processes started before the rename.  This role is read
@@ -550,7 +550,7 @@ function createResidentLeaseStore(workspace) {
 /**
  * 指定 role の lease が live（生存プロセスが保持）か確認する。
  *
- * ensure-worker-supervisor.js などが registry とは独立に二重起動を事前検知するための
+ * 呼び出し元が registry とは独立に二重起動を事前検知するための
  * 読み取り専用チェック。書き込みはしない。
  *
  * @param {object} opt
@@ -592,7 +592,7 @@ function validateResidentMetadata(entry, role) {
 function acquireResidentEndpointLease(options) {
   const {
     workspace, role, handoff = false, takeover = false,
-    deadlineMs = HANDOFF_WAIT_MS, processRef = null,
+    deadlineMs = HANDOFF_WAIT_MS, processRef = null, beforeClaim = null,
   } = options;
   const checker = liveness();
   if (takeover && !handoff) throw new Error('resident lease: plugin takeover requires handoff mode');
@@ -618,7 +618,8 @@ function acquireResidentEndpointLease(options) {
 
   let claimed = false;
   try {
-    const deadline = Date.now() + (handoff ? deadlineMs : 0);
+    let deadline = Date.now() + (handoff ? deadlineMs : 0);
+    let beforeClaimCalled = false;
     if (takeoverRef) {
       let takeoverClaimed = false;
       while (Date.now() < deadline && !takeoverClaimed) {
@@ -659,7 +660,16 @@ function acquireResidentEndpointLease(options) {
         error.code = 'LIVENESS_UNKNOWN';
         throw error;
       }
-      if (observed.state === 'dead') break;
+      if (observed.state === 'dead') {
+        if (!beforeClaim || beforeClaimCalled) break;
+        // 旧所有者が止まった状態で、この役割を確保する前の処理を1回だけ行う。その間に別の
+        // 所有者が現れうるので確認からやり直し、掛かった時間は引き継ぎの期限に含めない。
+        beforeClaimCalled = true;
+        const startedAt = Date.now();
+        beforeClaim();
+        deadline += Date.now() - startedAt;
+        continue;
+      }
       if (!handoff) {
         recordAudit(workspace, 'lock-denied', role, {
           ownerPid: observed.manifest?.pid ?? existing?.pid ?? null,
@@ -723,7 +733,7 @@ function acquireResidentEndpointLease(options) {
       else store.write(key, record);
     } catch (error) {
       // The endpoint is the ownership record. Disk metadata is a stop/reporting aid:
-      // liveness readers (isResidentLeaseLive, worker-supervisor's msg-poll observer)
+      // liveness readers (isResidentLeaseLive, a legacy worker-supervisor's msg-poll observer)
       // consult the endpoint and its manifest, so a failed metadata write does not make
       // this live owner look dead. Failing the start here would stop delivery instead.
       console.warn(`role "${role}" のリースメタデータを保存できません: ${error.message}`);
@@ -785,6 +795,7 @@ function recordAudit(workspace, type, role, detail) {
  *   引き継ぎ時に停止要求を送る追加PID（registry 由来の旧所有者等）を返す関数
  * @param {number} [opt.deadlineMs] 引き継ぎ待機の上限時間（既定: HANDOFF_WAIT_MS）
  * @param {string} [opt.processRef] 呼び出し元が捕捉済みの不透明なプロセス参照
+ * @param {() => void} [opt.beforeClaim] 旧所有者の停止後、役割を確保する前に1回呼ぶ
  * @returns {{ acquired: true, key: string, release: () => void, staleReclaimed: boolean }
  *          | { acquired: false, reason: 'handoff-timeout', key: string, ownerPid: number|null }}
  * @throws {Error} live lease が存在する（handoff なし）場合、または監査記録に失敗した場合
@@ -798,6 +809,7 @@ function acquireResidentLease({
   deadlineMs = HANDOFF_WAIT_MS,
   env = process.env,
   processRef = null,
+  beforeClaim = null,
 }) {
   const checker = liveness();
   if (typeof checker.observeResource === 'function'
@@ -812,8 +824,10 @@ function acquireResidentLease({
       deadlineMs,
       env,
       processRef,
+      beforeClaim,
     });
   }
+  if (beforeClaim) beforeClaim();
   const key = roleLeaseKey(role);
   const currentRef = checker.captureSelf();
   const selfRef = processRef || currentRef;

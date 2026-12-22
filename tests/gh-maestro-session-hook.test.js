@@ -11,7 +11,6 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'gh-maestro-session-hook.js');
-const SUPERVISOR_SCRIPT = path.join(__dirname, '..', 'scripts', 'worker-supervisor.js');
 const PROCESS_LIFECYCLE_SCRIPT = path.join(__dirname, '..', 'scripts', 'process-lifecycle.js');
 const lifecycle = require('../scripts/process-lifecycle');
 const TEST_PROCESS_START_TIME = '2026-07-25T00:00:00.000Z';

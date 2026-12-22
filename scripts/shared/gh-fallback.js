@@ -116,7 +116,9 @@ function graphqlListComments({ repo, issue, since = null, opts = {} }) {
     }
     return comment;
   });
-  return { status: 0, stdout: JSON.stringify(comments), stderr: '' };
+  // 直近100件しか取れないので、開始点より後のコメントが欠けている可能性があれば知らせる。
+  const truncated = nodes.length >= 100 && (!since || nodes[0].createdAt > since);
+  return { status: 0, stdout: JSON.stringify(comments), stderr: '', truncated };
 }
 
 /**

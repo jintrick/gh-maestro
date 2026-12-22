@@ -29,7 +29,7 @@ gh-maestro は **GitHub Issue のコメント** をメッセージバスとし�
 
 orchestrator の手順は Claude Code の **plugin monitors**（対話型セッションのバックグラウンドスクリプトの出力を通知として受け取る）を前提に組み立てられている。インストール時に `plugin/.claude-plugin/plugin.json`、`plugin/monitors/monitors.json`、監視用スクリプトが `~/.claude/skills/gh-maestro/` にskills-dir pluginとして配置され、通常起動した次のClaude Codeセッションから自動発見される。`/gh-maestro` 起動時に inbox監視（`msg-poll.js`）と固定PR監視役（`poll-pr-monitor.js`）が起動する。通常のMonitorツールは既定5分・最大30分で終了するため、これらへ `persistent` を設定したり手動で張り直したりしない。Monitor を持たないエージェントでは orchestrator を務められない。
 
-worker は Monitor を必要としない。orchestrator からの追加指示は `worker-supervisor.js` がプロセスの再開（resume）として配送するため、worker 側はポーリングを一切行わない。したがって worker には agy / codex / reasonix を自由に割り当てられる（`skillAgentMap` 参照）。
+worker は Monitor を必要としない。orchestrator からの追加指示は、orchestrator の inbox監視（`msg-poll.js`）がプロセスの再開（resume）として配送するため、worker 側はポーリングを一切行わない。したがって worker には agy / codex / reasonix を自由に割り当てられる（`skillAgentMap` 参照）。
 
 ## インストール
 

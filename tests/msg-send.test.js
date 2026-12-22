@@ -8,7 +8,6 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { EventEmitter } = require('events');
 
 const msgSend = require('../scripts/msg-send');
 const workerLiveness = require('../scripts/shared/worker-liveness');
@@ -22,7 +21,7 @@ const mockEnsureStatusPane = (params) => {
 msgSend._setEnsureStatusPane(mockEnsureStatusPane);
 
 // 稼働中ワーカーへの拒否ガード（Issue #263）のテストは worker-liveness を直接モックする。
-// msg-send.js は worker-supervisor.js のような独自の注入ポイントを持たず、実体（シングルトン
+// msg-send.js は独自の注入ポイントを持たず、実体（シングルトン
 // モジュール）を直接呼ぶため、実体側のセッターで差し替える（tests/worker-liveness.test.js と
 // 同じパターン）。実プロセスには一切触れない。
 afterEach(() => {
@@ -32,16 +31,6 @@ afterEach(() => {
   msgSend._setEnsureStatusPane(mockEnsureStatusPane);
 });
 
-// msg-send.js は成功時にensureWorkerSupervisorRunning()を呼ぶ（best-effort）。
-// テストでは実プロセスをspawnせず外部照会も行わないようモックする。
-const ensureWorkerSupervisor = require('../scripts/shared/ensure-worker-supervisor');
-ensureWorkerSupervisor._setSpawn(() => {
-  const child = new EventEmitter();
-  child.unref = () => {};
-  return child;
-});
-ensureWorkerSupervisor._setFindRunningInstance(() => null);
-ensureWorkerSupervisor._setIsResidentLeaseLive(() => false);
 closedPrGuard._setListFn(() => ({ status: 0, stdout: '[]', stderr: '' }));
 
 

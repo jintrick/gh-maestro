@@ -25,7 +25,6 @@ const { toWinPath } = require('./shared/win-path');
 const { resolveTextInput, StdinTTYError } = require('./shared/text-input');
 const { markCommentResult, readRegistry } = require('./shared/execution-registry');
 const { isRetryableGhFailure, graphqlAddComment } = require('./shared/gh-fallback');
-const { ensureWorkerSupervisorRunning } = require('./shared/ensure-worker-supervisor');
 const {
   ensureStatusPane: ensureStatusPaneLib,
   formatEnsureStatusPaneFailure,
@@ -104,7 +103,7 @@ Options:
   --execution-id <id>  実行記録と紐付けるID。投稿成功時だけ completed として記録する。
   --plan-comment-id <id> 計画URL報告用（ワーカー専用）。msg-pollは通常のNEW_MESSAGEではなくPLAN_REPORTEDとして通知する。
   --plan-revision      計画修正の依頼用。マーカーに kind: plan-revision を付けて投稿する（実装承認記録には触らない）。
-                        worker-supervisor がこの依頼を配送するとき、起動の前に受け取ったワーカーの承認記録を消し、
+                        ワーカーへの配送がこの依頼を配送するとき、起動の前に受け取ったワーカーの承認記録を消し、
                         計画用の引数（agents.<id>.planExtraArgs。未設定なら extraArgs）で再開する。
                         記録を消せなければ起動せず、配送失敗として再試行に乗せる。起動または起動後の生存確認に
                         失敗したときは記録を元の内容で書き戻して再試行に乗せ、書き戻せなければ orchestrator に知らせる。
@@ -124,7 +123,7 @@ Output (stdout):
   投稿されたコメントの URL を1行出力
 
 コンテキスト判定: GH_MAESTRO_WORKER 環境変数の値（ワーカー名か orchestrator/human か）で判別する
-  （spawn-worker.js / worker-supervisor.js が起動時にワーカーへ注入し、orchestrator は orchestrator を名乗る）。
+  （spawn-worker.js / worker-delivery.js が起動時にワーカーへ注入し、orchestrator は orchestrator を名乗る）。
 workspace 解決順: --workspace 引数 > GH_MAESTRO_WORKSPACE env > CWD から上方探索
 コメント投稿成功後の監視ペイン保証はbest-effortで、失敗時はstageと接続先をログへ残すが、
 コメント送信の結果は変更しない。
@@ -134,7 +133,7 @@ workspace 解決順: --workspace 引数 > GH_MAESTRO_WORKSPACE env > CWD から�
   一切投稿せず、その場で送信を拒否し code 1 で理由を返す。送ろうとした本文は /tmp 配下へ
   退避され、そのパスが拒否メッセージに含まれる。判定に必要な事実（起動時刻・GitHub APIの
   応答）を確認できない場合は拒否せず通す（フェイルオープン。通常どおり休止待ちキューへ積む）。
-  既に報告済みのまま稼働中（居座り）の場合も拒否しない（worker-supervisor が異常として通知する）。`;
+  既に報告済みのまま稼働中（居座り）の場合も拒否しない（配送側が異常として通知する）。`;
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
@@ -235,7 +234,7 @@ function buildBusyRejectionMessage({ workerName, entry, issue, draftPath }) {
  * 「作業中に思いついた追伸」を無条件にキューへ積むと、送り手はそれが届いていないことに
  * 気づけない。相手が休止中（isWorkerAlive===false）なら通常どおり配送経路（resume）に
  * 任せるためここでは何もしない。相手が生存中でも、既に報告済みなら「居座り」であり
- * 送り手の誤りではないため拒否しない（worker-supervisor が異常として通知する）。
+ * 送り手の誤りではないため拒否しない（配送側が異常として通知する）。
  *
  * 判定に必要な事実（起動時刻・報告コメントの有無）を確認できない場合は拒否せず通す
  * （フェイルオープン）。ここで通しても起きるのは「メッセージが休止待ちキューへ積まれ、
@@ -244,7 +243,7 @@ function buildBusyRejectionMessage({ workerName, entry, issue, draftPath }) {
  * エントリには恒久的に送信不能になる——主要ワークフローが止まる方が損害が大きい。
  * これは AGENTS.md「安全ガードはフェイルクローズにする」の例外である
  * （docs/adr/0052-busy-worker-guard-fails-open.md）。「報告が届かないまま誰も気づけない」という本Issueの
- * 核心は、この送信ガードではなく worker-supervisor 側の居座り通知（STALE_REPORT_DETECTED）
+ * 核心は、この送信ガードではなく 配送側の居座り通知（STALE_REPORT_DETECTED）
  * が担う。
  *
  * @param {object} params
@@ -328,7 +327,7 @@ function checkPlanRevisionRecipient(workspace, recipient) {
 
 /**
  * 計画の立て直しの依頼を投稿する Issue が、宛先ワーカーの Issue と一致するかを確かめる。
- * worker-supervisor はワーカーの Issue だけを走査するため、別の Issue への依頼は届かない。
+ * ワーカーへの配送はワーカーの Issue だけを走査するため、別の Issue への依頼は届かない。
  * @returns {string|null} 投稿できない理由。投稿できるときは null
  */
 function checkPlanRevisionIssue(recipient, entry, issue) {
@@ -636,7 +635,7 @@ function main(argsOverride, envOverride, ioOverride) {
   // ── 作業中で未報告のワーカーへの送信を拒否する（Issue #263） ────────────────
   // orchestrator コンテキスト（!isWorker）から「ワーカー」宛て（recipient !== 'orchestrator'）
   // の送信にのみ適用する。ワーカー→orchestrator の報告（isWorker時は recipient が常に
-  // 'orchestrator' に固定される）、worker-supervisor からの通知（recipient='orchestrator'
+  // 'orchestrator' に固定される）、ワーカーへの配送からの通知（recipient='orchestrator'
   // 固定）はこの条件に入らず影響を受けない。
   if (!isWorker && recipient !== 'orchestrator') {
     const rejectionMessage = checkWorkerBusyRejection({ workspace, workerName: recipient, repo, issue, ghOpts, body });
@@ -711,13 +710,6 @@ function main(argsOverride, envOverride, ioOverride) {
   // 宛先を問わず、成功したメッセージ送信のたびに保証を試みる。結果で送信成否を
   // 分岐しないため、WezTermが利用できないheadless環境でもコメント送信は成立する。
   ensureStatusPaneForWorkspace(workspace, issue);
-
-  // --- worker-supervisor.js の自動起動保証（best-effort） ---
-  // ワーカー宛て送信時のみ。orchestratorが手動起動を忘れても配送経路が失われないようにする
-  // （ensure-worker-supervisor.js 参照）。稼働中なら二重起動にはならない。
-  if (recipient !== 'orchestrator') {
-    try { ensureWorkerSupervisorRunning({ workspace, scriptsPath: __dirname }); } catch {}
-  }
 
   writeOut(commentUrl);
   return { code: 0, lines: out, errLines: err };

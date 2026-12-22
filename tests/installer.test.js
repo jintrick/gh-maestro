@@ -1043,3 +1043,20 @@ test('copySkillAssets: destに残った未知のファイルを削除する', ()
 });
 
 
+
+test('全workspaceの SESSION_RESTART_REQUIRED を install の最後に再掲する', () => {
+  const workspaces = ['ws-a', 'ws-b'].map((name) => path.join(os.tmpdir(), `gh-maestro-install-${name}`));
+  const line = (workspace) => `SESSION_RESTART_REQUIRED workspace=${workspace} reason=test`;
+  const logged = [];
+
+  const result = restartResidentsAfterInstall({
+    workspaces,
+    workspaceExists: () => true,
+    callerWorkspace: null,
+    stdout: { write: () => {} },
+    execFileSync: (_exe, args) => `${line(args[2])}\n`,
+  });
+  printInstallCompletion(result, (text) => logged.push(text));
+
+  assert.deepEqual(logged.filter((text) => text.startsWith('SESSION_RESTART_REQUIRED')), workspaces.map(line));
+});

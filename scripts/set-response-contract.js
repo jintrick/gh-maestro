@@ -56,7 +56,7 @@ Description:
   msg-send.js で承認指示を送る前にこのスクリプトで応答契約を設定する。
   coder / senior-coder の artifact-or-message 契約では、応答契約とは別の計画中／実装中の記録を実装中にする。
   記録が壊れている・読めない、または書き込めない場合は非ゼロ終了し、記録も契約も変えない。
-  契約は worker-supervisor.js が resume 時に読み取り、設定された完了シグナル
+  契約は worker-delivery.js が resume 時に読み取り、設定された完了シグナル
   （メッセージ送信 または PR作成）に基づいて代理送信の要否を判定する。`;
 
 function main(argsOverride, deps = {}) {

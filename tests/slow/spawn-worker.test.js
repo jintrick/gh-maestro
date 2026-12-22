@@ -40,7 +40,6 @@ const FAST_CLI_PRELOAD = (() => {
   const workerLivenessPath = require.resolve('../../scripts/shared/worker-liveness');
   const headlessLaunchPath = require.resolve('../../scripts/shared/headless-launch');
   const statusPanePath = require.resolve('../../scripts/shared/ensure-status-pane');
-  const supervisorPath = require.resolve('../../scripts/shared/ensure-worker-supervisor');
   const source = [
     "'use strict';",
     `const childProcess = require(${JSON.stringify(childProcessPath)});`,
@@ -71,10 +70,6 @@ const FAST_CLI_PRELOAD = (() => {
     'headless._setLiveness(checker);',
     `const statusPane = require(${JSON.stringify(statusPanePath)});`,
     "statusPane.ensureStatusPane = () => ({ ok: false, stage: 'test', error: 'injected' });",
-    `const supervisor = require(${JSON.stringify(supervisorPath)});`,
-    'supervisor._setSpawn(() => ({ pid: 99990, on: () => {}, unref: () => {} }));',
-    'supervisor._setFindRunningInstance(() => null);',
-    'supervisor._setIsResidentLeaseLive(() => false);',
   ].join('\n');
   fs.writeFileSync(file, source, 'utf8');
   process.once('exit', () => {
@@ -748,12 +743,6 @@ test('junction 作成で missing が空かつ skipped が非空の場合、ワ�
           return pid === 99991 ? 'alive' : fakeShimLiveness.observe(ref);
         },
       });
-      const supervisor = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'ensure-worker-supervisor.js'))});
-      supervisor._setSpawn(() => ({
-        pid: 99992,
-        unref: () => {},
-        on: () => {},
-      }));
       const mod = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'link-node-modules.js'))});
       mod.linkNodeModules = (worktreeDir, workspace) => {
         return {
@@ -860,12 +849,6 @@ test('junction 作成で linked / skipped / missing がいずれも空の場合�
           return pid === 99993 ? 'alive' : fakeShimLiveness.observe(ref);
         },
       });
-      const supervisor = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'ensure-worker-supervisor.js'))});
-      supervisor._setSpawn(() => ({
-        pid: 99994,
-        unref: () => {},
-        on: () => {},
-      }));
       const mod = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'link-node-modules.js'))});
       mod.linkNodeModules = () => {
         return {
@@ -950,8 +933,6 @@ test('子の endpoint が期限内に確立しなければ、子を停止し wor
         fs.writeFileSync(${JSON.stringify(killLog)}, JSON.stringify([pid]));
         return { ok: true, pids: [pid] };
       };
-      const supervisor = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'ensure-worker-supervisor.js'))});
-      supervisor._setSpawn(() => ({ pid: 99996, unref: () => {}, on: () => {} }));
       const mod = require(${JSON.stringify(path.join(__dirname, '..', '..', 'scripts', 'shared', 'link-node-modules.js'))});
       mod.linkNodeModules = () => ({ linked: [], skipped: [], missing: [] });
       `,

@@ -1,18 +1,18 @@
 'use strict';
 // migration-marker.js — migrate-records.js の実行中を示すマーカーファイルの読み書き。
 //
-// このマーカーが存在する間、ensure-worker-supervisor.js は worker-supervisor の自動起動を
-// 抑制する（Issue #256: 移行中にデーモンが自動復活し、移行先の空状態で記録を上書きしかける
-// 事故の防止）。マーカーパスは migrate-records.js（作成側）と ensure-worker-supervisor.js
+// このマーカーが存在する間、msg-poll.js のワーカーへの配送は配送を
+// 見送る（Issue #256: 移行中にデーモンが自動復活し、移行先の空状態で記録を上書きしかける
+// 事故の防止）。マーカーパスは migrate-records.js（作成側）と worker-delivery.js
 // （抑制側）の両方が一致していなければならず、ズレると安全機構が黙って無効化されるため、
 // パスはこの単一モジュールに集約する。
 //
 // 設置場所は <workspace>/.gh-maestro/ 配下（install.js 管理対象外）。workspace は
 // resolveWorkspace() の解決結果を使う前提で、既存の `.gh-maestro/` ディレクトリ
-// （workers.json / worker-supervisor-autostart.log 等）と同じ扱い。
+// （workers.json / worker-delivery.log 等）と同じ扱い。
 //
 // マーカーは移行プロセスの識別子を保持する。死亡が確定した場合だけ
-// 自動起動を再開し、照会不能なら移行中として自動起動を抑止する。
+// 配送を再開し、照会不能なら移行中として配送を見送る。
 //
 // require されるだけのモジュール（CLIエントリポイントなし）のため --help 対象外
 // （skill-asset-help ルール準拠）。
@@ -32,7 +32,7 @@ function migrationInProgressPath(workspace) {
  * マーカーが「有効な移行実行中」を示すかを判定する。
  *
  * 所有者の死亡が確定した場合は false。生存または照会不能なら true として
- * 自動起動を抑止する。読み取り・パース失敗はエラーとして報告する。
+ * 配送を見送る。読み取り・パース失敗はエラーとして報告する。
  *
  * @param {string} workspace
  * @returns {boolean}

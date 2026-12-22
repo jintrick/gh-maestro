@@ -948,7 +948,8 @@ function installSharedSkills(agents, options = {}) {
  * 実ワークスペースごとに管理される。runtime rootの記録から対象をすべて列挙し、
  * installで更新した共有スクリプト側のCLIをworkspaceごとに呼び出す。各CLIの
  * stdout/stderrはinstallの出力へそのまま届ける。
- * 呼び出し元workspaceにMONITOR_REATTACH_REQUIREDが出た場合はcallerReattachLinesに
+ * 呼び出し元workspaceにMONITOR_REATTACH_REQUIREDが出た場合はcallerReattachLinesに、
+ * どのworkspaceでもSESSION_RESTART_REQUIREDが出た場合はsessionRestartLinesに
  * 収集し、install.jsの末尾で再掲できるようにする。
  *
  * @param {object} [options]
@@ -961,7 +962,7 @@ function installSharedSkills(agents, options = {}) {
  * @param {Function} [options.execFileSync] CLI実行関数
  * @param {Function} [options.onWorkspace] workspaceごとの実行前通知
  * @param {object} [options.stdout] 出力先Stream（既定: process.stdout）
- * @returns {{attempted: boolean, code: number, workspaces: string[], results?: object[], scriptPath?: string, callerWorkspace?: string|null, callerReattachLines?: string[], error?: Error}}
+ * @returns {{attempted: boolean, code: number, workspaces: string[], results?: object[], scriptPath?: string, callerWorkspace?: string|null, callerReattachLines?: string[], sessionRestartLines?: string[], error?: Error}}
  */
 function restartResidentsAfterInstall(options = {}) {
   let workspaces;
@@ -1037,6 +1038,7 @@ function restartResidentsAfterInstall(options = {}) {
   const results = [];
   let code = 0;
   const callerReattachLines = [];
+  const sessionRestartLines = [];
   const outStream = options.stdout || (typeof process !== 'undefined' ? process.stdout : null);
 
   for (const workspace of existingWorkspaces) {
@@ -1082,6 +1084,9 @@ function restartResidentsAfterInstall(options = {}) {
       results.push({ workspace, code: workspaceCode, error });
     }
 
+    const restarts = output.match(/^SESSION_RESTART_REQUIRED\s+.+$/gm);
+    if (restarts) sessionRestartLines.push(...restarts.map((m) => m.trim()));
+
     if (isCaller && output) {
       const matches = output.match(/^MONITOR_REATTACH_REQUIRED\s+.+$/gm);
       if (matches) {
@@ -1097,11 +1102,13 @@ function restartResidentsAfterInstall(options = {}) {
     scriptPath,
     callerWorkspace,
     callerReattachLines,
+    ...(sessionRestartLines.length > 0 ? { sessionRestartLines } : {}),
   };
 }
 
 /**
- * install完了メッセージおよび呼び出し元workspaceのMONITOR_REATTACH_REQUIRED再掲を出力する。
+ * install完了メッセージと、呼び出し元workspaceのMONITOR_REATTACH_REQUIRED・全workspaceの
+ * SESSION_RESTART_REQUIRED の再掲を出力する。
  *
  * @param {object} [residentRestart] restartResidentsAfterInstallの戻り値
  * @param {object|Function} [options] 出力オプションまたはlog関数
@@ -1124,6 +1131,9 @@ function printInstallCompletion(residentRestart = {}, options = {}) {
     for (const line of callerReattachLines) {
       log(line);
     }
+  }
+  for (const line of (residentRestart && residentRestart.sessionRestartLines) || []) {
+    log(line);
   }
 }
 

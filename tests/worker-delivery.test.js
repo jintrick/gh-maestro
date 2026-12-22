@@ -25,37 +25,59 @@ const { writeModelPhase, modelPhasePath } = require('../scripts/shared/model-pha
 // 起動時刻はテストプロセスについて一度だけ実測し、各main()呼び出しでは再度WMIを起動しない。
 // PIDを誤って渡す回帰は即座に検出する。
 const TEST_SESSION_START_TIME = '2026-07-25T00:00:00.000Z';
-const supervisor = require('../scripts/worker-supervisor');
+const delivery = require('../scripts/shared/worker-delivery');
+const { markMigrationInProgress } = require('../scripts/shared/migration-marker');
+const { createReceipt, readReceipt } = require('../scripts/shared/launch-receipt');
+const { fetchSnapshot } = require('../scripts/shared/issue-comment-snapshot');
+const { readWorkersRaw } = require('../scripts/shared/workers-registry');
+
+// 配送は msg-poll の1巡回の中で「準備 → Issue ごとの取得 → 配送」の順に呼ばれる。
+// ここではその順序を組み立て、GitHub の取得だけを差し替える。
+let ghApiComments = () => ({ status: 0, stdout: '[]', stderr: '' });
+const supervisor = {
+  ...delivery,
+  _setGhApiComments: (fn) => { ghApiComments = fn; },
+  main(args) {
+    const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+    const workspace = option('--workspace');
+    const threshold = option('--hang-threshold-sec');
+    const lines = [];
+    const errLines = [];
+    const engine = delivery.createDeliveryEngine({
+      workspace,
+      repo: 'test/repo',
+      homedir: process.env.HOME || process.env.USERPROFILE || '',
+      hangThresholdMs: threshold ? Number(threshold) * 1000 : delivery.DEFAULT_HANG_THRESHOLD_MS,
+      writeOut: (line) => lines.push(line),
+      writeErr: (line) => errLines.push(line),
+    });
+    const runOnce = () => {
+      const plan = engine.prepare(readWorkersRaw(workspace));
+      const snapshot = fetchSnapshot({
+        repo: 'test/repo', requirements: plan.requirements, fetch: ghApiComments, callOpts: {},
+      });
+      for (const fetched of snapshot.values()) {
+        if (!fetched.ok) errLines.push(fetched.error);
+      }
+      return engine.execute(plan, snapshot);
+    };
+    return { code: 0, lines, errLines, runOnce };
+  },
+};
 let testLiveness = processLiveness.createLiveness({
   probePid: () => 'alive',
   readStartTime: () => TEST_SESSION_START_TIME,
 });
 supervisor._setParentLiveness(testLiveness);
-// 直接 main()/runOnce() の反復でOSのプロセス起動時刻取得を行うと、Windowsでは
-// 各スキャンがPowerShell/WMI待ちになる。PID再利用を含む実照合ロジックは
-// tests/process-lifecycle.test.js で検証し、ここでは既存の注入境界から親生存だけを差し替える。
-// 下部のCLI integrationは実argv・実プロセス境界を通す。
-const TEST_PARENT_CHECKER = () => true;
 
-// main() is exercised directly with temp workspaces and injected liveness probes.
-const _realMain = supervisor.main;
-// 明示した --workspace は環境変数より優先されるが、workspace引数を省略する
-// 経路も実workspaceへ向かわないよう、テスト中は環境変数を一時的に除去する。
+// GH_MAESTRO_* はワーカー起動環境から継承されると検証を狂わせるため、テスト中は除去する。
 const _savedWorkspaceEnv = process.env.GH_MAESTRO_WORKSPACE;
 delete process.env.GH_MAESTRO_WORKSPACE;
 const _savedWorkerEnv = process.env.GH_MAESTRO_WORKER;
 delete process.env.GH_MAESTRO_WORKER;
-// GH_MAESTRO_BASE_BRANCH は resume 配送時に buildWorkerEnv が launchAgentHeadless env へ
-// マージする（Issue #269）。外側の環境に偶然設定されている値が注入有無の検証を狂わせないよう、
-// テスト中は一時的に除去する。
 const _savedBaseBranchEnv = process.env.GH_MAESTRO_BASE_BRANCH;
 delete process.env.GH_MAESTRO_BASE_BRANCH;
-const runMain = (args, opts = {}) => _realMain(args, {
-  observeMsgPollFn: (_workspace, checker) => ({
-    state: 'alive', processRef: checker.captureSelf(), pid: process.pid, error: null,
-  }),
-  ...opts,
-});
+const runMain = (args) => supervisor.main(args);
 
 // ── テストヘルパー ────────────────────────────────────────────────────────
 
@@ -133,15 +155,6 @@ function setupWorkspace(dir, opts = {}) {
   }
 
   return maestroDir;
-}
-
-/** 成功 gh repo view のモック */
-function mockGhRepoView(repo) {
-  return () => ({
-    status: 0,
-    stdout: repo + '\n',
-    stderr: '',
-  });
 }
 
 /** 成功 gh api comments のモック */
@@ -225,14 +238,6 @@ function resetGhApiComments() {
   });
 }
 
-/** gh repo view の実実装にリセット */
-function resetGhRepoView() {
-  supervisor._setGhRepoView((opts = {}) => {
-    return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-      { encoding: 'utf8', timeout: 30000, ...opts });
-  });
-}
-
 function resetGhPrList() {
   closedPrGuard._setListFn(() => ({ status: 0, stdout: '[]', stderr: '' }));
 }
@@ -263,9 +268,23 @@ function setWorkerAlive(isAlive) {
  * 実プロセスは1つも起動しない。
  */
 let lastSpawnCalls = [];
+// 配送の起動は中継（headless-relay.js）を挟むので、中継の呼び出しを差し替える。
+// fn には中継が shim を起動するのと同じ引数を渡し、返した pid を中継の応答にする。
+function setWorkerSpawn(fn) {
+  headlessLaunch._setRelaySpawnSync((cmd, args, options) => {
+    const { shimArgs, cwd } = JSON.parse(options.input);
+    let child;
+    try {
+      child = fn(cmd, shimArgs, { ...options, cwd });
+    } catch (error) {
+      return { status: 1, stdout: '', stderr: error.message };
+    }
+    return { status: 0, stdout: JSON.stringify({ pid: child.pid }), stderr: '' };
+  });
+}
 function resetHeadlessLaunchMocks({ pid = RESUMED_PID } = {}) {
   lastSpawnCalls = [];
-  headlessLaunch._setSpawn((cmd, args, options) => {
+  setWorkerSpawn((cmd, args, options) => {
     lastSpawnCalls.push({ cmd, args, options });
     return { pid, on() { return this; }, unref() {} };
   });
@@ -277,7 +296,6 @@ function resetAllMocks() {
     probePid: () => 'alive',
     readStartTime: () => TEST_SESSION_START_TIME,
   });
-  resetGhRepoView();
   resetGhPrList();
   resetGhApiComments();
   resetHeadlessLaunchMocks();
@@ -297,9 +315,9 @@ function resetAllMocks() {
   // 戻し忘れると、後続スイートのテストが先行テストの注入を持ち越す（Issue #844）。
   workerLiveness._setLiveness(null);
   supervisor._setRecordCycleEvent(null);
-  supervisor._setParentDeathExit(null);
   supervisor._setReadContract(null);
   supervisor._setClearContract(null);
+  supervisor._setWriteCursor(null);
 }
 
 resetAllMocks();
@@ -309,7 +327,6 @@ beforeEach(() => resetAllMocks());
 describe('Review Manager stop monitoring', () => {
 
   test('manager.running作成前に停止したstale起動予約からPRの停止を通知し、既存cursorへ世代を保存する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -340,7 +357,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('manager.running前の停止でも同世代の確定結果があれば通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -363,7 +379,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('PRを特定できない旧起動予約は停止と誤認せず判定不能を通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -390,7 +405,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('manager.running停止通知はPRを示し、既存stopped cursorで同じPIDと起動時刻を重複通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([{
       created_at: '2026-08-01T10:00:01.000Z',
       body: '<!-- gh-maestro {"v":1,"to":"orchestrator","from":"issue-715-review-manager-pr-42"} -->\n⚠️ 起動失敗または異常終了: exit code 1',
@@ -424,7 +438,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('終了フックのabnormal-exit markerは本文の説明文によらず停止通知を抑止し、cursorへ記録する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const workerName = 'issue-715-review-manager-pr-42';
     supervisor._setGhApiComments(mockGhApiComments([abnormalExitComment(workerName)]));
     const notifications = [];
@@ -448,7 +461,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('同じ秒に投稿された前世代の異常終了markerでは今回の停止通知を抑止しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const workerName = 'issue-715-review-manager-pr-42';
     supervisor._setGhApiComments(mockGhApiComments([
       abnormalExitComment(workerName, '2026-08-01T10:00:00.001Z', '2026-08-01T10:00:00.500Z'),
@@ -472,7 +484,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('今回のmanager.generation.jsonが成功成果物を指すと停止通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -499,7 +510,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('failed世代はmanager.runningの停止通知を抑止しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -524,7 +534,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('前回のmanager.jsonは今回のmanager.runningの停止通知を抑止しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -550,7 +559,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('manager.startingがliveの間は異常終了フックの完了を待ち、同じ停止を重ねて通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     let comments = [];
     let commentReads = 0;
     supervisor._setGhApiComments(() => {
@@ -597,7 +605,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('生死不明は停止通知にせずPR付きで一度知らせ、manager.runningを保持する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setReviewManagerLiveness('unknown');
     const notifications = [];
@@ -623,7 +630,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('壊れた停止通知cursorは未通知扱いにせず判定不能を知らせる', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -652,7 +658,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('通知済み世代のcursor保存に失敗しても同じ停止を次のscanで再通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     let cursorPath;
@@ -679,7 +684,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('後続のGitHub確認が失敗し続ける間、同じ判定不能通知は一度だけ届き、確認成功後は停止判定へ進む', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     let commentsAvailable = false;
     supervisor._setGhApiComments(() => (commentsAvailable
       ? { status: 0, stdout: '[]', stderr: '' }
@@ -710,7 +714,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('アンカーIssueのない旧manager.runningはcycle metricsで特定する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -742,7 +745,6 @@ describe('Review Manager stop monitoring', () => {
   });
 
   test('旧PID-only manager.runningはPIDが一致する単一cycle eventでIssueを復元する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     supervisor._setNotifyOrchestrator((params) => {
@@ -774,115 +776,6 @@ describe('Review Manager stop monitoring', () => {
 
 // ═══════════════════════════════════════════════════════════════════════════
 // --help / usage
-// ═══════════════════════════════════════════════════════════════════════════
-
-describe('CLI usage', () => {
-  });
-// ═══════════════════════════════════════════════════════════════════════════
-// 引数エラー
-// ═══════════════════════════════════════════════════════════════════════════
-
-describe('CLI argument validation', () => {
-  test('未知の引数で code 1', () => {
-    const r = withTempDir((dir) => {
-      setupWorkspace(dir);
-      return runMain(['--workspace', dir, '--bogus']);
-    });
-    assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('未知のフラグ')));
-    assert.equal(r.runOnce, null);
-  });
-
-  test('--workspace 値欠落で code 1', () => {
-    const r = runMain(['--workspace']);
-    assert.equal(r.code, 1);
-    assert.equal(r.runOnce, null);
-  });
-
-  test('存在しないワークスペースパスで code 1', () => {
-    // 先行テストから gh 成功のモックが持ち越された状態でも、存在確認で止まり
-    // フォルダ作成も gh 呼び出しも起こさないこと。実在しないパスは一時ディレクトリの下に取る。
-    withTempDir((dir) => {
-      let ghCalls = 0;
-      supervisor._setGhRepoView(() => { ghCalls += 1; return { status: 0, stdout: 'test/repo\n', stderr: '' }; });
-      const missingRoot = path.join(dir, 'nonexistent');
-      const r = runMain(['--workspace', path.join(missingRoot, 'ws')]);
-      assert.equal(r.code, 1);
-      assert.equal(r.runOnce, null);
-      assert.equal(ghCalls, 0);
-      assert.equal(fs.existsSync(missingRoot), false);
-    });
-  });
-
-  test('--force: 名乗りなしのときは code 1（Issue #384）', () => {
-    const r = withTempDir((dir) => {
-      setupWorkspace(dir);
-      return runMain(['--workspace', dir, '--force'], { env: {} });
-    });
-    assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('GH_MAESTRO_WORKER')));
-  });
-
-  test('--force: ワーカー名乗りのときは code 1（Issue #384）', () => {
-    const r = withTempDir((dir) => {
-      setupWorkspace(dir);
-      return runMain(['--workspace', dir, '--force'], { env: { GH_MAESTRO_WORKER: 'issue-384-coder-force-guard' } });
-    });
-    assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('issue-384-coder-force-guard')));
-  });
-
-  test('リポジトリ解決失敗で code 1', () => {
-    supervisor._setGhRepoView(() => ({
-      status: 1,
-      stdout: '',
-      stderr: 'not a git repository',
-    }));
-
-    const r = withTempDir((dir) => {
-      setupWorkspace(dir);
-      return runMain(['--workspace', dir]);
-    });
-
-    assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('リポジトリ')));
-
-    resetGhRepoView();
-  });
-
-  test('main: 常駐leaseへ渡したself identityを結果へ保持する', () => {
-    resetAllMocks();
-    try {
-      withTempDir((dir) => {
-        setupWorkspace(dir);
-        supervisor._setGhRepoView(mockGhRepoView('test/repo'));
-        const liveness = createTestLiveness({ probePid: () => 'alive' });
-        supervisor._setParentLiveness(liveness);
-        workerLease._setLiveness(liveness);
-
-        const result = runMain(['--workspace', dir, '--once']);
-        assert.equal(result.code, 0);
-        assert.equal(typeof result.residentIdentity, 'string');
-        const leasePath = path.join(
-          dir,
-          '.gh-maestro',
-          'leases',
-          `${workerLease.roleLeaseKey('worker-supervisor')}.json`,
-        );
-        const leaseRecord = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
-        assert.equal(leaseRecord.pid, process.pid);
-        assert.equal(typeof leaseRecord.resourceKey, 'string');
-        assert.equal(testLiveness.sameRef(result.residentIdentity, testLiveness.readRef(leaseRecord)), true);
-        result.residentLease.release();
-      });
-    } finally {
-      resetAllMocks();
-    }
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 状態管理: readCursor / writeCursor
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Cursor state management', () => {
@@ -1470,7 +1363,7 @@ describe('resume配線（休止中のセッション再開系ワーカー）', (
   test('tryResumeAndDeliver: プロセス起動失敗時は resume-failed', () => {
     withTempDir((dir) => {
       setupResumeWorkspace(dir, { workerName: 'issue-7-fix', agentId: 'agy' });
-      headlessLaunch._setSpawn(() => { throw new Error('spawn boom'); });
+      setWorkerSpawn(() => { throw new Error('spawn boom'); });
 
       const result = supervisor.tryResumeAndDeliver({
         workerName: 'issue-7-fix', agentId: 'agy',
@@ -1705,82 +1598,8 @@ describe('shouldRetry', () => {
 
 describe('runOnce scan and deliver cycle', () => {
 
-  test('orchestrator msg-poll の一時停止中はworker-supervisorを保ち、新しいliveness世代へ再接続する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
-    const oldRef = testLiveness.captureProcess(9101, 'old-msg-poll-resource');
-    const newRef = testLiveness.captureProcess(9102, 'new-msg-poll-resource');
-    const observations = [
-      { state: 'alive', processRef: oldRef, pid: 9101, error: null },
-      { state: 'dead', processRef: null, pid: null, error: null },
-      { state: 'alive', processRef: newRef, pid: 9102, error: null },
-    ];
-
-    withTempDir((dir) => {
-      setupWorkspace(dir);
-      const result = runMain(['--workspace', dir], {
-        observeMsgPollFn: () => observations.shift(),
-      });
-      assert.equal(result.code, 0);
-
-      result.runOnce();
-      assert.equal(result.residentLease != null, true, 'msg-pollへの接続待ちでもworker-supervisor leaseを保持する');
-      assert.equal(result.runOnce().status, 'waiting-for-msg-poll');
-      result.runOnce();
-
-      assert.ok(result.lines.includes('MSG_POLL_CONNECTED:9101'));
-      assert.ok(result.lines.includes('MSG_POLL_RECONNECTED:9102'));
-      assert.equal(result.lines.filter((line) => line.startsWith('SCAN_START:') || line.startsWith('SCAN_START ')).length, 2,
-        'msg-pollが不在の周回だけ配送スキャンを見送る');
-      result.residentLease.release();
-    });
-  });
-
-  test('msg-poll再接続期限を過ぎたらworker-supervisor leaseを解放して正常終了する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
-    const originalNow = Date.now;
-    let now = 10_000;
-    Date.now = () => now;
-    supervisor._setParentDeathExit((code) => { throw new Error(`supervisor-exit:${code}`); });
-
-    try {
-      withTempDir((dir) => {
-        setupWorkspace(dir);
-        const result = runMain(['--workspace', dir], {
-          observeMsgPollFn: () => ({ state: 'dead', processRef: null, pid: null, error: null }),
-        });
-        assert.equal(result.code, 0);
-        const leasePath = path.join(dir, '.gh-maestro', 'leases', `${workerLease.roleLeaseKey('worker-supervisor')}.json`);
-        assert.ok(fs.existsSync(leasePath));
-
-        result.runOnce();
-        assert.ok(fs.existsSync(leasePath), '再接続猶予中はleaseを維持する');
-        now += 15_001;
-        assert.throws(() => result.runOnce(), /supervisor-exit:0/);
-        assert.equal(fs.existsSync(leasePath), false, '期限後はcleanupしてleaseを解放する');
-      });
-    } finally {
-      Date.now = originalNow;
-      supervisor._setParentDeathExit(null);
-    }
-  });
-
-  test('ワーカーが0件のときは SCAN_END:0:0', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
-
-    withTempDir((dir) => {
-      setupWorkspace(dir);
-      const r = runMain(['--workspace', dir]);
-      assert.equal(r.code, 0);
-      r.runOnce();
-
-      const lastLine = r.lines[r.lines.length - 1];
-      assert.equal(lastLine, 'SCAN_END:0:0 source=worker-supervisor.js scope=worker-delivery-scan workers=0 detected=0 orchestrator-inbox=separate-msg-poll.js');
-      assert.ok(r.lines.includes('SCAN_START source=worker-supervisor.js scope=worker-delivery-scan orchestrator-inbox=separate-msg-poll.js'));
-    });
-  });
 
   test('unknown worker はalive観測が間に入っても通知を重複させず、他workerの見回りを続ける', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const apiIssues = [];
     supervisor._setGhApiComments((_repo, issue) => {
       apiIssues.push(String(issue));
@@ -1822,7 +1641,6 @@ describe('runOnce scan and deliver cycle', () => {
         assert.ok(r.errLines.some((line) => line.includes('issue-654-unknown-worker') && line.includes('生死が不明')));
         assert.equal(lastSpawnCalls.length, 0, 'unknown worker をresumeしない');
         assert.equal(fs.readFileSync(workersPath, 'utf8'), workersBefore, 'workers.json のunknown workerを変更・削除しない');
-        assert.equal(r.lines.filter((line) => line.startsWith('SCAN_END:')).length, 3);
       });
     } finally {
       resetAllMocks();
@@ -1830,7 +1648,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('pending再試行を更新した後のunknownはpendingとsinceを保全してそのworkerを飛ばす', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const apiIssues = [];
     supervisor._setGhApiComments((_repo, issue) => {
       apiIssues.push(String(issue));
@@ -1896,7 +1713,6 @@ describe('runOnce scan and deliver cycle', () => {
         assert.equal(lastSpawnCalls.length, 0, 'unknown worker をresumeしない');
         assert.ok(!r.lines.some((line) => line.startsWith('STOP_DETECTED:issue-654-late-unknown-worker')),
           'unknownを停止済みとして扱わない');
-        assert.ok(r.lines.some((line) => line.startsWith('SCAN_END:2:0')));
       });
     } finally {
       resetAllMocks();
@@ -1904,7 +1720,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('unknown通知の失敗は次周回に再試行し、成功後は重複させない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     const notifications = [];
     const notificationResults = [
@@ -1931,7 +1746,6 @@ describe('runOnce scan and deliver cycle', () => {
 
         assert.equal(notifications.length, 2, '失敗後は再送し、成功後の同一identityでは抑止する');
         assert.ok(r.errLines.some((line) => line.includes('生死不明通知に失敗') && line.includes('temporary failure')));
-        assert.equal(r.lines.filter((line) => line.startsWith('SCAN_END:')).length, 3);
       });
     } finally {
       resetAllMocks();
@@ -1939,7 +1753,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('配送直前のlivenessがunknownへ変わっても通知してresumeしない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([
       {
         id: 103,
@@ -1973,7 +1786,6 @@ describe('runOnce scan and deliver cycle', () => {
         assert.equal(notifications.length, 1);
         assert.match(notifications[0].body, /issue-654-racing-worker/);
         assert.ok(r.lines.some((line) => line.startsWith('DELIVERY_FAILED:issue-654-racing-worker:103')));
-        assert.ok(r.lines.some((line) => line.startsWith('SCAN_END:1:1')));
       });
     } finally {
       resetAllMocks();
@@ -1986,8 +1798,7 @@ describe('runOnce scan and deliver cycle', () => {
   // 差異はあるが、いずれも「プロセスを止めず次サイクルで再試行する」ことが目的なので
   // プラットフォーム非依存のテストとして両OSで実行する。
 
-  test('writeCursor が失敗しても runOnce はクラッシュせず配送と SCAN_END まで進む', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
+  test('writeCursor が失敗しても runOnce はクラッシュせず配送しない', () => {
     supervisor._setGhApiComments(mockGhApiComments([
       {
         id: 100,
@@ -2002,22 +1813,17 @@ describe('runOnce scan and deliver cycle', () => {
           'issue-5-fix': { pid: 456, startTime: 'old', agentId: 'agy', issue: 5 },
         },
       });
-      // カーソルファイルの位置をディレクトリ化 → writeCursor（rename）が失敗する
-      fs.mkdirSync(path.join(dir, '.gh-maestro', 'records', 'issue', '5', 'workers', 'issue-5-fix', 'cursor.json'), { recursive: true });
+      supervisor._setWriteCursor(() => { throw new Error('EPERM'); });
 
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
-      // throw せず最後まで進む（常駐プロセスが落ちない）
       assert.doesNotThrow(() => r.runOnce());
-      // 配送は行われ、カーソル保存だけ失敗して stderr に記録される
-      assert.ok(r.lines.some(l => l === 'DELIVERED:issue-5-fix:100'), `Lines: ${r.lines.join('\n')}`);
-      assert.ok(r.lines.some(l => l.includes('SCAN_END:1:1')), `Lines: ${r.lines.join('\n')}`);
+      assert.equal(lastSpawnCalls.length, 0, '配送の予定を保存できないのに起動してはならない');
       assert.ok(r.errLines.some(l => l.includes('カーソル保存に失敗')), `errLines: ${r.errLines.join('\n')}`);
     });
   });
 
   test('計画修正の依頼は送ったワーカー自身にだけ配送し、通常の報告は送り主へ返さない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([
       {
         id: 110,
@@ -2047,37 +1853,7 @@ describe('runOnce scan and deliver cycle', () => {
     });
   });
 
-  test('writeCursor が失敗し続けてもメモリキャッシュで重複配送しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
-    supervisor._setGhApiComments(mockGhApiComments([
-      {
-        id: 100,
-        created_at: '2024-06-01T12:00:00Z',
-        body: '<!-- gh-maestro {"v":1,"to":"issue-5-fix","from":"orchestrator"} -->\n> test',
-      },
-    ]));
-
-    withTempDir((dir) => {
-      setupWorkspace(dir, {
-        workers: {
-          'issue-5-fix': { pid: 456, startTime: 'old', agentId: 'agy', issue: 5 },
-        },
-      });
-      // 全サイクルで writeCursor が失敗するため、ディスクのカーソルは常に初期状態のまま
-      fs.mkdirSync(path.join(dir, '.gh-maestro', 'records', 'issue', '5', 'workers', 'issue-5-fix', 'cursor.json'), { recursive: true });
-
-      const r = runMain(['--workspace', dir]);
-      assert.equal(r.code, 0);
-      r.runOnce(); // 1サイクル目: 配送するが writeCursor 失敗（ディスクは初期のまま）
-      r.runOnce(); // 2サイクル目: ディスクが巻き戻っていてもメモリキャッシュで重複配送しない
-
-      const delivered = r.lines.filter(l => l === 'DELIVERED:issue-5-fix:100');
-      assert.equal(delivered.length, 1, `Expected exactly 1 DELIVERED, got ${delivered.length}: ${r.lines.join('\n')}`);
-    });
-  });
-
   test('配送失敗時は pendingDeliveries に記録される', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([
       {
         id: 200, created_at: '2024-06-01T12:00:00Z',
@@ -2086,7 +1862,7 @@ describe('runOnce scan and deliver cycle', () => {
     ]));
     // プロセス非生存 → resumeを試みるが、プロセス起動自体が失敗する
     setWorkersIdle();
-    headlessLaunch._setSpawn(() => { throw new Error('spawn boom'); });
+    setWorkerSpawn(() => { throw new Error('spawn boom'); });
 
     withTempDir((dir) => {
       setupWorkspace(dir, {
@@ -2111,7 +1887,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('config解決失敗が5回（MAX_RETRIES）で断念し orchestrator に本当のエラーで通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     // ワーカーは非生存（resetAllMocks の既定）＋ agentId が解決できない。
     // _notifyOrchestrator を実spawnせず記録だけするモックに差し替える。
@@ -2172,7 +1947,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('pending の再試行で配送成功したら deliveredIds に移動', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     // ペインは非生存（休止中）とし、resume経由での再試行を成功させる。resume後の生存確認では
 
@@ -2213,7 +1987,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('pending 再試行: lastBody が空の場合に _ghApiComments から本文を再取得して配送する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     // 新着コメントスキャンは空
     supervisor._setGhApiComments(mockGhApiComments([
       {
@@ -2266,7 +2039,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('pending が MAX_RETRIES 超過で再試行されない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
 
     withTempDir((dir) => {
@@ -2302,10 +2074,9 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('配送を断念（MAX_RETRIES到達）したら orchestrator へ通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     // ペイン非生存 → resumeを試みるが、ペイン起動自体が失敗し続ける（真の失敗を再現）
-    headlessLaunch._setSpawn(() => { throw new Error('spawn boom'); });
+    setWorkerSpawn(() => { throw new Error('spawn boom'); });
 
     const notifyCalls = [];
     supervisor._setNotifyOrchestrator((opts) => {
@@ -2356,7 +2127,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('gh api エラーはスキップして続行', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(() => ({
       status: 1, stdout: '', stderr: 'rate limit exceeded',
     }));
@@ -2376,7 +2146,6 @@ describe('runOnce scan and deliver cycle', () => {
   });
 
   test('issue が null のワーカーはスキップ', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
 
     withTempDir((dir) => {
@@ -2389,14 +2158,10 @@ describe('runOnce scan and deliver cycle', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
-
-      const lastLine = r.lines[r.lines.length - 1];
-      assert.ok(lastLine.includes('SCAN_END:1:0'), `Got: ${lastLine}`);
     });
   });
 
   test('複数ワーカーを独立に監視する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
 
     let callCount = 0;
     supervisor._setGhApiComments(() => {
@@ -2444,7 +2209,6 @@ describe('runOnce scan and deliver cycle', () => {
     // claude系はresume方式に統一されたため、スキャン除外対象ではなくなった。
     // ただしペインが稼働中（作業中）の場合はどのエージェント種別でも書き込まない、という
     // 汎用ルールにより、この場合はresumeが試みられないことに変わりはない。
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([
       {
         id: 900, created_at: '2024-06-01T12:00:00Z',
@@ -2454,7 +2218,7 @@ describe('runOnce scan and deliver cycle', () => {
     // ワーカーは稼働中（作業中）とする。稼働中には一切書き込まない＝resumeしないことを確認する。
     setWorkersBusy();
     let resumeSpawned = false;
-    headlessLaunch._setSpawn(() => { resumeSpawned = true; return { pid: 999, on() { return this; }, unref() {} }; });
+    setWorkerSpawn(() => { resumeSpawned = true; return { pid: 999, on() { return this; }, unref() {} }; });
 
     withTempDir((dir) => {
       setupWorkspace(dir, {
@@ -2469,9 +2233,6 @@ describe('runOnce scan and deliver cycle', () => {
 
       assert.ok(r.lines.some(l => l.startsWith('DETECTED:issue-5-fix:')), 'claude系workerもスキャン・検出対象に含まれる');
       assert.equal(resumeSpawned, false, 'ワーカーが稼働中の間はresumeで書き込まない');
-
-      const lastLine = r.lines[r.lines.length - 1];
-      assert.ok(lastLine.includes('SCAN_END:1:1'), `claude系も検出されるはず: ${lastLine}`);
     });
   });
 });
@@ -2483,7 +2244,6 @@ describe('runOnce scan and deliver cycle', () => {
 describe('Hang detection', () => {
 
   test('ハング検知→通知: ワーカー生存＋ログmtime閾値超過で orchestartor に通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     // ワーカーは稼働中（生存）とする
     setWorkerAlive(() => true);
@@ -2540,7 +2300,6 @@ describe('Hang detection', () => {
   });
 
   test('重複通知防止: 同一PIDでログ未更新のまま2回目のrunOnceでは通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2587,7 +2346,6 @@ describe('Hang detection', () => {
   });
 
   test('復帰検知: ハング通知後にログが更新されると HANG_RESUMED が出力されて状態がリセットされる', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2635,7 +2393,6 @@ describe('Hang detection', () => {
   });
 
   test('ワーカー非生存時はハング判定をスキップする', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     // 非生存（observeWorker が 'dead' を返す）＝ resetAllMocks の既定
     // setWorkersIdle() が設定する既定で休止中扱い
@@ -2666,7 +2423,6 @@ describe('Hang detection', () => {
   });
 
   test('ログファイルが存在しなければ例外を投げずにスキップする', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2688,7 +2444,6 @@ describe('Hang detection', () => {
   });
 
   test('--hang-threshold-sec より短い経過時間なら通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2723,7 +2478,6 @@ describe('Hang detection', () => {
   });
 
   test('--hang-threshold-sec より長い経過時間なら通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2763,7 +2517,6 @@ describe('Hang detection', () => {
   // 経路と同じ扱い）。
 
   test('HANG_DETECTED後のカーソル保存が失敗しても runOnce はクラッシュしない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
     supervisor._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
@@ -2782,8 +2535,7 @@ describe('Hang detection', () => {
       const oldTime = new Date(Date.now() - 60 * 1000);
       fs.utimesSync(logPath, oldTime, oldTime);
 
-      // カーソルファイルの位置をディレクトリ化 → 通知成功後の writeCursor が必ず失敗する
-      fs.mkdirSync(path.join(dir, '.gh-maestro', 'records', 'issue', '5', 'workers', 'issue-5-fix', 'cursor.json'), { recursive: true });
+      supervisor._setWriteCursor(() => { throw new Error('EPERM'); });
 
       const r = runMain(['--workspace', dir, '--hang-threshold-sec', '10']);
       assert.equal(r.code, 0);
@@ -2797,7 +2549,6 @@ describe('Hang detection', () => {
   });
 
   test('_notifyOrchestrator はIssueコメントではなく監査イベントへ通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2822,7 +2573,7 @@ describe('Hang detection', () => {
       const events = residentAudit.listUnprocessedResidentAuditEvents(dir);
       assert.equal(events.length, 1);
       assert.equal(events[0].event.type, 'notification');
-      assert.equal(events[0].event.role, 'worker-supervisor');
+      assert.equal(events[0].event.role, 'worker-delivery');
       assert.ok(events[0].event.detail.body.includes('ハング'));
     });
   });
@@ -2833,7 +2584,6 @@ describe('Hang detection', () => {
   // 判定基準は「ログmtime」と「現在のプロセスのstartTime」のうち新しい方とする。
 
   test('resume直後（startTimeが新しくログmtimeが古い）は通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2869,7 +2619,6 @@ describe('Hang detection', () => {
   });
 
   test('resumeで新PIDになった場合、旧プロセスの通知済み状態が残っていてもHANG_RESUMEDは誤報されない（レビュー指摘）', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2929,7 +2678,6 @@ describe('Hang detection', () => {
   });
 
   test('startTimeも十分前（実際にハングしている）なら従来どおり通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -2963,7 +2711,6 @@ describe('Hang detection', () => {
   });
 
   test('startTimeが無いエントリでは従来どおりログmtimeのみで判定する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -3015,7 +2762,6 @@ describe('Stale report detection（居座り検知）', () => {
   }
 
   test('居座り検知→通知: 起動以降に報告済みなのに生存中なら通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const reportCreatedAt = new Date(Date.now() - (7 * 60 + 5) * 1000).toISOString();
     supervisor._setGhApiComments(mockGhApiComments([reportComment({ createdAt: reportCreatedAt })]));
     setWorkerAlive(() => true);
@@ -3065,7 +2811,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('居座り通知本文に報告投稿からの経過時間が人間可読形式で含まれる', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     // 起動時刻の5分後に投稿された報告コメント
     supervisor._setGhApiComments(mockGhApiComments([reportComment({ createdAt: '2026-07-25T00:05:00Z' })]));
     setWorkerAlive(() => true);
@@ -3095,7 +2840,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('居座り通知の経過時間はプロセス起動時刻ではなく報告コメントの投稿時刻（最新報告）を起点に計算される', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
 
     // プロセス起動: 1時間前
     const now = Date.now();
@@ -3152,7 +2896,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('報告投稿から10秒未満は居座り通知を発火しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const reportCreatedAt = new Date(Date.now() - 1000).toISOString();
     supervisor._setGhApiComments(mockGhApiComments([reportComment({ createdAt: reportCreatedAt })]));
     setWorkerAlive(() => true);
@@ -3181,7 +2924,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('猶予中にカーソルが報告を追い越しても、次巡回で10秒経過後に発火する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     const reportCreatedAt = new Date(Date.now() - 1000).toISOString();
     supervisor._setGhApiComments(mockGhApiComments([reportComment({ createdAt: reportCreatedAt })]));
     setWorkerAlive(() => true);
@@ -3221,7 +2963,6 @@ describe('Stale report detection（居座り検知）', () => {
   // 居座り判定専用の追加のgh api呼び出しを行わない（レビュー指摘: 2重取得はAPIレート制限を
   // 通じて配送そのものを止めうる。本Issueの目的と矛盾するため必ず1回に抑える）。
   test('居座り判定は新着コメントスキャンと同じ取得結果を再利用し、追加のgh api呼び出しを行わない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     setWorkerAlive(() => true);
     supervisor._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
 
@@ -3248,7 +2989,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('未報告のまま生存中は通知しない（休止待ちの正常状態）', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([])); // まだ何も報告していない
     setWorkerAlive(() => true);
 
@@ -3276,7 +3016,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('重複通知防止: 同一プロセス（同一PID+同一起動時刻）で2回目のrunOnceでは通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => true);
 
@@ -3319,7 +3058,6 @@ describe('Stale report detection（居座り検知）', () => {
   // 再通知を抑止してしまう（同一ファイル内の observeWorker → verifyProcessIdentity と同じ
   // 落とし穴）。startTimeも一致することを要求して区別する。
   test('PID再利用: 同一PIDでも起動時刻が異なれば別プロセスとして再通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment({ createdAt: '2026-07-26T00:05:00Z' })]));
     setWorkerAlive(() => true);
 
@@ -3365,7 +3103,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('起動時刻を特定できない（startTimeが無い）場合は判定せず通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => true);
 
@@ -3392,7 +3129,6 @@ describe('Stale report detection（居座り検知）', () => {
   });
 
   test('ワーカー非生存時は居座り判定をスキップする', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     // 非生存（resetAllMocks の既定 = setWorkersIdle）
 
@@ -3437,7 +3173,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 
 
   test('報告済みの停止ワーカーは通知せず停止記録と処理済み状態を残す', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => false);
 
@@ -3479,7 +3214,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('過去報告の永続化: 生存中に報告観測後、cursor.since が進んだ次巡回でワーカーが停止しても「報告済み」と判定する（指摘1）', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
 
     const notifyCalls = [];
     supervisor._setNotifyOrchestrator((opts) => {
@@ -3504,7 +3238,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 
       const r1 = runMain(['--workspace', dir]);
       r1.runOnce();
-      r1.residentLease.release();
 
       // サイクル1終了時点でカーソルが報告コメントの created_at まで進み、reported* が永続化されている
       const state1 = supervisor.readCursor(dir, 'issue-5-fix');
@@ -3518,7 +3251,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 
       const r2 = runMain(['--workspace', dir]);
       r2.runOnce();
-      r2.residentLease.release();
 
       assert.equal(r2.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')), false);
       assert.equal(notifyCalls.filter(c => c.body.includes('停止しています')).length, 0);
@@ -3528,7 +3260,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('停止ワーカー検知→通知: 未報告の停止ワーカーを検知して通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
 
@@ -3569,7 +3300,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('重複通知防止: 同一プロセス（同一PID+同一起動時刻）で2回目のrunOnceでは通知しない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([reportComment()]));
     setWorkerAlive(() => false);
 
@@ -3608,7 +3338,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('通知キー保持: 同一プロセス（同一PID+同一起動時刻）が生存と観測されても stoppedNotified が消えず再通知されない（指摘3）', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
 
     const notifyCalls = [];
@@ -3639,7 +3368,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       setWorkerAlive(() => true);
       const r1 = runMain(['--workspace', dir]);
       r1.runOnce();
-      r1.residentLease.release();
 
       // 生存観測後も同一プロセスの停止通知キーが維持されていること
       const state1 = supervisor.readCursor(dir, 'issue-5-fix');
@@ -3650,7 +3378,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       setWorkerAlive(() => false);
       const r2 = runMain(['--workspace', dir]);
       r2.runOnce();
-      r2.residentLease.release();
 
       assert.ok(!r2.lines.some(l => l.startsWith('STOP_DETECTED')),
         `同一プロセスに再通知されないこと: ${r2.lines.join('\n')}`);
@@ -3659,7 +3386,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('PID再利用: 同一PIDでも起動時刻が異なれば別プロセスとして再通知する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
 
@@ -3703,7 +3429,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test("ワーカー生存中（observeWorker='alive'）は停止通知しない", () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => true);
 
@@ -3730,7 +3455,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('起動時刻が無いエントリでも停止通知し、異常終了として記録する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
 
@@ -3769,7 +3493,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('起動時刻が不正なエントリでも停止通知し、異常終了として記録する（Issue #413）', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
 
@@ -3808,7 +3531,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('停止検知時に worktree や workers.json が変更・削除されないこと', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
 
@@ -3837,7 +3559,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('報告前に異常終了したワーカーを検知したとき cycle-metrics.jsonl に worker-stopped を記録し稼働時間を確定する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
     supervisor._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
@@ -3862,7 +3583,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r1 = runMain(['--workspace', dir]);
       assert.equal(r1.code, 0);
       r1.runOnce();
-      r1.residentLease.release();
 
       const eventsAfterFirst = readCycleEvents(dir, 5);
       const stopsAfterFirst = eventsAfterFirst.filter(e => e.event === 'worker-stopped');
@@ -3882,13 +3602,11 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       // 再巡回しても二重記録されない
       const r2 = runMain(['--workspace', dir]);
       r2.runOnce();
-      r2.residentLease.release();
       assert.equal(readCycleEvents(dir, 5).filter(e => e.event === 'worker-stopped').length, 1);
     });
   });
 
   test('既に worker-stopped が記録済みの run は停止検知しても重複記録や abnormal 上書きをしない', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
     supervisor._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
@@ -3925,7 +3643,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const r = runMain(['--workspace', dir]);
       assert.equal(r.code, 0);
       r.runOnce();
-      r.residentLease.release();
 
       const stops = readCycleEvents(dir, 5).filter(e => e.event === 'worker-stopped');
       assert.equal(stops.length, 1);
@@ -3939,7 +3656,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
   });
 
   test('停止記録時の cycle-metrics 読み取り失敗・書き込み失敗はワーカー名・PID・理由を警告ログへ残し停止通知は継続する', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     supervisor._setGhApiComments(mockGhApiComments([]));
     setWorkerAlive(() => false);
     supervisor._setNotifyOrchestrator(() => ({ status: 0, stdout: '', stderr: '' }));
@@ -3966,7 +3682,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
         const rWriteFail = runMain(['--workspace', dir]);
         assert.equal(rWriteFail.code, 0);
         rWriteFail.runOnce();
-        rWriteFail.residentLease.release();
 
         assert.ok(rWriteFail.lines.some(l => l.startsWith('STOP_DETECTED:issue-5-fix:456')));
         const errText = rWriteFail.errLines.join('\n');
@@ -3989,7 +3704,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
       const rReadFail = runMain(['--workspace', dir]);
       assert.equal(rReadFail.code, 0);
       rReadFail.runOnce();
-      rReadFail.residentLease.release();
 
       assert.ok(rReadFail.lines.some(l => l.startsWith('STOP_DETECTED:issue-6-readfail:789')));
       const readErrText = rReadFail.errLines.join('\n');
@@ -4007,7 +3721,6 @@ describe('Stopped worker detection（停止ワーカー検知）', () => {
 describe('Reliability: restart continuity', () => {
 
   test('再起動後もカーソルから継続できる', () => {
-    supervisor._setGhRepoView(mockGhRepoView('test/repo'));
     // 既存ワーカーは休止中とし、resume経由で配送させる（resetAllMocks の既定）。
 
     // 1回目の run: コメント 700 を配送
@@ -4081,72 +3794,30 @@ describe('Duplicate delivery prevention', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('Cursor type safety', () => {
-  test('since が文字列でない場合は null 扱い', () => {
-    withTempDir((dir) => {
-      setupWorkspace(dir, {
-        cursors: {
-          'issue-1-bad-since': { since: {}, seenIds: [], deliveredIds: [], pendingDeliveries: {} },
-        },
+  // 壊れた cursor を空として読むと、過去の指示をすべて配送し直す。
+  const broken = {
+    'JSONの構文エラー': '{"since":',
+    'オブジェクトでないトップレベル': '[]',
+    'since の型が違う': JSON.stringify({ since: {} }),
+    'seenIds の型が違う': JSON.stringify({ seenIds: 'x' }),
+    'reportedPid の型が違う': JSON.stringify({ reportedPid: 'x' }),
+    'inFlightDelivery の形式が違う': JSON.stringify({ inFlightDelivery: { commentId: 1 } }),
+  };
+  for (const [kind, content] of Object.entries(broken)) {
+    test(`${kind} の cursor は読み込みに失敗する`, () => {
+      withTempDir((dir) => {
+        setupWorkspace(dir, { cursors: { 'issue-1-broken': {} } });
+        const file = supervisor.cursorPath(dir, 'issue-1-broken');
+        fs.writeFileSync(file, content, 'utf8');
+        assert.throws(() => supervisor.readCursor(dir, 'issue-1-broken'), /worker cursor/);
       });
-      const state = supervisor.readCursor(dir, 'issue-1-bad-since');
-      assert.equal(state.since, null);
     });
-  });
+  }
 
-  test('seenIds/deliveredIds が配列でない場合は空配列', () => {
+  test('読み取りに失敗した cursor は初期状態として扱わない', () => {
     withTempDir((dir) => {
-      setupWorkspace(dir, {
-        cursors: {
-          'issue-1-bad-ids': { since: null, seenIds: 'not-an-array', deliveredIds: null, pendingDeliveries: {} },
-        },
-      });
-      const state = supervisor.readCursor(dir, 'issue-1-bad-ids');
-      assert.deepEqual(state.seenIds, []);
-      assert.deepEqual(state.deliveredIds, []);
-    });
-  });
-
-  test('stoppedNotifiedPid/StartTime/At の型検証', () => {
-    withTempDir((dir) => {
-      setupWorkspace(dir, {
-        cursors: {
-          'issue-1-bad-stopped': {
-            since: null,
-            seenIds: [],
-            deliveredIds: [],
-            pendingDeliveries: {},
-            stoppedNotifiedPid: 'not-a-number',
-            stoppedNotifiedStartTime: 12345,
-            stoppedNotifiedAt: {},
-          },
-        },
-      });
-      const state = supervisor.readCursor(dir, 'issue-1-bad-stopped');
-      assert.equal(state.stoppedNotifiedPid, null);
-      assert.equal(state.stoppedNotifiedStartTime, null);
-      assert.equal(state.stoppedNotifiedAt, null);
-    });
-  });
-
-  test('reportedPid/StartTime/CreatedAt の型検証', () => {
-    withTempDir((dir) => {
-      setupWorkspace(dir, {
-        cursors: {
-          'issue-1-bad-reported': {
-            since: null,
-            seenIds: [],
-            deliveredIds: [],
-            pendingDeliveries: {},
-            reportedPid: 'not-a-number',
-            reportedStartTime: 12345,
-            reportedCreatedAt: {},
-          },
-        },
-      });
-      const state = supervisor.readCursor(dir, 'issue-1-bad-reported');
-      assert.equal(state.reportedPid, null);
-      assert.equal(state.reportedStartTime, null);
-      assert.equal(state.reportedCreatedAt, null);
+      fs.mkdirSync(supervisor.cursorPath(dir, 'issue-1-broken'), { recursive: true });
+      assert.throws(() => supervisor.readCursor(dir, 'issue-1-broken'), /読み取りに失敗/);
     });
   });
 });
@@ -4155,118 +3826,113 @@ describe('Cursor type safety', () => {
 // role lease は補助メタデータで、保存に失敗しても msg-poll の所有は失われない。
 // lease の有無・内容で生きている msg-poll を dead と誤認して終了してはならない。
 
-describe('observeOrchestratorMsgPoll', () => {
-  const role = workerLease.msgPollRole('orchestrator');
 
-  function seedMsgPoll(checker, workspace, pid, instanceId) {
-    return checker.captureProcess(pid, { workspace, kind: 'resident', name: role, instanceId });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 配送の途中で止められた場合の回復
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('中断された配送の回復', () => {
+  const NAME = 'issue-5-fix';
+  const INSTANCE = 'interrupted-delivery-1';
+  const comment = {
+    id: 100,
+    created_at: '2024-06-01T12:00:00Z',
+    author_association: 'MEMBER',
+    body: `<!-- gh-maestro {"v":1,"to":"${NAME}","from":"orchestrator"} -->\n> test`,
+  };
+
+  // 前の配送側が予定を保存した直後に止められた状態。
+  function setupInterrupted(dir) {
+    setupWorkspace(dir, {
+      workers: { [NAME]: { pid: 456, startTime: 'old', agentId: 'agy', issue: 5 } },
+      cursors: {
+        [NAME]: {
+          inFlightDelivery: {
+            commentId: 100, instanceId: INSTANCE, startedAt: TEST_SESSION_START_TIME,
+            from: 'orchestrator', body: '> test', previousInstanceId: null,
+          },
+        },
+      },
+    });
+    return supervisor.receiptPathFor(dir, NAME, INSTANCE);
   }
 
-  test('role lease ファイルが無くても endpoint が alive なら alive と世代を返す', () => {
-    withTempDir((ws) => {
-      const checker = createTestLiveness({ probePid: () => 'alive' });
-      const ref = seedMsgPoll(checker, ws, 5151, 'msgpoll-gen-1');
-      const observed = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      assert.equal(observed.state, 'alive');
-      assert.equal(observed.pid, 5151);
-      assert.equal(checker.sameRef(observed.processRef, ref), true);
-      assert.equal(fs.existsSync(path.join(canonicalWorkspace(ws), '.gh-maestro', 'leases',
-        `${workerLease.roleLeaseKey(role)}.json`)), false);
+  test('shim が起動記録を残していれば、配送済みとして確定し起動し直さない', () => {
+    supervisor._setGhApiComments(mockGhApiComments([comment]));
+    withTempDir((dir) => {
+      createReceipt(setupInterrupted(dir), {
+        state: 'launched', pid: 4321, resourceKey: 'a'.repeat(64), instanceId: INSTANCE,
+      });
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.equal(lastSpawnCalls.length, 0);
+      assert.deepEqual(supervisor.readCursor(dir, NAME).deliveredIds, [100]);
     });
   });
 
-  test('role lease の保存に失敗した msg-poll も alive として観測する', () => {
-    withTempDir((ws) => {
-      const checker = createTestLiveness({ probePid: (pid) => (pid === process.pid ? 'alive' : 'dead') });
-      workerLease._setLiveness(checker);
-      const origRenameSync = fs.renameSync;
-      const origWriteFileSync = fs.writeFileSync;
-      const origWarn = console.warn;
-      const leaseDir = path.join(canonicalWorkspace(ws), '.gh-maestro', 'leases');
-      let res;
-      try {
-        // lease の新規作成（wx）も更新（rename）も失敗させる。
-        fs.writeFileSync = (file, ...rest) => {
-          if (String(file).startsWith(leaseDir) && String(file).endsWith('.json')) {
-            const error = new Error('EPERM: simulated lease write failure');
-            error.code = 'EPERM';
-            throw error;
-          }
-          return origWriteFileSync(file, ...rest);
-        };
-        fs.renameSync = () => {
-          const error = new Error('EPERM: simulated rename contention');
-          error.code = 'EPERM';
-          throw error;
-        };
-        console.warn = () => {};
-        res = workerLease.acquireResidentLease({ workspace: ws, role });
-      } finally {
-        fs.renameSync = origRenameSync;
-        fs.writeFileSync = origWriteFileSync;
-        console.warn = origWarn;
-      }
-      try {
-        assert.equal(res.acquired, true);
-        assert.equal(fs.existsSync(path.join(leaseDir, `${workerLease.roleLeaseKey(role)}.json`)), false,
-          'lease は保存されていない前提');
-        const observed = supervisor.observeOrchestratorMsgPoll(ws, checker);
-        assert.equal(observed.state, 'alive');
-        assert.equal(observed.pid, process.pid);
-      } finally {
-        res.release();
-        workerLease._setLiveness(null);
-      }
-    });
-  });
+  test('起動記録が無ければ、遅れて来る shim を止めたうえで一度だけ配送し直す', () => {
+    supervisor._setGhApiComments(mockGhApiComments([comment]));
+    withTempDir((dir) => {
+      const receiptPath = setupInterrupted(dir);
 
-  test('endpoint が dead なら role lease が残っていても dead を返す', () => {
-    withTempDir((ws) => {
-      const checker = createTestLiveness({ probePid: (pid) => (pid === 5151 ? 'dead' : 'alive') });
-      const ref = seedMsgPoll(checker, ws, 5151, 'msgpoll-gen-1');
-      workerLease.createResidentLeaseStore(ws).write(workerLease.roleLeaseKey(role),
-        checker.writeRef({ workerName: role, phase: 'active', createdAt: 'x' }, ref));
-      const observed = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      assert.equal(observed.state, 'dead');
-      assert.equal(observed.processRef, null);
-    });
-  });
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
 
-  test('endpoint の世代が替われば processRef が別世代になる', () => {
-    withTempDir((ws) => {
-      const checker = createTestLiveness({ probePid: () => 'alive' });
-      const first = seedMsgPoll(checker, ws, 5151, 'msgpoll-gen-1');
-      const before = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      seedMsgPoll(checker, ws, 6262, 'msgpoll-gen-2');
-      const after = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      assert.equal(checker.sameRef(before.processRef, first), true);
-      assert.equal(after.state, 'alive');
-      assert.equal(after.pid, 6262);
-      assert.equal(checker.sameRef(before.processRef, after.processRef), false);
-    });
-  });
-
-  test('endpoint の判定不能は unknown として返す', () => {
-    withTempDir((ws) => {
-      const checker = createTestLiveness({ probeEndpoint: () => 'unknown' });
-      const observed = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      assert.equal(observed.state, 'unknown');
-    });
-  });
-
-  test('manifest 破損（LIVENESS_CORRUPT）は例外にせず unknown として報告する', () => {
-    withTempDir((ws) => {
-      const checker = {
-        observeResource: () => {
-          const error = new Error('process liveness manifest が壊れています');
-          error.code = 'LIVENESS_CORRUPT';
-          throw error;
-        },
-      };
-      const observed = supervisor.observeOrchestratorMsgPoll(ws, checker);
-      assert.equal(observed.state, 'unknown');
-      assert.equal(observed.error.code, 'LIVENESS_CORRUPT');
+      assert.equal(lastSpawnCalls.length, 1);
+      assert.equal(readReceipt(receiptPath).state, 'cancelled');
+      assert.deepEqual(supervisor.readCursor(dir, NAME).deliveredIds, [100]);
     });
   });
 });
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 配送を見送る条件
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('配送を見送る条件', () => {
+  const workers = {
+    'issue-5-broken': { pid: 456, agentId: 'agy', issue: 5 },
+    'issue-5-fix': { pid: 457, agentId: 'agy', issue: 5 },
+  };
+  const toBoth = Object.keys(workers).map((name, index) => ({
+    id: 100 + index,
+    created_at: '2024-06-01T12:00:00Z',
+    author_association: 'MEMBER',
+    body: `<!-- gh-maestro {"v":1,"to":"${name}","from":"orchestrator"} -->\n> test`,
+  }));
+
+  test('cursor が壊れたワーカーだけを止めて一度通知し、他のワーカーへは配送する', () => {
+    supervisor._setGhApiComments(mockGhApiComments(toBoth));
+    const notices = [];
+    supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers, cursors: { 'issue-5-broken': {} } });
+      fs.writeFileSync(supervisor.cursorPath(dir, 'issue-5-broken'), '{broken', 'utf8');
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.deepEqual(r.lines.filter((l) => l.startsWith('DELIVERED:')), ['DELIVERED:issue-5-fix:101']);
+      assert.equal(notices.filter((body) => body.includes('issue-5-broken')).length, 1);
+      assert.equal(fs.readFileSync(supervisor.cursorPath(dir, 'issue-5-broken'), 'utf8'), '{broken');
+    });
+  });
+
+  test('記録の移行中は配送しない', () => {
+    supervisor._setGhApiComments(mockGhApiComments(toBoth));
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers });
+      markMigrationInProgress(dir);
+
+      runMain(['--workspace', dir]).runOnce();
+
+      assert.equal(lastSpawnCalls.length, 0);
+    });
+  });
+});

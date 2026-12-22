@@ -8,7 +8,6 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { EventEmitter } = require('events');
 const processLiveness = require('../scripts/shared/process-liveness');
 
 const {
@@ -47,7 +46,6 @@ const STATUS_PANE_CONTEXT = Object.freeze({
 function makeHarness(workspace, options = {}) {
   const oldEntries = options.entries || [];
   const live = new Set([...oldEntries.map((entry) => entry.pid), 9000]);
-  let nextPid = 2000;
   const liveness = processLiveness.createLiveness({
     probePid: (pid) => live.has(pid) ? 'alive' : 'dead',
   });
@@ -76,7 +74,6 @@ function makeHarness(workspace, options = {}) {
     startTime: fakeStartTime(entry.pid),
     args: entry.args ? [...entry.args] : entry.args,
   }));
-  const spawned = [];
   const unregistered = [];
   const hooks = {
     liveness,
@@ -98,28 +95,9 @@ function makeHarness(workspace, options = {}) {
       if (options.kill) options.kill(pid, live);
       else live.delete(pid);
     },
-    spawn: (cmd, args, spawnOptions) => {
-      if (options.spawn) return options.spawn(cmd, args, spawnOptions, { entries, live, spawned });
-      const pid = nextPid++;
-      const child = new EventEmitter();
-      child.pid = pid;
-      child.unref = () => {};
-      const script = path.basename(args[0]);
-      entries.push(withResourceRef({
-        pid,
-        script,
-        workerName: null,
-        workspace,
-        startTime: fakeStartTime(pid),
-        args: args.slice(1),
-      }));
-      live.add(pid);
-      spawned.push({ cmd, args, spawnOptions, pid });
-      return child;
-    },
     sleep: () => {},
   };
-  return { hooks, entries, live, spawned, unregistered };
+  return { hooks, entries, live, unregistered };
 }
 
 function residentEntries(workspace) {
@@ -179,7 +157,6 @@ test('restartResidents: plugin monitor管理の常駐は停止・再起動しな
     assert.equal(byScript.get('poll-pr.js').status, 'plugin-managed');
     assert.equal(byScript.get('poll-reviews.js').status, 'plugin-managed');
     assert.ok(!harness.unregistered.some((pid) => [102, 103, 104].includes(pid)));
-    assert.ok(!harness.spawned.some((entry) => [102, 103, 104].includes(entry.pid)));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -234,65 +211,79 @@ test('buildRestartArgs: msg-pollの引数を維持し親セッションPIDを引
   }
 });
 
-test('buildRestartArgs: worker-supervisorの引数が無ければworkspaceだけを使う', () => {
+test('restartResidents: 旧版の配送常駐が稼働中なら、それも旧形式のmsg-pollも停止しない', () => {
   const workspace = makeWorkspace();
   try {
-    const harness = makeHarness(workspace);
-    const result = buildRestartArgs(
-      { script: 'worker-supervisor.js', workerName: null },
-      { script: 'worker-supervisor.js', args: [] },
-      workspace,
-      harness.hooks,
-    );
-    assert.deepEqual(result.args, ['--workspace', workspace]);
+    const harness = makeHarness(workspace, { entries: residentEntries(workspace) });
+    const result = restartResidents(workspace, { scriptsPath: workspace, hooks: harness.hooks });
+    const status = Object.fromEntries(result.results.map((item) => [item.script, item.status]));
+
+    assert.deepEqual(result.errors, []);
+    assert.equal(status['worker-supervisor.js'], 'session-restart-required');
+    assert.equal(status['msg-poll.js'], 'session-restart-required');
+    assert.equal(status['poll-pr.js'], 'monitor-required');
+    assert.equal(harness.live.has(101), true);
+    assert.equal(harness.live.has(102), true);
+    assert.equal(harness.live.has(103), false);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 
-test('restartResidents: inboxだけdetached起動し、Monitor常駐は再接続要求、poll-reviewsは親へ委譲する', () => {
+test('restartResidents: 改名前の inbox-supervisor.js も停止せず報告する', () => {
   const workspace = makeWorkspace();
   try {
-    const harness = makeHarness(workspace, { entries: residentEntries(workspace) });
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 1,
-      waitMs: 0,
-    });
+    const old = [{ ...residentEntries(workspace)[0], script: 'inbox-supervisor.js' }];
+    const harness = makeHarness(workspace, { entries: old });
+    const result = restartResidents(workspace, { scriptsPath: workspace, hooks: harness.hooks });
+
+    assert.equal(result.results[0].status, 'session-restart-required');
+    assert.equal(harness.live.has(101), true);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('restartResidents: Monitor常駐は再接続を要求し、poll-reviewsは親へ委譲する', () => {
+  const workspace = makeWorkspace();
+  try {
+    const harness = makeHarness(workspace, { entries: residentEntries(workspace).slice(1) });
+    const result = restartResidents(workspace, { scriptsPath: workspace, hooks: harness.hooks });
 
     assert.deepEqual(result.errors, []);
-    assert.equal(result.results.length, RESIDENT_SPECS.length);
     assert.deepEqual(result.results.map((item) => item.status), [
-      'replaced', 'monitor-required', 'monitor-required', 'delegated',
+      'monitor-required', 'monitor-required', 'delegated',
     ]);
-    assert.equal(result.results[1].monitorRequired, true);
-    assert.equal(result.results[2].monitorRequired, true);
-    assert.equal(result.results[1].commands.length, 1);
-    assert.equal(result.results[2].commands.length, 1);
-    assert.equal(result.results[3].monitorRequired, false);
-    assert.equal(result.results[3].monitorScript, 'poll-pr.js');
-    assert.equal(harness.spawned.length, 1, 'Monitor常駐はdetached起動せず、inboxだけ起動する');
-    assert.ok(harness.spawned.every((item) => path.basename(item.args[0]) === 'worker-supervisor.js'));
-    assert.ok(harness.unregistered.includes(101));
+    assert.equal(result.results[0].commands.length, 1);
+    assert.equal(result.results[2].monitorScript, 'poll-pr.js');
     assert.ok(harness.unregistered.includes(104));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 
-test('restartResidents: registryが読めない場合はkill/spawnせず全対象をfailedにする', () => {
+test('restart-residents CLI: 旧版の配送常駐があれば終了コード0で起動し直しを要求する', () => {
   const workspace = makeWorkspace();
   try {
-    let spawnCalled = false;
+    const harness = makeHarness(workspace, { entries: residentEntries(workspace).slice(0, 1) });
+    const result = main(['--workspace', workspace], { hooks: harness.hooks });
+
+    assert.equal(result.code, 0);
+    assert.ok(result.lines.some((line) => line.startsWith('SESSION_RESTART_REQUIRED workspace=')));
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('restartResidents: registryが読めない場合はkillせず全対象をfailedにする', () => {
+  const workspace = makeWorkspace();
+  try {
     const result = restartResidents(workspace, {
       scriptsPath: workspace,
       hooks: {
         findRunningInstances: () => { throw new Error('registry unreadable'); },
-        spawn: () => { spawnCalled = true; throw new Error('must not spawn'); },
       },
     });
-    assert.equal(spawnCalled, false);
     assert.equal(result.results.every((item) => item.status === 'failed'), true);
     assert.match(result.errors[0], /registry unreadable/);
   } finally {
@@ -300,10 +291,10 @@ test('restartResidents: registryが読めない場合はkill/spawnせず全対�
   }
 });
 
-test('restartResidents: 停止確認に失敗した場合は再起動せず、残存プロセスを維持する', () => {
+test('restartResidents: 停止確認に失敗した場合は再接続を要求せず、残存プロセスを維持する', () => {
   const workspace = makeWorkspace();
   try {
-    const old = residentEntries(workspace).slice(0, 1);
+    const old = residentEntries(workspace).slice(1, 2);
     const harness = makeHarness(workspace, { entries: old, kill: () => {} });
     const result = restartResidents(workspace, {
       scriptsPath: workspace,
@@ -311,7 +302,6 @@ test('restartResidents: 停止確認に失敗した場合は再起動せず、�
       maxAttempts: 1,
       waitMs: 0,
     });
-    assert.equal(harness.spawned.length, 0);
     assert.equal(result.results[0].status, 'failed');
     assert.match(result.results[0].reason, /停止確認/);
     assert.equal(harness.live.has(old[0].pid), true);
@@ -320,7 +310,7 @@ test('restartResidents: 停止確認に失敗した場合は再起動せず、�
   }
 });
 
-test('stopResidentEntry: 停止済み常駐のregistryとworker-supervisorのlegacy leaseを解放確認する', () => {
+test('stopResidentEntry: 停止済み常駐のregistryとmsg-pollのrole leaseを解放確認する', () => {
   const workspace = makeWorkspace();
   const registryPath = path.join(workspace, 'pid-registry.json');
   const legacyRegistryPath = path.join(workspace, 'legacy-pid-registry.json');
@@ -329,7 +319,7 @@ test('stopResidentEntry: 停止済み常駐のregistryとworker-supervisorのleg
     fs.writeFileSync(legacyRegistryPath, '{}', 'utf8');
     const entry = {
       pid: 4242,
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       workspace,
       startTime: '2026-07-29T00:00:00.424Z',
@@ -358,11 +348,7 @@ test('stopResidentEntry: 停止済み常駐のregistryとworker-supervisorのleg
     assert.equal(fs.existsSync(legacyRegistryPath), true);
     assert.deepEqual(releasedRoles, [
       {
-        role: 'worker-supervisor', pid: 4242,
-        ...processLiveness.writeRef({}, processLiveness.readRef(entry)),
-      },
-      {
-        role: 'inbox-supervisor', pid: 4242,
+        role: 'msgpoll-orchestrator', pid: 4242,
         ...processLiveness.writeRef({}, processLiveness.readRef(entry)),
       },
     ]);
@@ -380,7 +366,7 @@ test('stopResidentEntry: registry解除が残存する場合は解除未確認�
     fs.writeFileSync(legacyRegistryPath, '{}', 'utf8');
     const entry = {
       pid: 4242,
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       workspace,
       startTime: '2026-07-29T00:00:00.424Z',
@@ -409,7 +395,7 @@ test('stopResidentEntry: registry解除が残存する場合は解除未確認�
 test('stopResidentEntry: 同じPIDのresident lease identity不一致を成功扱いにしない', () => {
   const workspace = makeWorkspace();
   const leaseStore = createNormalWorkerStore(workspace);
-  const role = 'worker-supervisor';
+  const role = 'msgpoll-orchestrator';
   try {
     leaseStore.write(roleLeaseKey(role), {
       pid: 4242,
@@ -423,7 +409,7 @@ test('stopResidentEntry: 同じPIDのresident lease identity不一致を成功�
       pid: 4242,
       resourceKey: processLiveness.resourceKeyFor({ workspace, kind: 'resident', name: role }),
       instanceId: 'new-resident-generation',
-      script: 'worker-supervisor.js',
+      script: 'msg-poll.js',
       workerName: null,
       workspace,
       startTime: '2026-07-29T00:00:00.424Z',
@@ -438,7 +424,7 @@ test('stopResidentEntry: 同じPIDのresident lease identity不一致を成功�
     });
 
     assert.equal(result.ok, false);
-    assert.match(result.error, /resident lease \(worker-supervisor\) の解放を確認できませんでした/);
+    assert.match(result.error, /resident lease \(msgpoll-orchestrator\) の解放を確認できませんでした/);
     assert.equal(leaseStore.read(roleLeaseKey(role)).pid, entry.pid);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
@@ -448,7 +434,7 @@ test('stopResidentEntry: 同じPIDのresident lease identity不一致を成功�
 test('restartResidents: 無関係なstale resident leaseがあってもteardownを中断しない', () => {
   const workspace = makeWorkspace();
   const leaseStore = createNormalWorkerStore(workspace);
-  const role = 'worker-supervisor';
+  const role = 'msgpoll-orchestrator';
   try {
     leaseStore.write(roleLeaseKey(role), {
       pid: 999999,
@@ -456,7 +442,7 @@ test('restartResidents: 無関係なstale resident leaseがあってもteardown�
       workerName: role,
       phase: 'active',
     });
-    const old = residentEntries(workspace).slice(0, 1);
+    const old = residentEntries(workspace).slice(1, 2);
     const harness = makeHarness(workspace, { entries: old });
     harness.hooks.releaseResidentLeaseForProcess = releaseResidentLeaseForProcess;
 
@@ -468,8 +454,7 @@ test('restartResidents: 無関係なstale resident leaseがあってもteardown�
     });
 
     assert.deepEqual(result.errors, []);
-    assert.equal(result.results[0].status, 'replaced');
-    assert.deepEqual(result.results[0].newPids, [2000]);
+    assert.equal(result.results[0].status, 'monitor-required');
     assert.deepEqual(leaseStore.read(roleLeaseKey(role)), {
       pid: 999999,
       startTime: '2026-07-29T00:00:00.999Z',
@@ -544,9 +529,8 @@ test('restartResidents: session-pidのないMonitor常駐は停止しMonitorか�
       maxAttempts: 1,
       waitMs: 0,
     });
-    assert.equal(harness.spawned.length, 0);
-    assert.equal(result.results[1].status, 'monitor-required');
-    assert.equal(result.results[1].commands.length, 1);
+    assert.equal(result.results[0].status, 'monitor-required');
+    assert.equal(result.results[0].commands.length, 1);
     assert.equal(harness.live.has(old[0].pid), false, '旧常駐は停止して新しいMonitorから張り直す');
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
@@ -569,184 +553,11 @@ test('restartResidents: 同一スクリプトの複数poll-prを停止数と同�
       waitMs: 0,
     });
     assert.equal(result.errors.length, 0);
-    assert.equal(result.results[2].status, 'monitor-required');
-    assert.equal(result.results[2].oldPids.length, 2);
-    assert.equal(result.results[2].commands.length, 2);
-    assert.equal('command' in result.results[2], false);
+    assert.equal(result.results[1].status, 'monitor-required');
+    assert.equal(result.results[1].oldPids.length, 2);
+    assert.equal(result.results[1].commands.length, 2);
+    assert.equal('command' in result.results[1], false);
     assert.deepEqual(harness.unregistered.sort((a, b) => a - b), [103, 113]);
-    assert.equal(harness.spawned.length, 0);
-  } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test('restartResidents: 同一worker-supervisor複数件も停止数と同じ件数をdetached起動する', () => {
-  const workspace = makeWorkspace();
-  try {
-    const entries = [0, 1].map((index) => ({
-      ...residentEntries(workspace)[0],
-      pid: 101 + index * 10,
-      args: ['--workspace', workspace, '--session-pid', '9000'],
-    }));
-    const harness = makeHarness(workspace, { entries });
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 1,
-      waitMs: 0,
-    });
-    assert.equal(result.errors.length, 0);
-    assert.equal(result.results[0].status, 'replaced');
-    assert.deepEqual(result.results[0].newPids, [2000, 2001]);
-    assert.equal('newPid' in result.results[0], false);
-    assert.equal('command' in result.results[0], false);
-    assert.equal(harness.spawned.length, 2);
-    assert.equal(harness.unregistered.length, 2);
-  } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test('restartResidents: detached起動直後にregistry登録が遅れても成功をfailedと報告しない', () => {
-  const workspace = makeWorkspace();
-  try {
-    const old = residentEntries(workspace).slice(0, 1);
-    const harness = makeHarness(workspace, {
-      entries: old,
-      spawn: (cmd, args, spawnOptions, state) => {
-        const child = new EventEmitter();
-        child.pid = 2000;
-        child.unref = () => {};
-        state.spawned.push({ cmd, args, spawnOptions, pid: child.pid });
-        return child;
-      },
-    });
-    const originalFind = harness.hooks.findRunningInstances;
-    let lookupCount = 0;
-    harness.hooks.findRunningInstances = (...args) => {
-      lookupCount += 1;
-      if (lookupCount === 3) {
-        harness.entries.push({
-          ...old[0],
-          pid: 2000,
-          startTime: fakeStartTime(2000),
-        });
-        harness.live.add(2000);
-      }
-      return originalFind(...args);
-    };
-
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 1,
-      waitMs: 0,
-    });
-
-    assert.deepEqual(result.errors, []);
-    assert.equal(result.results[0].status, 'replaced');
-    assert.deepEqual(result.results[0].newPids, [2000]);
-    assert.equal('newPid' in result.results[0], false);
-    assert.equal('command' in result.results[0], false);
-    assert.equal(lookupCount, 3);
-  } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test('restartResidents: 子プロセスがregistry登録前に終了した場合は終了診断を残して失敗する', () => {
-  const workspace = makeWorkspace();
-  try {
-    const old = residentEntries(workspace).slice(0, 1);
-    const harness = makeHarness(workspace, {
-      entries: old,
-      spawn: (cmd, args, spawnOptions, state) => {
-        const child = new EventEmitter();
-        child.pid = 2000;
-        child.unref = () => {};
-        state.spawned.push({ cmd, args, spawnOptions, pid: child.pid });
-        return child;
-      },
-    });
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 1,
-      waitMs: 0,
-    });
-
-    assert.equal(result.errors.length, 1);
-    assert.equal(result.results[0].status, 'failed');
-    assert.match(result.results[0].reason, /起動PID 2000 はregistry登録を確認する前に終了しました/);
-    assert.match(result.results[0].reason, /起動ログ: .+resident-restart-logs/);
-  } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test('restartResidents: 子プロセスが生存したままregistry登録されない場合は遅延診断を残して失敗する', () => {
-  const workspace = makeWorkspace();
-  try {
-    const old = residentEntries(workspace).slice(0, 1);
-    const harness = makeHarness(workspace, {
-      entries: old,
-      spawn: (cmd, args, spawnOptions, state) => {
-        const child = new EventEmitter();
-        child.pid = 2000;
-        child.unref = () => {};
-        state.live.add(child.pid);
-        state.spawned.push({ cmd, args, spawnOptions, pid: child.pid });
-        return child;
-      },
-    });
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 2,
-      waitMs: 0,
-    });
-
-    assert.equal(result.errors.length, 1);
-    assert.equal(result.results[0].status, 'failed');
-    assert.match(result.results[0].reason, /起動PID 2000 は生存していますが/);
-    assert.match(result.results[0].reason, /登録遅延またはregistry可視化遅延/);
-    assert.match(result.results[0].reason, /起動ログ: .+resident-restart-logs/);
-  } finally {
-    fs.rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test('restartResidents: 起動PIDの生存確認に失敗した場合は判定不能として失敗する', () => {
-  const workspace = makeWorkspace();
-  try {
-    const old = residentEntries(workspace).slice(0, 1);
-    const harness = makeHarness(workspace, {
-      entries: old,
-      spawn: (cmd, args, spawnOptions, state) => {
-        const child = new EventEmitter();
-        child.pid = 2000;
-        child.unref = () => {};
-        state.spawned.push({ cmd, args, spawnOptions, pid: child.pid });
-        return child;
-      },
-    });
-    harness.hooks.liveness = processLiveness.createLiveness({
-      probePid: (pid) => {
-        if (pid === 2000) throw new Error('liveness unavailable');
-        return harness.live.has(pid) ? 'alive' : 'dead';
-      },
-      readStartTime: (pid) => fakeStartTime(pid),
-    });
-    const result = restartResidents(workspace, {
-      scriptsPath: path.join(workspace, 'scripts'),
-      hooks: harness.hooks,
-      maxAttempts: 1,
-      waitMs: 0,
-    });
-
-    assert.equal(result.errors.length, 1);
-    assert.equal(result.results[0].status, 'failed');
-    assert.match(result.results[0].reason, /生死も判定できません/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }

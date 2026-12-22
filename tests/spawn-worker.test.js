@@ -49,7 +49,6 @@ const FAST_CLI_PRELOAD = (() => {
   const processLivenessPath = require.resolve('../scripts/shared/process-liveness');
   const workerLivenessPath = require.resolve('../scripts/shared/worker-liveness');
   const statusPanePath = require.resolve('../scripts/shared/ensure-status-pane');
-  const supervisorPath = require.resolve('../scripts/shared/ensure-worker-supervisor');
   const source = [
     "'use strict';",
     `const childProcess = require(${JSON.stringify(childProcessPath)});`,
@@ -77,10 +76,6 @@ const FAST_CLI_PRELOAD = (() => {
     'lease._setLiveness(checker);',
     `const statusPane = require(${JSON.stringify(statusPanePath)});`,
     "statusPane.ensureStatusPane = () => ({ ok: false, stage: 'test', error: 'injected' });",
-    `const supervisor = require(${JSON.stringify(supervisorPath)});`,
-    'supervisor._setSpawn(() => ({ pid: 99990, on: () => {}, unref: () => {} }));',
-    'supervisor._setFindRunningInstance(() => null);',
-    'supervisor._setIsResidentLeaseLive(() => false);',
     'if (process.env.GHM_TEST_CAPTURE_AGENT_ARGV) {',
     `  const agentExec = require(${JSON.stringify(require.resolve('../scripts/shared/agent-exec'))});`,
     '  agentExec.checkAgentExists = () => true;',
