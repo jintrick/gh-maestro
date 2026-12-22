@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { killProcessTree } = require('../../scripts/shared/kill-tree');
-const { readReceipt } = require('../../scripts/shared/launch-receipt');
+const { readReceipt, cancelOrRead } = require('../../scripts/shared/launch-receipt');
 const { waitForLegacyDelivery, tryClaimDelivery } = require('../../scripts/shared/delivery-handover');
 const processLiveness = require('../../scripts/shared/process-liveness');
 const { cleanSpawnEnv } = require('../_spawn-env');
@@ -77,7 +77,12 @@ test('中継を挟んで起動したワーカーは、受信監視のプロセ�
       if (isAlive(monitor.pid)) killProcessTree(monitor.pid);
     } finally {
       try {
-        if (workerPid && isAlive(workerPid)) killProcessTree(workerPid);
+        // 起動待ちが失敗した場合も、切り離されたワーカーを起動記録から特定して止める。
+        // まだ起動していなければ cancelOrRead が取り消すので、遅れて起動することもない。
+        const receipt = cancelOrRead(receiptPath);
+        const pids = new Set([workerPid, receipt.pid]);
+        if (fs.existsSync(pidPath)) pids.add(Number(fs.readFileSync(pidPath, 'utf8')));
+        for (const pid of pids) if (pid && isAlive(pid)) killProcessTree(pid);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }

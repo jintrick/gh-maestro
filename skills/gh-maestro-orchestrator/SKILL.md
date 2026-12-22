@@ -256,7 +256,7 @@ ADR作成前に `node "{{SCRIPTS_PATH}}/create-adr.js" --next --slug <slug> --wo
 | RESIDENT_NOTIFICATION（source=worker-delivery、Review Manager停止・PR番号あり） | JSONのsourceとbodyを読み、PRのReview Manager停止通知としてmonitor-recovery.mdの確認手順へ進む。成果と停止理由を確認し、再起動は自動で行わない。 | 工程7-[2/6] |
 | RESIDENT_NOTIFICATION（source=worker-delivery、Review Managerの状態判定不能） | PR番号と判定不能の理由を保持し、manager.runningと関連記録を削除・修復せずmonitor-recovery.mdに従う。判定できない間は再開しない。 | 工程7-[2/6] |
 | RESIDENT_NOTIFICATION（source=msg-poll、workers.jsonが読めない・壊れている） | 本文のパスと壊れ方を人間へ示す。自動修復・削除をしない。直るまで受信も配送も止まっている。 | monitor-recovery.md |
-| RESIDENT_NOTIFICATION（source=worker-delivery、配送の停止・失敗） | 本文の対象ワーカー・ファイル・理由を読む。cursor.jsonの破損・保存失敗、起動したかどうかを判定できない起動記録はそのワーカーへの配送だけを止めているので、記録を削除・修復せず人間へ示す。詳細は `$WORKSPACE/.gh-maestro/worker-delivery.log`。 | monitor-recovery.md |
+| RESIDENT_NOTIFICATION（source=worker-delivery、配送の停止・失敗） | 本文の対象ワーカー・ファイル・理由を読む。cursor.jsonの破損・保存失敗、起動したかどうかを判定できない起動記録、起動したワーカーを workers.json に記録できない失敗はそのワーカーへの配送だけを止めているので、記録を削除・修復せず人間へ示す。詳細は `$WORKSPACE/.gh-maestro/worker-delivery.log`。 | monitor-recovery.md |
 | RESIDENT_NOTIFICATION（source=worker-delivery、配送を引き継げていない）、または `SESSION_RESTART_REQUIRED` 行 | 受信は続くが配送は旧版の常駐のまま、または止まっている。強制停止せず、対象ワークスペースのClaude Codeセッションの起動し直しを人間へ依頼する。 | monitor-recovery.md |
 | Review Manager異常終了のNEW_MESSAGE（fromがissue-<N>-review-manager-pr-<PR>） | `worker-status.js list --issue <N> --json` の該当PR行で `status` と `running` を確認し、`$WORKSPACE/.gh-maestro/records/pr/<PR>/workers/issue-<N>-review-manager-pr-<PR>/worker.log` の末尾と照合する。状態ファイルだけで稼働中と判断せず、失敗状態を通知抑止の根拠にしない。 | 工程7-[2/6] |
 | SLOW_TEST_STARTED / SLOW_TEST_ALREADY_RECORDED / SLOW_TEST_RESULT | PR/HEAD/layerを照合し、状態・件数・ログ識別子を記録する。unavailableや申告更新失敗を再試行・診断しない。軽量PRでは発生しない。 | 工程7-[1/6] |

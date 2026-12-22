@@ -580,17 +580,22 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   // 登録（workers.json）と開始の記録に同じ時刻を使う。別々に採ると数ミリ秒ずれ、
   // 停止の記録と対応付かなくなる（Issue #692）。
   const resumedAt = sinceTimestamp;
+  // 起動済みなので、記録できなくても再試行しない。inFlightDelivery と起動記録を残し、
+  // 次の巡回の settleInFlight が台帳を更新してから配送を確定する。
+  const unregistered = (error, cause) => (receiptPath
+    ? { success: false, method: 'launch-unrecorded', stopsDelivery: true, error: unrecordedReason(cause), receiptPath }
+    : { success: false, method: 'resume-failed', error, receiptPath });
   try {
     const updated = updateWorkerProcess(workspace, workerName, { ...launched, startedAt: resumedAt });
     if (!updated) {
       // updateWorkerProcess の false はエントリ不在のみ（破損は throw でここに来ない）。
-      return { success: false, method: 'resume-failed', error: `workers.json に worker "${workerName}" のエントリがありません`, receiptPath };
+      return unregistered(`workers.json に worker "${workerName}" のエントリがありません`, NO_WORKER_ENTRY);
     }
   } catch (e) {
     // レジストリ破損・読み取り不能（readWorkersRaw の throw）。「エントリ不在」とは区別して
     // 報告しないと、破損が「ワーカーが見つからない」に化けて診断を誤誘導する（Issue #275
-    // 項目1）。resume-failed としてバックオフに乗せる。
-    return { success: false, method: 'resume-failed', error: `workers.json の読み取り・解析に失敗しました: ${e.message}`, receiptPath };
+    // 項目1）。
+    return unregistered(`workers.json の読み取り・解析に失敗しました: ${e.message}`, e.code || e.message);
   }
 
   // 配送試行が生存確認まで成功した確定的な終着点 → 契約を消費する。
@@ -617,11 +622,18 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
 }
 
 function launchUndetermined(receiptPath, error) {
-  return { success: false, method: 'launch-undetermined', error, receiptPath };
+  return { success: false, method: 'launch-undetermined', stopsDelivery: true, error, receiptPath };
 }
 
-// 次の巡回の settleInFlight が同じ記録で同じ理由により失敗するので、理由の文は記録側のものを使う。
-function launchUndeterminedError(reason) {
+const NO_WORKER_ENTRY = 'エントリがありません';
+
+// 通知を1回に抑えるため、巡回ごとに変わる内容（一時ファイル名など）を含めない。
+function unrecordedReason(cause) {
+  return `起動したワーカーを workers.json に記録できません: ${cause}`;
+}
+
+// 次の巡回の settleInFlight が同じ理由で失敗するので、同じ文を使う。
+function deliveryStopError(reason) {
   return Object.assign(new Error(reason), { stopsDelivery: true });
 }
 
@@ -1184,9 +1196,15 @@ function createDeliveryEngine({
       const processRef = _parentLiveness.captureProcess(receipt.pid, {
         resourceKey: receipt.resourceKey, instanceId: receipt.instanceId,
       });
-      updateWorkerProcess(workspace, workerName, {
-        processRef, logPath: workerLogPath(workspace, workerName), startedAt: pending.startedAt,
-      });
+      let updated;
+      try {
+        updated = updateWorkerProcess(workspace, workerName, {
+          processRef, logPath: workerLogPath(workspace, workerName), startedAt: pending.startedAt,
+        });
+      } catch (error) {
+        throw new Error(unrecordedReason(error.code || error.message));
+      }
+      if (!updated) throw new Error(unrecordedReason(NO_WORKER_ENTRY));
       current = loadWorkers(workspace).get(workerName) || entry;
     }
     const events = readCycleEvents(workspace, issue, { onError: () => {} });
@@ -1445,7 +1463,7 @@ function createDeliveryEngine({
         recordWorkerLiveness(workerName, entry, issue, deliveryResult.workerState);
         if (deliveryResult.method === 'cursor-unwritable') continue;
         // inFlightDelivery を残す。次の巡回の settleInFlight が確定させる。
-        if (deliveryResult.method === 'launch-undetermined') throw launchUndeterminedError(deliveryResult.error);
+        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
         writeOut(`RETRYING:${workerName}:${commentId}:${pending.retries + 1}`);
 
         if (deliveryResult.success) {
@@ -1766,7 +1784,7 @@ function createDeliveryEngine({
           deferred = true;
           continue;
         }
-        if (deliveryResult.method === 'launch-undetermined') throw launchUndeterminedError(deliveryResult.error);
+        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
 
         cursor.seenIds.push(candidate.cid);
 

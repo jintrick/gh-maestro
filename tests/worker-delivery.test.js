@@ -4011,6 +4011,57 @@ describe('配送を見送る条件', () => {
     });
   });
 
+  test('起動後に台帳を更新できない間は再配送せず、更新できた巡回で配送を確定する', () => {
+    supervisor._setGhApiComments(mockGhApiComments([toBoth[1]]));
+    const notices = [];
+    supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+    let launches = 0;
+    let receiptPath = null;
+    setWorkerSpawn((cmd, shimArgs) => {
+      launches += 1;
+      receiptPath = shimArgs[shimArgs.length - 1];
+      createReceipt(receiptPath, {
+        state: 'launched', pid: RESUMED_PID, resourceKey: 'a'.repeat(64), instanceId: 'unrecorded',
+      });
+      return { pid: RESUMED_PID };
+    });
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers: { 'issue-5-fix': workers['issue-5-fix'] } });
+      const registry = path.join(dir, '.gh-maestro', 'workers.json');
+      const renameSync = fs.renameSync;
+      let renames = 0;
+      const r = runMain(['--workspace', dir]);
+      fs.renameSync = (from, to) => {
+        if (path.resolve(to) !== path.resolve(registry)) return renameSync(from, to);
+        renames += 1;
+        // 実際の失敗と同じく、毎回名前が変わる一時ファイルがメッセージに入る。
+        throw Object.assign(new Error(`EPERM: rename '${from}'`), { code: 'EPERM' });
+      };
+      try {
+        r.runOnce();
+        r.runOnce();
+        r.runOnce();
+      } finally {
+        fs.renameSync = renameSync;
+      }
+
+      assert.ok(renames >= 3, `renames=${renames}`);
+      assert.equal(launches, 1);
+      const stopped = supervisor.readCursor(dir, 'issue-5-fix');
+      assert.equal(stopped.inFlightDelivery.commentId, 101);
+      assert.deepEqual(stopped.deliveredIds, []);
+      assert.deepEqual(stopped.pendingDeliveries, {});
+      assert.equal(readReceipt(receiptPath).state, 'launched');
+      assert.equal(notices.filter((body) => body.includes('EPERM')).length, 1);
+
+      r.runOnce();
+
+      assert.equal(launches, 1);
+      assert.equal(readWorkersRaw(dir)['issue-5-fix'].pid, RESUMED_PID);
+      assert.deepEqual(supervisor.readCursor(dir, 'issue-5-fix').deliveredIds, [101]);
+    });
+  });
+
   test('記録の移行中は配送しない', () => {
     supervisor._setGhApiComments(mockGhApiComments(toBoth));
     withTempDir((dir) => {
