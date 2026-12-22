@@ -101,7 +101,6 @@ function cleanupLegacyWorkerField(workspace, field, options = {}) {
 
   const liveness = options.liveness || processLiveness;
   const killProcessTreeFn = options.killProcessTreeFn || killProcessTree;
-  const waitUntilDeadFn = options.waitUntilDeadFn || liveness.waitUntilDead;
   const atomicWriteFn = options.atomicWriteFn || atomicWriteJson;
   const getAlivePaneIdsFn = options.getAlivePaneIdsFn || getAlivePaneIds;
   const killPaneFn = options.killPaneFn || killPane;
@@ -132,7 +131,7 @@ function cleanupLegacyWorkerField(workspace, field, options = {}) {
       if (state === 'unknown') throw new Error(`レガシー notifier (pid ${pid}) の生死を判定できません`);
       if (state === 'alive') {
         killProcessTreeFn(pid);
-        if (waitUntilDeadFn(notifierRef, options.cleanupWaitOptions) !== 'dead') {
+        if (liveness.waitUntilDead(notifierRef, options.cleanupWaitOptions) !== 'dead') {
           throw new Error(`レガシー notifier (pid ${pid}) の停止を確認できませんでした`);
         }
         killedPids.push(pid);
@@ -240,7 +239,6 @@ function cleanupLegacyQueue(workspace, options = {}) {
 
   const existsFn = options.existsFn || fs.existsSync;
   const killedPids = [];
-  const waitUntilDeadFn = options.waitUntilDeadFn || processLiveness.waitUntilDead;
   if (existsFn(pollerPath)) {
     let poller;
     try {
@@ -263,6 +261,7 @@ function cleanupLegacyQueue(workspace, options = {}) {
     if (poller.pid !== undefined) {
       const pid = Number(poller.pid);
       const liveness = options.liveness || processLiveness;
+      const waitUntilDeadFn = liveness.waitUntilDead;
       const pollerRef = liveness.readRef({
         pid,
         resourceKey: poller.resourceKey,

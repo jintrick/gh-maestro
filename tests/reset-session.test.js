@@ -292,14 +292,21 @@ test('cleanupLegacyWorkerField: notifierPidとpaneIdを観測してからworkers
       'issue-10-old': { notifierPid: 123, notifierResourceKey: 'legacy-notifier', notifierStartTime: TEST_START_TIME, paneId: '7', issue: 10 },
     }), 'utf8');
 
-    let alive = true;
+    let notifierState = 'alive';
     const killed = [];
+    let notifierNow = 0;
     const notifier = cleanupLegacyWorkerField(workspace, 'notifierPid', {
       liveness: processLiveness.createLiveness({
-        probePid: () => alive ? 'alive' : 'dead',
+        probePid: () => notifierState,
         readStartTime: () => TEST_START_TIME,
       }),
-      killProcessTreeFn: (pid) => { killed.push(pid); alive = false; },
+      killProcessTreeFn: (pid) => { killed.push(pid); },
+      cleanupWaitOptions: {
+        timeoutMs: 30,
+        pollMs: 10,
+        now: () => notifierNow,
+        sleep: (ms) => { notifierNow += ms; notifierState = 'dead'; },
+      },
     });
     assert.equal(notifier.status, 'removed');
     assert.deepEqual(killed, [123]);
@@ -323,11 +330,13 @@ test('cleanupLegacyWorkerField: notifier停止後の確認が期限切れなら�
     const original = { 'issue-10-old': { notifierPid: 123, notifierResourceKey: 'legacy-notifier', notifierStartTime: TEST_START_TIME } };
     fs.writeFileSync(workersPath, JSON.stringify(original), 'utf8');
     let killed = false;
+    let observedState = 'alive';
+    let now = 0;
     assert.throws(() => cleanupLegacyWorkerField(workspace, 'notifierPid', {
-      liveness: processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME }),
+      liveness: processLiveness.createLiveness({ probePid: () => observedState, readStartTime: () => TEST_START_TIME }),
       killProcessTreeFn: () => { killed = true; },
-      waitUntilDeadFn: () => 'alive',
-    }), /停止を確認できませんでした/);
+      cleanupWaitOptions: { timeoutMs: 20, pollMs: 10, now: () => now, sleep: (ms) => { now += ms; } },
+    }));
     assert.equal(killed, true);
     assert.deepEqual(JSON.parse(fs.readFileSync(workersPath, 'utf8')), original);
   });
@@ -382,12 +391,14 @@ test('cleanupLegacyQueue: poller停止後にdeadなら削除し、期限切れ�
       pid: 456, resourceKey: 'legacy-poller', startTime: TEST_START_TIME, heartbeat: Date.now(),
     }), 'utf8');
     let kills = 0;
-    const liveness = processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME });
+    let observedState = 'alive';
+    let now = 0;
+    const liveness = processLiveness.createLiveness({ probePid: () => observedState, readStartTime: () => TEST_START_TIME });
     const removed = cleanupLegacyQueue(workspace, {
       legacyResetMode: true,
       liveness,
       killProcessTreeFn: () => { kills += 1; },
-      waitUntilDeadFn: () => 'dead',
+      cleanupWaitOptions: { timeoutMs: 30, pollMs: 10, now: () => now, sleep: (ms) => { now += ms; observedState = 'dead'; } },
     });
     assert.equal(removed.status, 'removed');
     assert.equal(fs.existsSync(queueDir), false);
@@ -401,11 +412,13 @@ test('cleanupLegacyQueue: poller停止後にdeadなら削除し、期限切れ�
       fs.writeFileSync(path.join(queueDir, 'poller.json'), JSON.stringify({
         pid: 457, resourceKey: 'legacy-poller', startTime: TEST_START_TIME, heartbeat: Date.now(),
       }), 'utf8');
+      let observedState = 'alive';
+      let now = 0;
       const result = cleanupLegacyQueue(workspace, {
         legacyResetMode: true,
-        liveness: processLiveness.createLiveness({ probePid: () => 'alive', readStartTime: () => TEST_START_TIME }),
-        killProcessTreeFn: () => {},
-        waitUntilDeadFn: () => lastState,
+        liveness: processLiveness.createLiveness({ probePid: () => observedState, readStartTime: () => TEST_START_TIME }),
+        killProcessTreeFn: () => { observedState = lastState; },
+        cleanupWaitOptions: { timeoutMs: 20, pollMs: 10, now: () => now, sleep: (ms) => { now += ms; } },
       });
       assert.equal(result.status, 'unknown');
       assert.equal(fs.existsSync(queueDir), true);

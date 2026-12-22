@@ -682,17 +682,19 @@ test('boundedCleanup: 停止後にdeadを確認してからworktreeと所有ロ�
   const worktreeDir = path.join(testDir, 'worktree');
   const lockFile = path.join(testDir, 'manager.running');
   fs.mkdirSync(worktreeDir);
-  const liveness = processLiveness.createLiveness({ probePid: () => 'alive' });
+  let observedState = 'alive';
+  const liveness = processLiveness.createLiveness({ probePid: () => observedState });
   const lockOwner = liveness.captureSelf();
   fs.writeFileSync(lockFile, JSON.stringify(liveness.writeRef({}, lockOwner)));
   let stopCalled = false;
   let cleanupCalledAfterConfirmation = false;
+  let now = 0;
   const result = await boundedCleanup({
     pid: 43210, processRef: liveness.captureProcess(43210), worktreeDir,
     workspace: testDir, pr: 12, lockFile, lockOwner, liveness,
     gracefulShutdownMs: 0, log: () => {},
     killProcessTreeFn: () => { stopCalled = true; },
-    waitUntilDeadFn: () => { assert.equal(stopCalled, true); return 'dead'; },
+    cleanupWaitOptions: { timeoutMs: 30, pollMs: 10, now: () => now, sleep: (ms) => { assert.equal(stopCalled, true); now += ms; observedState = 'dead'; } },
     teardownReviewWorktreeFn: () => { cleanupCalledAfterConfirmation = true; fs.rmSync(worktreeDir, { recursive: true }); },
   });
   assert.equal(result.processStopped, true);
@@ -707,14 +709,16 @@ for (const lastState of ['alive', 'unknown']) {
     const worktreeDir = path.join(testDir, 'worktree');
     const lockFile = path.join(testDir, 'manager.running');
     fs.mkdirSync(worktreeDir);
-    const liveness = processLiveness.createLiveness({ probePid: () => 'alive' });
+    let observedState = 'alive';
+    let now = 0;
+    const liveness = processLiveness.createLiveness({ probePid: () => observedState });
     const lockOwner = liveness.captureSelf();
     fs.writeFileSync(lockFile, JSON.stringify(liveness.writeRef({}, lockOwner)));
     const result = await boundedCleanup({
       pid: 43211, processRef: liveness.captureProcess(43211), worktreeDir,
       workspace: testDir, pr: 13, lockFile, lockOwner, liveness,
-      gracefulShutdownMs: 0, log: () => {}, killProcessTreeFn: () => {},
-      waitUntilDeadFn: () => lastState,
+      gracefulShutdownMs: 0, log: () => {}, killProcessTreeFn: () => { observedState = lastState; },
+      cleanupWaitOptions: { timeoutMs: 20, pollMs: 10, now: () => now, sleep: (ms) => { now += ms; } },
       teardownReviewWorktreeFn: () => fs.rmSync(worktreeDir, { recursive: true }),
     });
     assert.equal(result.processStopped, false);
