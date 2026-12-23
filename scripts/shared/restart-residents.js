@@ -6,7 +6,7 @@
 // 同じ検証済み registry 情報から現行スクリプトを立ち上げるために使う。PID registry
 // の生存確認だけでkill対象を決めず、停止直前にもOS資源参照の同一性を確認する。
 //
-// stdout が呼び出し元の Monitor へ届く契約を持つため、旧形式の通常Monitor常駐はdetached
+// 旧形式の通常Monitor常駐は stdout が呼び出し元へ届く契約を持つため、detached
 // 起動せず、停止後にMonitorから同じ引数で張り直すコマンドを返す。現行plugin monitorは
 // pluginのセッションライフサイクルが正本なので通常のinstall/resetでは保持する。
 // 旧版の独立常駐 worker-supervisor.js（改名前は inbox-supervisor.js）は、配送を担う唯一の

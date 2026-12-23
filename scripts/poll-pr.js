@@ -31,6 +31,7 @@ const { resolveTestConfig } = require('./shared/resolve-config');
 const { postCycleSnapshot } = require('./shared/cycle-snapshot');
 const { ARTIFACTS, recordPath } = require('./shared/record-paths');
 const processLiveness = require('./shared/process-liveness');
+const GH_TIMEOUT_MS = 30000;
 
 /**
  * Review Manager を起動してよい PR 番号を返す（無ければ空文字列）。下書き（isDraft）は除外する。
@@ -44,7 +45,7 @@ const processLiveness = require('./shared/process-liveness');
 function findReviewablePr({ repo, issue }, spawnSyncFn = spawnSync) {
   const listOpenPrs = (extraArgs) => {
     const r = spawnSyncFn('gh', ['pr', 'list', '--repo', repo, '--state', 'open', ...extraArgs,
-      '--json', 'number,body,isDraft'], { encoding: 'utf8' });
+      '--json', 'number,body,isDraft'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
     if (!r || r.error || r.status !== 0) return [];
     try {
       const parsed = JSON.parse(String(r.stdout || '[]'));
@@ -189,18 +190,12 @@ function orphanedSlowRunReason(entry, deps = {}) {
 }
 
 /**
- * 親 poll-pr が停止した後に残った slow state の running レコードを回収する。
- * slow worker は poll-pr の子プロセスとして生存期間を共有するため、endpointがdead、
- * またはendpointを持たない旧形式（持ち主のいない記録）の running は再実行せず unavailable
- * へ確定する。endpointがunknownの場合は停止せず報告し、別プロセスをkillしない。
+ * running のslow実行を列挙する。破損や読み取り失敗は呼び出し元に伝える。
  */
-function recoverOrphanedSlowRuns(workspace, deps = {}) {
+function listRunningSlowRuns(workspace, deps = {}) {
   const slowDir = path.join(workspace, '.gh-maestro');
   const readdirFn = deps.readdirFn || fs.readdirSync;
   const readStateFn = deps.readSlowStateFn || readSlowState;
-  const updateRunFn = deps.updateSlowRunFn || updateSlowRun;
-  const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
-  const nowFn = deps.nowFn || (() => new Date().toISOString());
   let files;
   try {
     files = readdirFn(slowDir);
@@ -209,78 +204,85 @@ function recoverOrphanedSlowRuns(workspace, deps = {}) {
     throw new Error(`slow state ディレクトリを読み取れません: ${slowDir}: ${error.message}`, { cause: error });
   }
 
-  const recovered = [];
+  const runs = [];
   for (const file of files.filter((name) => /^poll-slow-test-[1-9][0-9]*\.json$/.test(name))) {
-    const match = file.match(/^poll-slow-test-([1-9][0-9]*)\.json$/);
-    const pr = match[1];
+    const pr = file.match(/^poll-slow-test-([1-9][0-9]*)\.json$/)[1];
     const statePath = path.join(slowDir, file);
     let state;
-    try {
-      state = readStateFn(statePath);
-    } catch (error) {
+    try { state = readStateFn(statePath); } catch (error) {
       throw new Error(`slow state を読み取れません: ${statePath}: ${error.message}`, { cause: error });
     }
     for (const [runKey, entry] of Object.entries(state.runs)) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         throw new Error(`slow state run の形式が不正です: ${statePath}#${runKey}`);
       }
-      if (entry.status !== 'running') continue;
-      const reason = orphanedSlowRunReason(entry, deps);
-      if (!reason) continue;
-
-      const headSha = entry.testedHead || (runKey === SLOW_UNKNOWN_HEAD_KEY ? null : runKey);
-      const logPath = entry.logPath || slowLogPath(workspace, pr, headSha);
-      let target = null;
-      if (typeof entry.worktree === 'string' && entry.worktree !== '') {
-        try {
-          if (fs.statSync(entry.worktree).isDirectory()) target = { worktree: entry.worktree };
-        } catch {}
-      }
-      let logError;
-      try { appendSlowFailureLog(logPath, reason); } catch (error) { logError = error.message; }
-      const result = {
-        status: 'unavailable',
-        ...(headSha ? { testedHead: headSha } : {}),
-        command: publicTestCommand('slow', 'partial'),
-        reason: publicTestReason(reason),
-        executionLogPath: logPath,
-        artifactPath: writeUnavailableLayer(target, headSha, logPath, reason, deps) || statePath,
-        statePath,
-        error: reason,
-        ...(logError ? { logError } : {}),
-      };
-      const completedAt = nowFn();
-      updateRunFn(statePath, runKey, {
-        status: 'unavailable',
-        completedAt,
-        logPath,
-        result,
-        ...(logError ? { logError } : {}),
-      });
-      let declaration = { status: 'not-attempted' };
-      if (deps.declare !== false && target && headSha && typeof state.repo === 'string' && state.repo !== ''
-        && (typeof state.issue === 'string' || typeof state.issue === 'number')) {
-        declaration = declareSlowResult({
-          pr,
-          repo: state.repo,
-          workspace,
-          target,
-          headSha,
-          statePath,
-          runKey,
-        }, deps);
-        const declaredResult = {
-          ...result,
-          declaration: declaration.status,
-          ...(declaration.error ? { declarationError: declaration.error } : {}),
-        };
-        updateRunFn(statePath, runKey, { result: declaredResult });
-        Object.assign(result, declaredResult);
-      }
-      const event = { pr: String(pr), layer: 'slow', ...result };
-      writeStdoutFn(`SLOW_TEST_RESULT:${JSON.stringify(event)}\n`);
-      recovered.push(event);
+      if (entry.status === 'running') runs.push({ pr, statePath, state, runKey, entry });
     }
+  }
+  return runs;
+}
+
+function recoverOrphanedSlowRuns(workspace, deps = {}) {
+  const updateRunFn = deps.updateSlowRunFn || updateSlowRun;
+  const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
+  const nowFn = deps.nowFn || (() => new Date().toISOString());
+  const recovered = [];
+  for (const { pr, statePath, state, runKey, entry } of listRunningSlowRuns(workspace, deps)) {
+    const reason = orphanedSlowRunReason(entry, deps);
+    if (!reason) continue;
+
+    const headSha = entry.testedHead || (runKey === SLOW_UNKNOWN_HEAD_KEY ? null : runKey);
+    const logPath = entry.logPath || slowLogPath(workspace, pr, headSha);
+    let target = null;
+    if (typeof entry.worktree === 'string' && entry.worktree !== '') {
+      try {
+        if (fs.statSync(entry.worktree).isDirectory()) target = { worktree: entry.worktree };
+      } catch {}
+    }
+    let logError;
+    try { appendSlowFailureLog(logPath, reason); } catch (error) { logError = error.message; }
+    const result = {
+      status: 'unavailable',
+      ...(headSha ? { testedHead: headSha } : {}),
+      command: publicTestCommand('slow', 'partial'),
+      reason: publicTestReason(reason),
+      executionLogPath: logPath,
+      artifactPath: writeUnavailableLayer(target, headSha, logPath, reason, deps) || statePath,
+      statePath,
+      error: reason,
+      ...(logError ? { logError } : {}),
+    };
+    const completedAt = nowFn();
+    updateRunFn(statePath, runKey, {
+      status: 'unavailable',
+      completedAt,
+      logPath,
+      result,
+      ...(logError ? { logError } : {}),
+    });
+    let declaration = { status: 'not-attempted' };
+    if (target && headSha && typeof state.repo === 'string' && state.repo !== ''
+      && (typeof state.issue === 'string' || typeof state.issue === 'number')) {
+      declaration = declareSlowResult({
+        pr,
+        repo: state.repo,
+        workspace,
+        target,
+        headSha,
+        statePath,
+        runKey,
+      }, deps);
+      const declaredResult = {
+        ...result,
+        declaration: declaration.status,
+        ...(declaration.error ? { declarationError: declaration.error } : {}),
+      };
+      updateRunFn(statePath, runKey, { result: declaredResult });
+      Object.assign(result, declaredResult);
+    }
+    const event = { pr: String(pr), layer: 'slow', ...result };
+    writeStdoutFn(`SLOW_TEST_RESULT:${JSON.stringify(event)}\n`);
+    recovered.push(event);
   }
   return recovered;
 }
@@ -447,7 +449,7 @@ function finishSlowFailure({ pr, repo, workspace, target, headSha, statePath, ru
     }
   }
   emitSlowResult(pr, result, deps);
-  if (!deps.signal?.aborted) declareSlowResult({ pr, repo, workspace, target, headSha, statePath, runKey }, deps);
+  declareSlowResult({ pr, repo, workspace, target, headSha, statePath, runKey }, deps);
   return result;
 }
 
@@ -825,7 +827,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
  */
 function getPrBaseBranch(pr, repo) {
   const r = spawnSync('gh', ['pr', 'view', pr, '--repo', repo,
-    '--json', 'baseRefName', '-q', '.baseRefName'], { encoding: 'utf8' });
+    '--json', 'baseRefName', '-q', '.baseRefName'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
   if (r.status !== 0) {
     console.error('poll-pr: PR #' + pr + ' のベースブランチ取得に失敗しました（gh pr view）: ' + (r.stderr || '').toString().trim());
     return '';
@@ -841,7 +843,7 @@ function getPrBaseBranch(pr, repo) {
  */
 function getPrState(pr, repo) {
   const r = spawnSync('gh', ['pr', 'view', pr, '--repo', repo,
-    '--json', 'state', '-q', '.state'], { encoding: 'utf8' });
+    '--json', 'state', '-q', '.state'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
   if (r.status !== 0) {
     console.error('poll-pr: PR #' + pr + ' の状態取得に失敗しました（gh pr view）: ' + (r.stderr || '').toString().trim());
     return '';
@@ -1272,7 +1274,7 @@ module.exports = {
   recordMergeAndSnapshot,
   parsePrPushLine,
   slowStatePath,
-  readSlowState,
+  listRunningSlowRuns,
   isSlowLayerDeclared,
   reserveSlowRun,
   resolveSlowWorktree,

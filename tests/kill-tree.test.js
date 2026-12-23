@@ -4,11 +4,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { killProcessTree } = require('../scripts/shared/kill-tree');
 
-test('同じグループの監視子孫だけを止め、兄弟と別グループの Review Manager に送信しない', () => {
+test('rootと同じグループの子孫を止め、兄弟と別グループの Review Manager に送信しない', () => {
   const killed = [];
   const result = killProcessTree(100, {
     platform: 'linux',
-    descendantsOnly: true,
+    sameGroupTreeOnly: true,
     spawnSyncFn: () => ({ status: 0, stdout: '100 50 50\n101 100 50\n102 101 50\n103 50 50\n104 100 104\n' }),
     killFn: (pid) => killed.push(pid),
     hasNotExitedFn: () => false,
@@ -21,7 +21,7 @@ test('同じグループの監視子孫だけを止め、兄弟と別グルー�
 test('子孫の停止を確認できなければ失敗する', () => {
   assert.throws(() => killProcessTree(100, {
     platform: 'linux',
-    descendantsOnly: true,
+    sameGroupTreeOnly: true,
     spawnSyncFn: () => ({ status: 0, stdout: '100 50 50\n101 100 50\n' }),
     killFn: () => {},
     hasNotExitedFn: (pid) => pid === 101,

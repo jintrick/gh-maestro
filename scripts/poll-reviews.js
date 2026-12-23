@@ -200,11 +200,11 @@ async function runPollReviews(params, deps = {}) {
   const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
   const writeStderrFn = deps.writeStderrFn || ((text) => process.stderr.write(text));
   const sleepFn = deps.sleepFn || ((ms) => new Promise(r => setTimeout(r, ms)));
-  const checkParentFn = deps.checkParentFn || (() => true);
+  const signal = deps.signal;
   const cleanupFn = deps.cleanupFn || (() => {});
 
   const ghCapture = deps.ghCaptureFn || ((args) => {
-    const r = spawnSync('gh', args, { encoding: 'utf8' });
+    const r = (deps.spawnSyncFn || spawnSync)('gh', args, { encoding: 'utf8', timeout: 30000 });
     if (r.status !== 0) {
       writeStderrFn(`poll-reviews: gh ${args.join(' ')} 失敗 (status ${r.status}): ${(r.stderr || '').toString().trim()}\n`);
       return null;
@@ -253,11 +253,7 @@ async function runPollReviews(params, deps = {}) {
     cycle++;
 
     // dead-man's switch: 親セッション生存確認
-    if (!checkParentFn()) {
-      writeStderrFn('poll-reviews: parent stdin reached EOF — exiting\n');
-      cleanupFn();
-      return { exitCode: 0, reason: 'parent_dead' };
-    }
+    if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
 
     const prJson = ghCapture(['pr', 'view', String(pr), '--repo', repo,
       '--json', 'state,headRefOid,author', '-q', '[.state, .headRefOid, (.author.login // "")] | join("|")']);

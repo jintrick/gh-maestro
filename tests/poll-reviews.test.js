@@ -512,9 +512,25 @@ test('pollReviewsStateFiles: 状態ファイルのパス定義を一元的に払
 });
 
 // 退行経路6（PR #655〜）: 親の監視は PID 監視から stdin EOF 監視へ変わった。
-// 親が居ない（checkParentFn が false）と、GitHub を1回も照会せず parent_dead で終了すること。
-// 親の生存確認を loop の後ろへ移す、または無視すると、この検査が落ちる。
-test('runPollReviews: 親の stdin が EOF（親が居ない）なら GitHub を照会せず parent_dead で終了する', async () => {
+test('runPollReviews: ghタイムアウトを接続失敗として通知する', async () => {
+  const tmpDir = tempDirScope.mkdtemp('poll-reviews-timeout-');
+  const output = [];
+  const calls = [];
+  await runPollReviews({ pr: 100, workspace: tmpDir, maxCycles: 1 }, {
+    repo: 'owner/repo',
+    spawnSyncFn: (_cmd, _args, options) => {
+      calls.push(options);
+      return { status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) };
+    },
+    writeStdoutFn: (line) => output.push(line),
+    writeStderrFn: () => {},
+    sleepFn: async () => {},
+  });
+  assert.ok(calls.every((options) => Number.isFinite(options.timeout) && options.timeout > 0));
+  assert.ok(output.some((line) => line.startsWith('POLL_ERROR:')));
+});
+
+test('runPollReviews: 中断済みならGitHubを照会せず終了する', async () => {
   const tmpDir = tempDirScope.mkdtemp('poll-reviews-parent-eof-');
   const ghCalls = [];
   const stderrLines = [];
@@ -528,17 +544,17 @@ test('runPollReviews: 親の stdin が EOF（親が居ない）なら GitHub を
   }, {
     ghCaptureFn: (args) => { ghCalls.push(args); return ''; },
     repo: 'owner/repo',
-    checkParentFn: () => false,
+    signal: AbortSignal.abort(),
     writeStdoutFn: (text) => stdoutLines.push(text),
     writeStderrFn: (text) => stderrLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
 
   assert.equal(res.exitCode, 0);
-  assert.equal(res.reason, 'parent_dead');
-  assert.equal(ghCalls.length, 0, '親が居ない間は GitHub を照会しない');
-  assert.equal(stdoutLines.length, 0, '親が居ない間は中継イベントを出さない');
-  assert.ok(stderrLines.join('').includes('parent stdin reached EOF'), '終了理由を標準エラーへ出す');
+  assert.equal(res.reason, 'stopped');
+  assert.equal(ghCalls.length, 0);
+  assert.equal(stdoutLines.length, 0);
+  assert.equal(stderrLines.length, 0);
 });
 
 

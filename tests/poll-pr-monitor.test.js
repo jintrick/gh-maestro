@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 const { runPrMonitor, spawnTarget, stopTarget } = require('../scripts/poll-pr-monitor');
 const { validateReviewCursors } = require('../scripts/poll-reviews');
@@ -117,6 +118,38 @@ test('軽量監視でPR検出からコメントとマージが届く', async (t)
   assert.ok(lines.includes('PR_MERGED:42\n'));
 });
 
+test('既定のレビュー監視でpushを検出するとslowとCIが新HEADを扱う', async (t) => {
+  const dir = workspace(t);
+  const initial = 'a'.repeat(40);
+  const pushed = 'b'.repeat(40);
+  const slowHeads = [];
+  const output = [];
+  let cycle = 0;
+  const active = spawnTarget({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => output.push(line),
+    runPollPrDeps: {
+      findPrFn: () => '42', getPrHeadFn: () => initial,
+      isSlowLayerDeclaredFn: () => true,
+      runSlowTestFn: async ({ headSha }) => { slowHeads.push(headSha); },
+      queryPrChecksFn: () => ({ ok: true, headSha: cycle ? pushed : initial, checks: [] }),
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {},
+    },
+    reviewDeps: {
+      ghCaptureFn: (args) => {
+        if (args.includes('state,headRefOid,author')) return `${cycle > 1 ? 'MERGED' : 'OPEN'}|${cycle ? pushed : initial}|author`;
+        if (args.includes('comments')) return JSON.stringify({ comments: [] });
+        return '';
+      },
+      sleepFn: async () => { cycle++; await new Promise((resolve) => setImmediate(resolve)); },
+    },
+  });
+  await active.promise;
+  assert.deepEqual(slowHeads, [initial, pushed]);
+  assert.ok(output.includes(`PR_PUSH:${pushed}\n`));
+  assert.ok(output.some((line) => line.startsWith('CI_CHECKS_EMPTY:') && line.includes(pushed)));
+});
+
 test('監視中の例外で対象を一度だけ停止し、次の対象を監視する', async (t) => {
   const dir = workspace(t);
   let iteration = 0;
@@ -184,10 +217,12 @@ test('対象切替後は新しい対象だけの通知が届く', async (t) => {
   let iteration = 0;
   let currentPr = '';
   let newCycles = 0;
+  let switched = false;
   const output = [];
   await runPrMonitor({ workspace: dir }, {
     maxIterations: 6,
     readTargetFn: () => {
+      if (iteration >= 2) switched = true;
       return { generation: iteration < 2 ? 'old' : 'new', issue: iteration < 2 ? '1' : '2', noReviewManager: true, noReviewEvents: true };
     },
     sleepFn: async () => { iteration++; await new Promise((resolve) => setImmediate(resolve)); },
@@ -205,7 +240,10 @@ test('対象切替後は新しい対象だけの通知が届く', async (t) => {
       ghCaptureFn: (args) => {
         currentPr = args[2];
         if (args.includes('state,headRefOid,author')) return `${currentPr === '42' && newCycles ? 'MERGED' : 'OPEN'}|${'a'.repeat(40)}|author`;
-        if (args.includes('comments')) return JSON.stringify({ comments: [{ id: `comment-${currentPr}`, author: { login: 'alice' }, body: `message-${currentPr}` }] });
+        if (args.includes('comments')) {
+          const late = currentPr === '41' && switched;
+          return JSON.stringify({ comments: [{ id: late ? 'old-late' : `comment-${currentPr}`, author: { login: 'alice' }, body: late ? 'old-late' : `message-${currentPr}` }] });
+        }
         throw new Error('unexpected request');
       },
       sleepFn: () => {
@@ -216,9 +254,14 @@ test('対象切替後は新しい対象だけの通知が届く', async (t) => {
     },
   });
   const newTarget = output.indexOf('PR_DETECTED:42\n');
+  assert.ok(!output.some((line) => line.includes('old-late')));
   assert.ok(newTarget > 0);
   assert.ok(output.slice(newTarget).includes('PR_COMMENT:alice:message-42\n'));
-  assert.ok(!output.slice(newTarget).some((line) => line.includes('message-41')));
+  const stateDir = path.join(dir, '.gh-maestro');
+  assert.ok(fs.readFileSync(path.join(stateDir, 'poll-state-41'), 'utf8').includes('comment-41'));
+  assert.equal(fs.readFileSync(path.join(stateDir, 'poll-sha-41'), 'utf8'), 'a'.repeat(40));
+  assert.ok(fs.readFileSync(path.join(stateDir, 'poll-test-status-41'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(stateDir, 'poll-state-42')), false);
 });
 
 test('停止後に完了したslowから旧対象の通知を出さない', async (t) => {
@@ -253,25 +296,152 @@ test('停止後に完了したslowから旧対象の通知を出さない', asyn
   assert.ok(!output.includes('SLOW_TEST_RESULT:old\n'));
 });
 
-test('対象終了で生存を確認したslow子を停止する', async (t) => {
+async function targetWithSlowChild(dir, checker) {
+  const child = new EventEmitter();
+  child.pid = 12345;
+  child.exitCode = null;
+  child.signalCode = null;
+  const ref = checker.captureProcess(child.pid, { workspace: dir, kind: 'slow-test', name: '41:head' });
+  let finishSlow;
+  let finishReview;
+  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: () => {},
+    runPollPrDeps: {
+      findPrFn: () => '41', getPrHeadFn: () => 'a'.repeat(40),
+      isSlowLayerDeclaredFn: () => true,
+      queryPrChecksFn: () => ({ ok: true, headSha: 'a'.repeat(40), checks: [] }),
+      runSlowTestFn: async (_params, deps) => {
+        deps.onSlowChild(child, ref);
+        await new Promise((resolve) => { finishSlow = resolve; });
+      },
+    },
+    spawnPollReviewsFn: () => new Promise((resolve) => { finishReview = resolve; }),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  return { active, child, finishSlow, finishReview };
+}
+
+test('登録されたslow子を対象終了で停止する', async (t) => {
   const dir = workspace(t);
   const checker = createTestLiveness({ probePid: () => 'alive' });
-  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'slow-test', name: '41:head' });
+  const fixture = await targetWithSlowChild(dir, checker);
   const killed = [];
-  const active = { controller: new AbortController(), children: new Map([[12345, { ref }]]), promise: Promise.resolve() };
-  await stopTarget(active, { liveness: checker, killProcessTreeFn: (pid) => killed.push(pid) });
-  assert.equal(active.controller.signal.aborted, true);
-  assert.deepEqual(killed, [12345]);
+  fixture.finishReview(0);
+  await stopTarget(fixture.active, { liveness: checker, killProcessTreeFn: (pid) => {
+    killed.push(pid);
+    fixture.child.exitCode = 0;
+    fixture.child.emit('close', 0);
+    fixture.finishSlow();
+  } });
+  assert.deepEqual(killed, [fixture.child.pid]);
 });
 
-test('slow子の同一性を確認できないとき停止を報告し、PIDへ送信しない', async (t) => {
+test('登録されたslow子の同一性が不明ならPIDへ送信しない', async (t) => {
   const dir = workspace(t);
   const checker = createTestLiveness({ probePid: () => 'unknown' });
-  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'slow-test', name: '41:head' });
+  const fixture = await targetWithSlowChild(dir, checker);
   const killed = [];
-  const active = { controller: new AbortController(), children: new Map([[12345, { ref }]]), promise: Promise.resolve() };
-  await assert.rejects(stopTarget(active, { liveness: checker, killProcessTreeFn: (pid) => killed.push(pid) }), /12345/);
+  const stopping = stopTarget(fixture.active, { liveness: checker, killProcessTreeFn: (pid) => killed.push(pid) });
+  fixture.finishSlow();
+  fixture.finishReview(0);
+  await assert.rejects(stopping, /12345/);
+  await fixture.active.promise;
   assert.deepEqual(killed, []);
+});
+
+test('終了済みslow子のexitイベントを待って正常に停止する', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'dead' });
+  checker.waitUntilAlive = () => 'dead';
+  const fixture = await targetWithSlowChild(dir, checker);
+  const killed = [];
+  fixture.finishReview(0);
+  setImmediate(() => {
+    fixture.child.exitCode = 0;
+    fixture.child.emit('exit', 0);
+    fixture.child.emit('close', 0);
+    fixture.finishSlow();
+  });
+  await stopTarget(fixture.active, { liveness: checker, childExitWaitMs: 200, killProcessTreeFn: (pid) => killed.push(pid) });
+  assert.deepEqual(killed, []);
+});
+
+test('対象削除後に実際の回収でslow結果を確定して申告する', async (t) => {
+  const dir = workspace(t);
+  const head = 'a'.repeat(40);
+  const stateFile = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
+  const checker = createTestLiveness({ probePid: () => 'dead' });
+  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'slow-test', name: '41:head' });
+  let iteration = 0;
+  let declarations = 0;
+  const lines = [];
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 3,
+    readTargetFn: () => iteration === 0 ? { generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: true } : null,
+    sleepFn: async () => {
+      if (iteration++ === 0) fs.writeFileSync(stateFile, JSON.stringify({ repo: 'example/repo', issue: '1', runs: { [head]: { status: 'running', testedHead: head, worktree: dir, ...checker.writeRef({}, ref) } } }));
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => lines.push(line),
+    recoveryDeps: { liveness: checker, getPrHeadFn: () => head, declareTestResultFn: () => { declarations++; return { ok: true }; } },
+    runPollPrDeps: { findPrFn: () => '', isSlowLayerDeclaredFn: () => false },
+  });
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.runs[head].status, 'unavailable');
+  assert.equal(state.runs[head].declaration, 'updated');
+  assert.equal(declarations, 1);
+  assert.ok(!lines.some((line) => line.startsWith('SLOW_TEST_RESULT:')));
+});
+
+test('回収中の破損は通知し、記録を残して次の対象を監視する', async (t) => {
+  const dir = workspace(t);
+  const stateFile = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
+  let iteration = 0;
+  const lines = [];
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 5,
+    readTargetFn: () => iteration === 0 ? { generation: 'one', issue: '1', noReviewManager: true, noReviewEvents: true }
+      : iteration < 3 ? null : { generation: 'two', issue: '2', noReviewManager: true, noReviewEvents: true },
+    sleepFn: async () => {
+      if (iteration++ === 0) fs.writeFileSync(stateFile, '{broken');
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => lines.push(line),
+    writeStderrFn: () => {},
+    runPollPrDeps: { findPrFn: () => iteration < 3 ? '' : '42', getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false },
+    spawnPollReviewsFn: async () => 0,
+  });
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
+  assert.ok(lines.includes('PR_DETECTED:42\n'));
+  assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) => event.detail?.body?.includes(stateFile)));
+});
+
+test('監視開始時と停止後の両方で回収が失敗しても停止を通知する', async (t) => {
+  const dir = workspace(t);
+  const stateFile = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
+  fs.writeFileSync(stateFile, '{broken');
+  let iteration = 0;
+  const lines = [];
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 5,
+    readTargetFn: () => iteration < 3
+      ? { generation: 'one', issue: '1', noReviewManager: true, noReviewEvents: false }
+      : { generation: 'two', issue: '2', noReviewManager: true, noReviewEvents: true },
+    sleepFn: async () => { iteration++; await new Promise((resolve) => setImmediate(resolve)); },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => lines.push(line),
+    writeStderrFn: () => {},
+    runPollPrDeps: { findPrFn: () => '42', getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false },
+    spawnPollReviewsFn: async () => 0,
+  });
+  const bodies = listUnprocessedResidentAuditEvents(dir).map(({ event }) => event.detail?.body || '');
+  assert.ok(bodies.some((body) => body.includes('PR監視が停止') && body.includes(stateFile)));
+  assert.ok(bodies.some((body) => body.includes('回収に失敗') && body.includes(stateFile)));
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
+  assert.ok(lines.includes('PR_DETECTED:42\n'));
 });
 
 test('poll-pr-monitor の引数エラーは CLI 境界で拒否される', () => {

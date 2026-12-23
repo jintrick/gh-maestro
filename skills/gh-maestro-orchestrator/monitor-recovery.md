@@ -27,6 +27,8 @@ node "{{SCRIPTS_PATH}}/activate-pr-monitor.js" \
 
 Review Managerを起動しない軽量経路では、上のコマンドへ `--no-review-manager --no-review-events` を追加する。`poll-pr-monitor.js` がruntimeの `pr-monitor-target.json` を読み、世代ごとに同じプロセス内で1回だけ監視する。targetの切替・削除では旧世代のslow子プロセスを停止し、同じ世代を自動再試行しない。
 
+中断したslow実行は結果を回収してテスト申告へ反映し、旧対象のstdout通知は抑止する。既読・HEAD・テスト状態の記録は中断時に保持し、PRのマージまたはクローズ時に消去する。回収に失敗した場合は `RESIDENT_NOTIFICATION` の内容と対象記録を確認する。監視中のGitHub照会には期限があり、取得失敗は各監視の失敗通知または既存の失敗処理で扱う。
+
 途中停止した Review Manager を続行する場合は `node "{{SCRIPTS_PATH}}/start-review-manager.js" --resume <PR> <REPO> "$WORKSPACE" <ISSUE>` を明示する。同じHEADの計画と成功済みジョブを再利用し、記録なし・HEAD変更時は新規開始する。`--resume` なしでは常に新規開始し、古い記録は保持する。前回のジョブ実行器が生存中または同一性を確認できない場合は再開を拒否し、停止しない。記録の破損や読み取り失敗は削除・修復せず停止する。復旧判断を人間に求める場合は、対象ファイルと失敗理由を示して必要な操作を尋ねる。
 
 ### Review Manager停止通知

@@ -65,7 +65,7 @@ function defaultListMetricsIssues({ repo, workspace }) {
     'issue', 'list', '--repo', repo,
     '--label', METRICS_LABEL, '--state', 'open',
     '--json', 'number', '-q', '.[0].number',
-  ], { cwd: workspace, encoding: 'utf8' });
+  ], { cwd: workspace, encoding: 'utf8', timeout: 30000 });
 }
 
 function defaultCreateMetricsIssue({ repo, workspace }) {
@@ -75,7 +75,7 @@ function defaultCreateMetricsIssue({ repo, workspace }) {
     '--title', 'gh-maestro cycle metrics',
     '--body', 'gh-maestro がマージ済み開発サイクルの計測スナップショットを保存するIssueです。',
     '--label', METRICS_LABEL,
-  ], { cwd: workspace, encoding: 'utf8' });
+  ], { cwd: workspace, encoding: 'utf8', timeout: 30000 });
 }
 
 function defaultPostComment({ issue, repo, workspace, body }) {

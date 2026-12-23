@@ -4,10 +4,9 @@
 // plugin monitor が監視対象を読み、PRとレビューを同じプロセスで監視する。
 // 同じ generation を再試行せず、対象切替時はその世代の作業を停止する。
 
-const path = require('path');
 const fs = require('fs');
 const { resolveRepo } = require('./shared/repo');
-const { runPollPr, readSlowState } = require('./poll-pr');
+const { runPollPr, listRunningSlowRuns } = require('./poll-pr');
 const { runPollReviews, pollReviewsStateFiles, validateReviewCursors } = require('./poll-reviews');
 const { recordResidentNotification } = require('./shared/resident-audit');
 const { killProcessTree } = require('./shared/kill-tree');
@@ -34,26 +33,13 @@ function stopLegacyPrMonitors(workspace, checker = processLiveness) {
       const ref = checker.readRef(entry);
       const state = checker.observe(ref);
       if (state === 'unknown') throw new Error(`旧監視 PID ${entry.pid} の同一性を確認できません`);
-      if (state === 'alive') killProcessTree(entry.pid, { descendantsOnly: true });
+      if (state === 'alive') killProcessTree(entry.pid, { sameGroupTreeOnly: true });
     }
   }
-  const dir = path.join(workspace, '.gh-maestro');
-  let files;
-  try { files = fs.readdirSync(dir); } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  for (const file of files) {
-    const match = /^poll-slow-test-([1-9][0-9]*)\.json$/.exec(file);
-    if (!match) continue;
-    const state = readSlowState(path.join(dir, file));
-    for (const [head, run] of Object.entries(state.runs)) {
-      if (!run || typeof run !== 'object' || Array.isArray(run)) throw new Error(`slow state が不正です: ${file}#${head}`);
-      if (run.status !== 'running') continue;
-      const status = checker.observe(checker.readRef(run));
-      if (status === 'unknown') throw new Error(`slow worker の生死を確認できません: PR ${match[1]} HEAD ${head}`);
-      if (status === 'alive') throw new Error(`旧 slow worker が稼働中です: PR ${match[1]} HEAD ${head}`);
-    }
+  for (const { pr, runKey, entry } of listRunningSlowRuns(workspace)) {
+    const status = checker.observe(checker.readRef(entry));
+    if (status === 'unknown') throw new Error(`slow worker の生死を確認できません: PR ${pr} HEAD ${runKey}`);
+    if (status === 'alive') throw new Error(`旧 slow worker が稼働中です: PR ${pr} HEAD ${runKey}`);
   }
 }
 
@@ -121,7 +107,7 @@ function spawnTarget(target, workspace, deps = {}) {
           }, {
             repo: resolved.repo,
             sleepFn: sleep,
-            checkParentFn: () => !controller.signal.aborted,
+            signal: controller.signal,
             writeStdoutFn: (line) => {
               emit(line);
               if (!controller.signal.aborted && onLine) onLine(String(line).trimEnd());
@@ -129,8 +115,10 @@ function spawnTarget(target, workspace, deps = {}) {
             writeStderrFn: writeErr,
             ...deps.reviewDeps,
           });
-        for (const file of stateFiles.files) {
-          try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        if (result.terminalEvent) {
+          for (const file of stateFiles.files) {
+            try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
         }
         return result.exitCode;
       }),
@@ -157,6 +145,19 @@ async function stopTarget(active, deps = {}) {
     if (observed === 'dead' && child && child.exitCode === null && child.signalCode === null) {
       observed = checker.waitUntilAlive(ref);
       if (observed === 'dead' && child.exitCode === null && child.signalCode === null) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(finish, deps.childExitWaitMs ?? 100);
+          function finish() {
+            clearTimeout(timer);
+            child.removeListener('exit', finish);
+            child.removeListener('close', finish);
+            resolve();
+          }
+          child.once('exit', finish);
+          child.once('close', finish);
+        });
+      }
+      if (observed === 'dead' && child.exitCode === null && child.signalCode === null) {
         errors.push('PID ' + pid + ' の生存資源を確認できません');
         continue;
       }
@@ -166,7 +167,7 @@ async function stopTarget(active, deps = {}) {
       errors.push('PID ' + pid + ' の同一性を確認できません');
       continue;
     }
-    try { kill(pid, { descendantsOnly: true }); } catch (error) { errors.push('PID ' + pid + ': ' + error.message); }
+    try { kill(pid, { sameGroupTreeOnly: true }); } catch (error) { errors.push('PID ' + pid + ': ' + error.message); }
   }
   if (errors.length) throw new Error(errors.join('; '));
   await active.promise;
@@ -233,7 +234,14 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, plugi
   const recover = (emit = writeStdoutFn) => {
     recoveredThisIteration = true;
     recoveryPending = true;
-    return recoverFn(workspace, { writeStdoutFn: emit, declare: emit !== silentOutput });
+    try {
+      return recoverFn(workspace, { ...deps.recoveryDeps, writeStdoutFn: emit });
+    } catch (error) {
+      recordResidentNotification({ workspace, source: 'poll-pr-monitor.js',
+        body: `slow記録の回収に失敗しました: ${error.message}` });
+      recoveryPending = false;
+      return [];
+    }
   };
   function silentOutput() {}
   const stopActive = async () => {
@@ -277,9 +285,9 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, plugi
       }
       if (active && active.error) {
         const failed = active;
-        await stopActive();
         recordResidentNotification({ workspace, source: 'poll-pr-monitor.js', issue: failed.target.issue,
           body: `PR監視が停止しました: ${failed.error.message}` });
+        await stopActive();
       }
       if (active && active.done) {
         if (active.exitCode !== 0) {

@@ -71,7 +71,7 @@ function processTreePidsWindows(rootPid, spawnSyncFn = spawnSync) {
   return pids;
 }
 
-function processTreePidsUnix(rootPid, spawnSyncFn = spawnSync, descendantsOnly = false) {
+function processTreePidsUnix(rootPid, spawnSyncFn = spawnSync, sameGroupTreeOnly = false) {
   let result;
   try {
     result = spawnSyncFn('ps', [
@@ -109,7 +109,7 @@ function processTreePidsUnix(rootPid, spawnSyncFn = spawnSync, descendantsOnly =
 
   // detached rootのプロセスグループと、そこから外れても親子関係を維持する
   // 子孫の両方を追跡する。kill対象をrootだけに縮退させない。
-  const targets = new Set(descendantsOnly ? [] : rows
+  const targets = new Set(sameGroupTreeOnly ? [] : rows
     .filter((row) => row.pgid === root.pgid)
     .map((row) => row.pid));
   const pending = [rootPid];
@@ -118,7 +118,7 @@ function processTreePidsUnix(rootPid, spawnSyncFn = spawnSync, descendantsOnly =
     const parentPid = pending.shift();
     for (const row of rows) {
       if (row.ppid !== parentPid || descendants.has(row.pid)
-          || (descendantsOnly && row.pgid !== root.pgid)) continue;
+          || (sameGroupTreeOnly && row.pgid !== root.pgid)) continue;
       descendants.add(row.pid);
       pending.push(row.pid);
     }
@@ -170,6 +170,7 @@ function waitForPidsToExit(pids, options = {}) {
  * @param {(pid:number) => boolean} [options.hasNotExitedFn]
  * @param {(cmd:string,args:string[],options:object) => object} [options.spawnSyncFn]
  * @param {(pid:number, signal:string) => void} [options.killFn]
+ * @param {boolean} [options.sameGroupTreeOnly=false] Unixのみ、rootと、同じグループにいるその子孫を停止する。Windowsでは無視する。
  * @param {string} [options.platform=process.platform] テスト用の対象プラットフォーム
  * @returns {{ok:boolean, pids:number[]}}
  */
@@ -214,10 +215,10 @@ function killProcessTree(pid, options = {}) {
     );
   }
 
-  const treePids = processTreePidsUnix(rootPid, options.spawnSyncFn || spawnSync, options.descendantsOnly === true);
+  const treePids = processTreePidsUnix(rootPid, options.spawnSyncFn || spawnSync, options.sameGroupTreeOnly === true);
   const killFn = options.killFn || process.kill.bind(process);
   const killErrors = [];
-  if (options.descendantsOnly) {
+  if (options.sameGroupTreeOnly) {
     for (const targetPid of [...treePids].reverse()) {
       try { killFn(targetPid, 'SIGTERM'); } catch (error) { killErrors.push(`${targetPid}: ${error.message}`); }
     }

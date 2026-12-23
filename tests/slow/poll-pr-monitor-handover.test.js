@@ -39,7 +39,7 @@ test('後発PR monitorは旧monitorと子の停止後に引き継ぐ', { timeout
   });
   t.after(() => {
     if (parent.exitCode === null && parent.signalCode === null) {
-      try { killProcessTree(parent.pid, { timeoutMs: 1000, descendantsOnly: true }); } catch {}
+      try { killProcessTree(parent.pid, { timeoutMs: 1000, sameGroupTreeOnly: true }); } catch {}
     }
     if (previousRuntime === undefined) delete process.env.GH_MAESTRO_RUNTIME_DIR;
     else process.env.GH_MAESTRO_RUNTIME_DIR = previousRuntime;

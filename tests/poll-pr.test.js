@@ -88,6 +88,13 @@ test("getPrBaseBranch returns empty string when gh pr view fails or prints nothi
   }
 });
 
+test('PR探索がタイムアウトした場合は有限期限で失敗として扱う', () => {
+  const { mod, calls } = loadModule(() => ({ status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) }));
+  assert.equal(mod.findReviewablePr({ repo: 'fixture/repo', issue: 42 }), '');
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every((call) => Number.isFinite(call.opts.timeout) && call.opts.timeout > 0));
+});
+
 test('getPrHead rejects an empty or malformed gh response', () => {
   const { mod } = loadModule();
   const result = mod.getPrHead('42', 'o/r', {
@@ -796,6 +803,29 @@ test('runSlowTest uses a matching existing worktree and preserves the full layer
     if (previousRuntime === undefined) delete process.env.GH_MAESTRO_RUNTIME_DIR;
     else process.env.GH_MAESTRO_RUNTIME_DIR = previousRuntime;
   }
+});
+
+test('中断したslow結果をunavailableとして申告する', async () => {
+  const { mod } = loadModule();
+  const workspace = temporaryWorkspace('gh-maestro-poll-pr-cancel-');
+  const worktree = path.join(workspace, 'worktree');
+  fs.mkdirSync(worktree, { recursive: true });
+  const head = 'a'.repeat(40);
+  const controller = new AbortController();
+  const declarations = [];
+  const result = await mod.runSlowTest({ pr: '42', issue: 1, repo: 'fixture/repo', workspace, headSha: head }, {
+    signal: controller.signal,
+    resolveSlowWorktreeFn: () => ({ worktree }),
+    resolveGitHeadFn: () => head,
+    getPrHeadFn: () => head,
+    spawnFn: () => new EventEmitter(),
+    waitChildExitFn: async () => { controller.abort(); return 0; },
+    declareTestResultFn: (args) => { declarations.push(args); return { ok: true }; },
+    writeStdoutFn: () => {},
+  });
+  assert.equal(result.status, 'unavailable');
+  assert.equal(declarations.length, 1);
+  assert.equal(declarations[0].headSha, head);
 });
 
 test('runSlowTest falls back to a detached worktree without workers.json', async () => {
