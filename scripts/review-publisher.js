@@ -69,7 +69,9 @@ function validateFinding(finding) {
   if (!VALID_ASPECTS.has(finding.aspect)) errors.push('aspect is invalid');
   if (!VALID_SEVERITIES.has(finding.severity)) errors.push('severity is invalid (must be BLOCKER, MAJOR, or SUGGESTION)');
   for (const field of REQUIRED_FINDING_FIELDS.filter(f => f !== 'verified_references')) {
-    if (isBlankLike(finding[field])) errors.push(`${field} is blank`);
+    if (field === 'line_anchor'
+      ? typeof finding[field] !== 'string' || !finding[field].trim()
+      : isBlankLike(finding[field])) errors.push(`${field} is blank`);
   }
   if (!Array.isArray(finding.verified_references) || finding.verified_references.length === 0) {
     errors.push('verified_references must be a non-empty array');

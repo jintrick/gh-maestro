@@ -14,7 +14,11 @@ node "{{SCRIPTS_PATH}}/review-threads.js" list \
   --pr <PR> --repo $REPO --workspace $WORKSPACE
 ```
 
-出力の `url` を返信先、`commentId` を返信先コメント、`threadId` を Resolve 対象として使う。`threadId` が null（`subjectType` が `PR`）の行は、PRで変更していないファイルへの指摘で、レビュースレッドではなくPR全体へのコメントとして投稿されている。この指摘への返信は `comment-issue.js --issue <PR>` でPRへ書き、本文の先頭にその `url` を置く。Resolve するスレッドは無い。`isResolved` が true の指摘を未処理として実行しない。修正後の確認では `list --pr <PR> --repo $REPO` を使い、過去世代を含むスレッドを取得する。
+出力の `url` を返信先、`commentId` を返信先コメント、`threadId` を Resolve 対象として使う。`threadId` が null で `subjectType` が `PR` の行は、レビュースレッドではなくPR全体へのコメントとして投稿されている。この指摘への返信は `comment-issue.js --issue <PR>` でPRへ書き、本文の先頭にその `url` を置く。Resolve するスレッドは無い。`isResolved` が true の指摘を未処理として実行しない。修正後の確認では `list --pr <PR> --repo $REPO` を使い、過去世代を含むスレッドを取得する。
+
+`rejectedReasons` のある指摘も全文出力の内容を使って他の指摘と同じように評価し、一覧に載せる。URL が null の返信先は「finding N（未投稿）」とする。決定が定まったら、まず `comment-issue.js --issue <PR>` で指摘を PR に投稿する。1行目を `[観点] 重要度: 要約` とし、投稿されなかった理由、存在する指摘の全項目、一覧の `marker` を続ける。既に URL がある場合は再投稿しない。取得した元コメントの URL を保存する。
+
+この指摘の決定は元コメント URL を本文先頭に置いた別の PR コメントに記録し、Resolve しない。修正後のコミット SHA も同じ URL を先頭に置いた別の PR コメントに記録する。投稿できなかった指摘の元コメントは `--workspace` なしの `list` では照合せず、保存した URL を使う。マーカー付きの元コメントと URL を含む決定コメントは `prior-findings` が読み取る。アンカーマーカーは無いため `withoutAnchor` に数えられ、再レビューで自動除外されない。
 
 指摘を人間の決定なしに実行してはならないという不変条件はSKILL.md側にある。このファイルは評価・提示・実行の手順だけを持つ。人間への提示・質問はSKILL.md「人間への発言の規範」に従う。
 
@@ -84,7 +88,7 @@ node "{{SCRIPTS_PATH}}/review-threads.js" reply \
 
 ## 修正push後の返信
 
-工程7-[4/6]で修正を確認したら、過去世代を含む一覧からトリアージ時のURL・findingマーカーに一致する元スレッドを1件に特定し、修正コミットSHAを返信する。返信の成功を確認してから `resolve` を実行する。`threadId` が null の指摘は、元コメントの `url` と修正コミットSHAを `comment-issue.js --issue <PR>` でPRへ書き、Resolve はしない。複数の指摘を1つのコミットで直した場合は、該当する各スレッドへ同じSHAを返信する。
+工程7-[4/6]で修正を確認したら、投稿できなかった指摘は上記の保存した URL を使う。それ以外は過去世代を含む一覧からトリアージ時のURL・findingマーカーに一致する元スレッドを1件に特定し、修正コミットSHAを返信する。返信の成功を確認してから `resolve` を実行する。`threadId` が null の指摘は、元コメントの `url` と修正コミットSHAを `comment-issue.js --issue <PR>` でPRへ書き、Resolve はしない。複数の指摘を1つのコミットで直した場合は、該当する各スレッドへ同じSHAを返信する。
 
 ```sh
 node "{{SCRIPTS_PATH}}/review-threads.js" list --pr <PR> --repo $REPO

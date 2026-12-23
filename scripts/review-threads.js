@@ -44,6 +44,8 @@ threadId: null、subjectType: "PR" の行として出す。これには reply / 
 status は PR 全体と Review Manager 指摘の未解決数を JSON で出力する。
 返信・Resolve が失敗した場合は非0終了し、後続処理を成功扱いしない。
 
+list --workspace は投稿できなかった指摘を rejectedReasons と共に出力し、未投稿なら subjectType は NOT_POSTED。
+
 prior-findings は再レビュー（start-review-manager.js --prior-findings-file）に渡す前回の指摘ファイルを、
 その PR のすべての回の Review Manager の指摘（レビュースレッドと PR 全体へのコメント）と、
 それへの決定の返信から組み立てて --output へ書く。形式の正本は scripts/prior-findings-schema.json。
@@ -246,7 +248,7 @@ function prLevelReviewManagerComments(pr, repo, listCommentsFn = listComments) {
 }
 
 function currentReviewManagerThreads(pr, repo, workspace, deps = {}) {
-  const { payload } = loadReviewFindings(workspace, pr);
+  const { payload, rejected } = loadReviewFindings(workspace, pr);
   const artifactPath = reviewArtifactPath(workspace, pr, '.json');
   const bytes = fs.readFileSync(artifactPath);
   const allThreads = reviewManagerThreads(pr, repo, deps);
@@ -258,15 +260,28 @@ function currentReviewManagerThreads(pr, repo, workspace, deps = {}) {
       byMarker.set(comment.marker, comment);
     }
   }
+  const rejectedByNumber = new Map(rejected.map((item) => [item.finding, item.errors]));
   return payload.findings.map((finding, index) => {
     const marker = markers[index];
     const thread = byMarker.get(marker);
-    if (!thread) throw new Error(`manager.json の finding ${index + 1} に対応するスレッドもPR全体へのコメントもありません`);
+    const rejectedReasons = rejectedByNumber.get(index + 1);
+    if (!thread && !rejectedReasons) throw new Error(`manager.json の finding ${index + 1} に対応するスレッドもPR全体へのコメントもありません`);
     return {
-      ...thread,
+      ...(thread || {
+        reviewManager: true,
+        finding: index + 1,
+        generation: parseReviewFindingMarker(marker).sha256,
+        marker,
+        threadId: null,
+        subjectType: 'NOT_POSTED',
+        commentId: null,
+        url: null,
+        isResolved: null,
+      }),
       finding: index + 1,
-      path: finding.path,
-      summary: finding.summary,
+      path: finding?.path ?? null,
+      summary: finding?.summary ?? null,
+      ...(rejectedReasons ? { rejectedReasons } : {}),
     };
   });
 }
