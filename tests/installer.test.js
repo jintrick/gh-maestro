@@ -417,6 +417,35 @@ test('buildRulesSupportedMap: 実際のagent-defaults.jsonでclaude-ds/claude-ds
 // 実環境（~/.claude/skills 等）ではなく一時ディレクトリに対して installSkills / installScripts / installSharedSkills
 // を実行し、生成された成果物を検証する。
 
+test('installSkills: スキル置き場にある gh-maestro 以外のものを残し、廃止された gh-maestro のスキルだけを消す', () => {
+  withTempDir('ghm-install-skills-foreign-', (tmpBase) => {
+    const dest = path.join(tmpBase, 'agent-skills');
+    const foreignSkill = path.join(dest, 'my-skill', 'SKILL.md');
+    const similarNameSkill = path.join(dest, 'gh-maestrology', 'SKILL.md');
+    const looseFile = path.join(dest, 'notes.md');
+    const retiredSkill = path.join(dest, 'gh-maestro-retired');
+    for (const dir of [path.dirname(foreignSkill), path.dirname(similarNameSkill), retiredSkill]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(foreignSkill, 'mine', 'utf8');
+    fs.writeFileSync(similarNameSkill, 'similar', 'utf8');
+    fs.writeFileSync(looseFile, 'notes', 'utf8');
+    fs.writeFileSync(path.join(retiredSkill, 'SKILL.md'), 'old', 'utf8');
+
+    installSkills({ fixture: { dest, substitutions: {} } }, {
+      sharedScripts: path.join(tmpBase, 'shared-scripts'),
+      sharedSkills: path.join(tmpBase, 'shared-skills'),
+      step: () => {},
+      ok: () => {},
+    });
+
+    assert.equal(fs.readFileSync(foreignSkill, 'utf8'), 'mine');
+    assert.equal(fs.readFileSync(similarNameSkill, 'utf8'), 'similar');
+    assert.equal(fs.readFileSync(looseFile, 'utf8'), 'notes');
+    assert.equal(fs.existsSync(retiredSkill), false);
+  });
+});
+
 test('インストーラー成果物検証: 全エージェント宛先・共有スキル・共有スクリプトが一時ディレクトリに正しく生成される', () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ghm-installer-e2e-test-'));
   const tmpSharedScripts = path.join(tmpBase, 'shared-scripts');

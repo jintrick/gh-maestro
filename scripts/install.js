@@ -617,6 +617,10 @@ function ghMaestroPath(...segs) {
 const SHARED_SCRIPTS = ghMaestroPath('scripts');
 const SHARED_SKILLS = ghMaestroPath('skills');
 
+function isOwnedSkillName(name) {
+  return name === 'gh-maestro' || name.startsWith('gh-maestro-');
+}
+
 /**
  * 各エージェントのスキルディレクトリに SKILL.md およびアセットを配置する。
  * @param {object} agents parseAgentsYaml() の戻り値
@@ -655,16 +659,12 @@ function installSkills(agents, options = {}) {
       logStep(`Installing skills for ${agentName} (${dest})...`);
       fs.mkdirSync(dest, { recursive: true });
 
-      // リポジトリに存在しない stale スキルディレクトリ・ファイルを削除する
-      if (fs.existsSync(dest)) {
-        for (const entry of fs.readdirSync(dest, { withFileTypes: true })) {
-          if (entry.isDirectory() && !skillDirs.includes(entry.name)) {
-            fs.rmSync(path.join(dest, entry.name), { recursive: true, force: true });
-            logOk(`removed stale skill: ${entry.name}`);
-          } else if (entry.isFile()) {
-            fs.unlinkSync(path.join(dest, entry.name));
-            logOk(`removed stray file in agent skills: ${entry.name} (${agentName})`);
-          }
+      // dest は人間や他ツールのスキルと共用の場所なので、gh-maestro が所有する名前のうち
+      // リポジトリに存在しないものだけを削除し、それ以外のディレクトリとファイルには触れない。
+      for (const entry of fs.readdirSync(dest, { withFileTypes: true })) {
+        if (entry.isDirectory() && isOwnedSkillName(entry.name) && !skillDirs.includes(entry.name)) {
+          fs.rmSync(path.join(dest, entry.name), { recursive: true, force: true });
+          logOk(`removed stale skill: ${entry.name}`);
         }
       }
 
