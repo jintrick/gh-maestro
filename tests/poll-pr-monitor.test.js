@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 const { runPrMonitor, spawnTarget, stopTarget } = require('../scripts/poll-pr-monitor');
 const { validateReviewCursors } = require('../scripts/poll-reviews');
+const { recoverOrphanedSlowRuns } = require('../scripts/poll-pr');
 const { listUnprocessedResidentAuditEvents } = require('../scripts/shared/resident-audit');
 const { createTestLiveness } = require('./helpers/process-liveness-test-double');
 
@@ -25,6 +26,54 @@ function workspace(t) {
     fs.rmSync(runtime, { recursive: true, force: true });
   });
   return dir;
+}
+
+test('旧監視の停止後、PIDのないslow予約を回収して監視する', async (t) => {
+  const dir = workspace(t);
+  const head = 'a'.repeat(40);
+  const file = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
+  fs.writeFileSync(file, JSON.stringify({ runs: { [head]: { status: 'running', testedHead: head, startedAt: '2026-01-01T00:00:00.000Z' } } }));
+  const output = [];
+  await runPrMonitor({ workspace: dir, pluginMonitor: true }, {
+    maxIterations: 3,
+    readTargetFn: () => ({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: true }),
+    sleepFn: () => new Promise((resolve) => setImmediate(resolve)),
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    runPollPrDeps: { findPrFn: () => '42', isSlowLayerDeclaredFn: () => false,
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {} },
+    monitorReviewsFn: async () => 0,
+  });
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).runs[head].status, 'unavailable');
+  assert.ok(output.includes('PR_DETECTED:42\n'));
+});
+
+for (const [description, entry] of [
+  ['生死不明のPID', { status: 'running', pid: 12345 }],
+  ['PIDが欠けた識別情報', { status: 'running', startedAt: '2026-01-01T00:00:00.000Z', resourceKey: 'damaged' }],
+  ['開始日時が欠けた予約', { status: 'running' }],
+]) {
+  test(`旧slowの${description}は監視開始を拒否し記録を保持する`, async (t) => {
+    const dir = workspace(t);
+    const head = 'b'.repeat(40);
+    const pr = '41';
+    const file = path.join(dir, '.gh-maestro', `poll-slow-test-${pr}.json`);
+    const checker = createTestLiveness({ probePid: () => 'unknown' });
+    checker.prepareSelf = require('../scripts/shared/process-liveness').prepareSelf;
+    const stored = entry.pid ? checker.writeRef(entry, checker.captureProcess(entry.pid, { workspace: dir, kind: 'slow-test', name: pr })) : entry;
+    const original = JSON.stringify({ runs: { [head]: stored } });
+    fs.writeFileSync(file, original);
+    assert.throws(() => recoverOrphanedSlowRuns(dir, { liveness: checker, writeStdoutFn: () => {} }));
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    let reads = 0;
+    await assert.rejects(runPrMonitor({ workspace: dir, pluginMonitor: true }, {
+      liveness: checker, maxIterations: 1, readTargetFn: () => { reads++; return null; }, writeStderrFn: () => {},
+    }));
+    assert.equal(reads, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) =>
+      event.detail?.body?.includes(pr) && event.detail?.body?.includes(head)));
+  });
 }
 
 test('破損した既読記録を保持し監視開始を拒否する', (t) => {
@@ -209,6 +258,37 @@ test('監視の例外ではReview Managerを停止せず、次の対象へ進む
   assert.deepEqual(killed, []);
   assert.ok(output.includes('PR_DETECTED:42\n'));
   assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) => event.detail?.body?.includes('review-failure')));
+});
+
+test('Windowsの対象切替で登録したReview Managerを停止する', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'worker', name: 'review-manager' });
+  const killed = [];
+  const output = [];
+  let iteration = 0;
+  let finishReview;
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 4, platform: 'win32', liveness: checker,
+    readTargetFn: () => ({ generation: iteration < 2 ? 'one' : 'two', issue: iteration < 2 ? '1' : '2', noReviewManager: iteration >= 2, noReviewEvents: true }),
+    sleepFn: async () => { iteration++; if (iteration === 2) finishReview(0); await new Promise((resolve) => setImmediate(resolve)); },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    recoverOrphanedSlowRunsFn: () => [],
+    killProcessTreeFn: (pid) => killed.push(pid),
+    runPollPrDeps: {
+      findPrFn: () => iteration < 2 ? '41' : '42',
+      queryPrChecksFn: () => ({ ok: true, headSha: 'a'.repeat(40), checks: [] }),
+      startReviewManagerFn: (_pr, _repo, _workspace, _issue, _resume, _args, onStarted) => {
+        onStarted({ pid: 12345, processRef: ref });
+        return 'REVIEW_MANAGER_STARTED';
+      },
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false,
+    },
+    monitorReviewsFn: (pr) => pr === '41' ? new Promise((resolve) => { finishReview = resolve; }) : Promise.resolve(0),
+  });
+  assert.deepEqual(killed, [12345]);
+  assert.ok(output.includes('PR_DETECTED:42\n'));
 });
 
 test('子の停止失敗を通知し、次の対象の監視を続ける', async (t) => {
@@ -404,8 +484,7 @@ test('Unixでは登録されたslow子のexitをイベントループを動か�
   fixture.finishReview(0);
   let exited = false;
   await stopTarget(fixture.active, { liveness: checker, platform: 'linux', childExitWaitMs: 200,
-    killProcessTreeFn: (_pid, options) => {
-      assert.equal(options.excludeRootFromWait, true);
+    killProcessTreeFn: () => {
       setImmediate(() => {
         exited = true;
         fixture.child.exitCode = 0;

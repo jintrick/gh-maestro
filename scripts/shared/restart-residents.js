@@ -586,10 +586,6 @@ function restartResidents(workspace, opts = {}) {
   for (const entry of entriesToRestart) {
     const spec = specForScript(entry.script);
     try {
-      if (spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js') {
-        plans.set(entry, { ok: true });
-        continue;
-      }
       const built = buildRestartArgs(spec, entry, workspace, hooks, opts);
       plans.set(entry, {
         ok: true,
@@ -635,12 +631,6 @@ function restartResidents(workspace, opts = {}) {
     const result = resultByScript.get(spec.script);
     const oldEntries = entriesByScript.get(spec.script) || [];
     if (result.status !== 'pending') continue;
-
-    if (spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js') {
-      result.status = 'session-restart-required';
-      result.reason = '旧PR監視はセッション再起動時に引き継がれます';
-      continue;
-    }
 
     const readyEntries = oldEntries.filter((entry) => plans.get(entry)?.ok);
 

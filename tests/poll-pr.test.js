@@ -805,6 +805,7 @@ test('中断したslow結果をunavailableとして申告する', async () => {
   const head = 'a'.repeat(40);
   const controller = new AbortController();
   const declarations = [];
+  writeTestResultLayer(worktree, completeLayer('slow', head));
   const result = await mod.runSlowTest({ pr: '42', issue: 1, repo: 'fixture/repo', workspace, headSha: head }, {
     signal: controller.signal,
     resolveSlowWorktreeFn: () => ({ worktree }),
@@ -816,6 +817,8 @@ test('中断したslow結果をunavailableとして申告する', async () => {
     writeStdoutFn: () => {},
   });
   assert.equal(result.status, 'unavailable');
+  assert.equal(readTestResultArtifact(worktree).result.layers.slow.status, 'unavailable');
+  assert.equal(JSON.parse(fs.readFileSync(result.statePath, 'utf8')).runs[head].status, 'unavailable');
   assert.equal(declarations.length, 1);
   assert.equal(declarations[0].headSha, head);
 });

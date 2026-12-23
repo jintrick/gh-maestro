@@ -175,7 +175,13 @@ function updateSlowRun(statePath, runKey, update) {
   });
 }
 
+function isUnstartedSlowRun(entry) {
+  return typeof entry.startedAt === 'string' && !Number.isNaN(Date.parse(entry.startedAt))
+    && !Object.hasOwn(entry, 'pid') && !Object.hasOwn(entry, 'resourceKey') && !Object.hasOwn(entry, 'instanceId');
+}
+
 function orphanedSlowRunReason(entry, deps = {}) {
+  if (isUnstartedSlowRun(entry)) return 'slow-worker-exited-without-result';
   const checker = deps.liveness || processLiveness;
   const state = checker.observe(checker.readRef(entry));
   if (state === 'alive') return null;
@@ -850,12 +856,9 @@ function getPrState(pr, repo) {
  *
  * 却下・キャンセルで CLOSED された PR はマージ待ちではないため、新 PR 検出（findPR）へ復帰する。
  * ただし復帰できるのは、レビュー監視が正常終了（exit 0）した場合に限る。
- * 子が非ゼロ終了・シグナル終了（SIGKILL等）した場合は、SIGKILLでは子自身の exit 通知が実行
- * できず監視停止が誰にも届かないため、PR状態に関わらず親も exit に倒して異常を表面化させる
- * （Issue #289 受け入れ条件3）。親が非ゼロで終了することで、親自身の exit 通知
- * （notifyWatchdogExit）が監視停止を待機側へ届ける。
- * それ以外（MERGED 含む）はプロセスを終了する。状態が取得できない空文字列は fail-closed で
- * exit に倒す（poll-reviews の異常終了を勝手に新PR監視で隠蔽しない。異常は exit 通知で表面化する）。
+ * レビュー監視が非ゼロを返した場合はPR状態に関わらず終了し、その終了コードを
+ * poll-pr-monitor が受け取って常駐通知に記録する（Issue #289 受け入れ条件3）。
+ * MERGED や状態取得失敗も終了し、CLOSED の正常終了だけを再探索する。
  *
  * @param {string} prState PRのstate（空文字列は取得失敗）
  * @param {number} exitCode レビュー監視の終了コード（0 は正常終了）
@@ -1258,6 +1261,7 @@ module.exports = {
   recordMergeAndSnapshot,
   slowStatePath,
   listRunningSlowRuns,
+  isUnstartedSlowRun,
   isSlowLayerDeclared,
   reserveSlowRun,
   resolveSlowWorktree,

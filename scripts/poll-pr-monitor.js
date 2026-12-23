@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const { resolveRepo } = require('./shared/repo');
-const { runPollPr, listRunningSlowRuns } = require('./poll-pr');
+const { runPollPr, listRunningSlowRuns, isUnstartedSlowRun } = require('./poll-pr');
 const { runPollReviews, pollReviewsStateFiles, validateReviewCursors } = require('./poll-reviews');
 const { recordResidentNotification } = require('./shared/resident-audit');
 const { killProcessTree } = require('./shared/kill-tree');
@@ -37,6 +37,7 @@ function stopLegacyPrMonitors(workspace, checker = processLiveness) {
     }
   }
   for (const { pr, runKey, entry } of listRunningSlowRuns(workspace)) {
+    if (isUnstartedSlowRun(entry)) continue;
     const status = checker.observe(checker.readRef(entry));
     if (status === 'unknown') throw new Error(`slow worker の生死を確認できません: PR ${pr} HEAD ${runKey}`);
     if (status === 'alive') throw new Error(`旧 slow worker が稼働中です: PR ${pr} HEAD ${runKey}`);
