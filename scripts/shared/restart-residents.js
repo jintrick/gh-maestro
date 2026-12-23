@@ -522,13 +522,10 @@ function restartResidents(workspace, opts = {}) {
   const capturedEntries = entries.filter((entry) => specForScript(entry.script) !== LEGACY_DELIVERY_SPEC);
   const pluginManagedEntries = capturedEntries.filter(isPluginManagedEntry);
   const pluginManagedScripts = new Set(pluginManagedEntries.map((entry) => entry.script));
-  const hasPluginManagedPollPr = pluginManagedScripts.has('poll-pr.js');
-  // plugin poll-pr の子 poll-reviews は同じ process tree に属するため、
-  // poll-pr が plugin 管理なら poll-reviews も停止対象から外す。
   const entriesToRestart = capturedEntries.filter((entry) => {
+    if (entry.script === 'poll-pr.js' || entry.script === 'poll-reviews.js') return false;
     if (isPluginManagedEntry(entry)) return false;
     if (legacyDelivery.length > 0 && entry.script === 'msg-poll.js') return false;
-    if (hasPluginManagedPollPr && entry.script === 'poll-reviews.js') return false;
     return true;
   });
 
@@ -546,14 +543,15 @@ function restartResidents(workspace, opts = {}) {
     const oldEntries = allEntriesByScript.get(spec.script) || [];
     const legacyEntries = entriesByScript.get(spec.script) || [];
     const pluginEntries = oldEntries.filter(isPluginManagedEntry);
-    const pluginManaged = pluginManagedScripts.has(spec.script)
-      || (hasPluginManagedPollPr && spec.script === 'poll-reviews.js' && oldEntries.length > 0);
+    const legacyPrMonitor = spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js';
+    const pluginManaged = !legacyPrMonitor && pluginManagedScripts.has(spec.script);
     const pluginOnly = pluginManaged && legacyEntries.length === 0;
     return {
       script: spec.script,
-      status: oldEntries.length === 0 ? 'not-running' : pluginOnly ? 'plugin-managed' : 'pending',
+      status: oldEntries.length === 0 ? 'not-running' : legacyPrMonitor ? 'session-restart-required' : pluginOnly ? 'plugin-managed' : 'pending',
       oldPids: oldEntries.map((entry) => entry.pid),
       monitorRequired: false,
+      ...(legacyPrMonitor && oldEntries.length > 0 ? { reason: '旧PR監視はセッション再起動時に引き継がれます' } : {}),
       ...(pluginManaged ? {
         pluginManaged: true,
         pluginManagedPids: pluginEntries.map((entry) => entry.pid),
@@ -640,7 +638,7 @@ function restartResidents(workspace, opts = {}) {
 
     if (spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js') {
       result.status = 'session-restart-required';
-      result.reason = '旧PR監視を停止しました。対話型セッションでplugin monitorを起動してください';
+      result.reason = '旧PR監視はセッション再起動時に引き継がれます';
       continue;
     }
 
@@ -690,7 +688,7 @@ function sessionRestartReason(results) {
   }
   if (results.some((result) => ['poll-pr.js', 'poll-reviews.js'].includes(result.script)
       && result.status === 'session-restart-required')) {
-    reasons.push('旧PR監視を停止しました');
+    reasons.push('旧PR監視はセッション再起動時に引き継がれます');
   }
   return reasons.length > 0 ? reasons.join(' / ') : null;
 }

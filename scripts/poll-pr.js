@@ -65,12 +65,6 @@ function findReviewablePr({ repo, issue }, spawnSyncFn = spawnSync) {
   return byBody.length > 0 ? String(byBody[0].number) : '';
 }
 
-function parsePrPushLine(line) {
-  if (typeof line !== 'string' || !line.startsWith('PR_PUSH:')) return null;
-  const headSha = line.slice('PR_PUSH:'.length).trim();
-  return /^[0-9a-fA-F]{7,40}$/.test(headSha) ? headSha : null;
-}
-
 function getPrHead(pr, repo, deps = {}) {
   return readPrHead(pr, repo, deps);
 }
@@ -1101,21 +1095,18 @@ async function runPollPr(params, deps = {}) {
     baseBranch,
     noReviewManager = false,
     noReviewEvents = false,
-    pluginMonitor = false,
     intervalMs = 30 * 1000,
     intervalArg,
     enablePrChecksMonitoring = true,
   } = params;
-  const checkParentFn = deps.checkParentFn || (() => true);
   const findPrFn = deps.findPrFn || (() => findReviewablePr({ repo, issue }));
   const getPrHeadFn = deps.getPrHeadFn || getPrHead;
   const queryPrChecksFn = deps.queryPrChecksFn || queryPrChecks;
   const getPrBaseBranchFn = deps.getPrBaseBranchFn || getPrBaseBranch;
   const startReviewManagerFn = deps.startReviewManagerFn || startReviewManager;
-  const spawnPollReviewsFn = deps.spawnPollReviewsFn;
+  const monitorReviewsFn = deps.monitorReviewsFn;
   const getPrStateFn = deps.getPrStateFn || getPrState;
   const recordMergeAndSnapshotFn = deps.recordMergeAndSnapshotFn || recordMergeAndSnapshot;
-  const cleanupFn = deps.cleanupFn || (() => {});
   const runSlowTestFn = deps.runSlowTestFn || runSlowTest;
   const recordHeadUnavailableFn = deps.recordHeadUnavailableFn || recordHeadUnavailable;
   const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
@@ -1187,11 +1178,6 @@ async function runPollPr(params, deps = {}) {
 
   while (true) {
     if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
-    if (!checkParentFn()) {
-      writeStderrFn('poll-pr: parent stdin reached EOF — exiting\n');
-      cleanupFn();
-      return { exitCode: 0 };
-    }
 
     const pr = findPrFn();
     if (!pr) {
@@ -1231,12 +1217,11 @@ async function runPollPr(params, deps = {}) {
 
     let exitCode;
     try {
-      exitCode = await spawnPollReviewsFn(
+      exitCode = await monitorReviewsFn(
         pr,
         workspace,
         intervalArg || String(Math.round(intervalMs / 1000)),
-        (line) => {
-          const pushedHead = parsePrPushLine(line);
+        (pushedHead) => {
           if (pushedHead && !lightweightPr) {
             if (runsSlowLayer) launchSlowTest(pr, pushedHead);
             checksMonitor.request(pushedHead).catch(onError);
@@ -1256,7 +1241,6 @@ async function runPollPr(params, deps = {}) {
       writeStdoutFn(`PR_CLOSED_RESUMED:${pr}\n`);
       continue;
     }
-    cleanupFn(exitCode);
     return { exitCode };
   }
 }
@@ -1272,7 +1256,6 @@ module.exports = {
   getPrState,
   resolvePostReviewDecision,
   recordMergeAndSnapshot,
-  parsePrPushLine,
   slowStatePath,
   listRunningSlowRuns,
   isSlowLayerDeclared,

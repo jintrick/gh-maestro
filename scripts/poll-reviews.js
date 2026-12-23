@@ -149,6 +149,30 @@ function pollReviewsStateFiles(workspace, pr) {
   };
 }
 
+// 旧版が保存した3項目および7項目の形式も読み取れるようにする。
+const LEGACY_TEST_STATUS_FIELD_COUNTS = [3, 7];
+
+function formatTestStatusKey(evaluation) {
+  return [
+    evaluation.status,
+    evaluation.declaredSha || '',
+    evaluation.headSha || '',
+    evaluation.provenance || 'unknown',
+    evaluation.scope || 'unknown',
+    evaluation.fail === undefined ? '' : evaluation.fail,
+    evaluation.pass === undefined ? '' : evaluation.pass,
+    formatTestStatusEvent(evaluation).split(':').at(-1),
+  ].join(':');
+}
+
+function isValidTestStatusKey(content) {
+  const fields = content.split(':');
+  const currentFieldCount = formatTestStatusKey({ status: 'NONE' }).split(':').length;
+  return [...LEGACY_TEST_STATUS_FIELD_COUNTS, currentFieldCount].includes(fields.length)
+    && /^(GREEN|PARTIAL|RED|STALE|NONE)$/.test(fields[0])
+    && !content.includes('\n') && !content.includes('\x00');
+}
+
 function validateReviewCursors(workspace, fsMod = fs) {
   const dir = path.join(workspace, '.gh-maestro');
   let names;
@@ -172,9 +196,7 @@ function validateReviewCursors(workspace, fsMod = fs) {
     } else if (match[1] === 'poll-sha') {
       valid = /^[0-9a-f]{7,64}\s*$/i.test(content);
     } else {
-      const fields = content.split(':');
-      valid = [3, 7, 8].includes(fields.length) && /^(GREEN|PARTIAL|RED|STALE|NONE)$/.test(fields[0])
-        && !content.includes('\n') && !content.includes('\x00');
+      valid = isValidTestStatusKey(content);
     }
     if (!valid) throw new Error(`監視記録の形式が不正です: ${file}`);
   }
@@ -201,7 +223,6 @@ async function runPollReviews(params, deps = {}) {
   const writeStderrFn = deps.writeStderrFn || ((text) => process.stderr.write(text));
   const sleepFn = deps.sleepFn || ((ms) => new Promise(r => setTimeout(r, ms)));
   const signal = deps.signal;
-  const cleanupFn = deps.cleanupFn || (() => {});
 
   const ghCapture = deps.ghCaptureFn || ((args) => {
     const r = (deps.spawnSyncFn || spawnSync)('gh', args, { encoding: 'utf8', timeout: 30000 });
@@ -252,7 +273,6 @@ async function runPollReviews(params, deps = {}) {
     }
     cycle++;
 
-    // dead-man's switch: 親セッション生存確認
     if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
 
     const prJson = ghCapture(['pr', 'view', String(pr), '--repo', repo,
@@ -271,7 +291,6 @@ async function runPollReviews(params, deps = {}) {
     const terminalEvent = reviewTerminalEvent(state, String(pr));
     if (terminalEvent) {
       writeStdoutFn(`${terminalEvent}\n`);
-      cleanupFn();
       return { exitCode: 0, terminalEvent };
     }
 
@@ -281,6 +300,7 @@ async function runPollReviews(params, deps = {}) {
       fsMod.writeFileSync(shaFile, headSha);
       if (prevSha) {
         writeStdoutFn(`PR_PUSH:${headSha}\n`);
+        if (deps.onPush) deps.onPush(headSha);
         isPushEvent = true;
       }
     }
@@ -323,16 +343,7 @@ async function runPollReviews(params, deps = {}) {
         fullLayers: testConfig && testConfig.source === 'declared'
           ? Object.keys(testConfig.layers).filter(name => testConfig.layers[name].scope === 'full') : undefined,
       });
-      const evalKey = [
-        testEvaluation.status,
-        testEvaluation.declaredSha || '',
-        testEvaluation.headSha || '',
-        testEvaluation.provenance || 'unknown',
-        testEvaluation.scope || 'unknown',
-        testEvaluation.fail === undefined ? '' : testEvaluation.fail,
-        testEvaluation.pass === undefined ? '' : testEvaluation.pass,
-        formatTestStatusEvent(testEvaluation).split(':').at(-1),
-      ].join(':');
+      const evalKey = formatTestStatusKey(testEvaluation);
       const prevEvalKey = fsMod.existsSync(testStatusFile) ? fsMod.readFileSync(testStatusFile, 'utf8').trim() : '';
 
       if (evalKey !== prevEvalKey || isPushEvent) {

@@ -37,9 +37,13 @@ test('後発PR monitorは旧monitorと子の停止後に引き継ぐ', { timeout
     env: { ...cleanSpawnEnv(), GH_MAESTRO_RUNTIME_DIR: runtime },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let childPid;
   t.after(() => {
     if (parent.exitCode === null && parent.signalCode === null) {
       try { killProcessTree(parent.pid, { timeoutMs: 1000, sameGroupTreeOnly: true }); } catch {}
+    }
+    if (childPid) {
+      try { process.kill(childPid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
     if (previousRuntime === undefined) delete process.env.GH_MAESTRO_RUNTIME_DIR;
     else process.env.GH_MAESTRO_RUNTIME_DIR = previousRuntime;
@@ -52,7 +56,11 @@ test('後発PR monitorは旧monitorと子の停止後に引き継ぐ', { timeout
       buffer += chunk;
       if (!buffer.includes('\n')) return;
       clearTimeout(timer);
-      try { resolve(JSON.parse(buffer.trim())); } catch (error) { reject(error); }
+      try {
+        const fixture = JSON.parse(buffer.trim());
+        childPid = fixture.child;
+        resolve(fixture);
+      } catch (error) { reject(error); }
     });
     parent.once('error', (error) => { clearTimeout(timer); reject(error); });
   });

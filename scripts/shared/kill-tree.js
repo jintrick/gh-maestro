@@ -171,6 +171,7 @@ function waitForPidsToExit(pids, options = {}) {
  * @param {(cmd:string,args:string[],options:object) => object} [options.spawnSyncFn]
  * @param {(pid:number, signal:string) => void} [options.killFn]
  * @param {boolean} [options.sameGroupTreeOnly=false] Unixのみ、rootと、同じグループにいるその子孫を停止する。Windowsでは無視する。
+ * @param {boolean} [options.excludeRootFromWait=false] Unixのみ、rootの終了確認を呼び出し元に委ねる。
  * @param {string} [options.platform=process.platform] テスト用の対象プラットフォーム
  * @returns {{ok:boolean, pids:number[]}}
  */
@@ -227,7 +228,7 @@ function killProcessTree(pid, options = {}) {
     try { killFn(rootPid, 'SIGTERM'); } catch (error) { killErrors.push(`root: ${error.message}`); }
   }
 
-  const stopped = waitForPidsToExit(treePids, options);
+  const stopped = waitForPidsToExit(options.excludeRootFromWait ? treePids.filter((pid) => pid !== rootPid) : treePids, options);
   if (stopped.ok) return { ok: true, pids: treePids };
   const killMessage = killErrors.length > 0 ? `; SIGTERM: ${killErrors.join('; ')}` : '';
   throw new Error(

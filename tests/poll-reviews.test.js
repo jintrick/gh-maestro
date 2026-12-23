@@ -396,7 +396,7 @@ test('runPollReviews: noReviewEvents=true のとき inline comments と formal r
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
@@ -452,7 +452,7 @@ test('runPollReviews: noReviewEvents=false のとき inline comments と formal 
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
@@ -490,7 +490,7 @@ test('runPollReviews: noReviewEvents=true でも MERGED / CLOSED 終端検出が
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });

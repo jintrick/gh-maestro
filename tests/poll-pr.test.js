@@ -55,11 +55,7 @@ function loadModule(spawnSyncImpl) {
   return { mod, calls };
 }
 
-test('parsePrPushLine accepts a SHA and rejects unrelated or malformed output', () => {
-  assert.equal(modParsePrPushLine('PR_PUSH:0123456789abcdef0123456789abcdef01234567'), '0123456789abcdef0123456789abcdef01234567');
-  assert.equal(modParsePrPushLine('PR_COMMENT:owner:hello'), null);
-  assert.equal(modParsePrPushLine('PR_PUSH:not-a-sha'), null);
-});
+
 
 // ── getPrBaseBranch ───────────────────────────────────────────────────────
 
@@ -132,7 +128,6 @@ test("getPrState returns empty string when gh pr view fails (fail-closed)", () =
 // ── resolvePostReviewDecision（Issue #289: CLOSED → findPR 復帰） ────────────
 const {
   resolvePostReviewDecision,
-  parsePrPushLine: modParsePrPushLine,
   createPrChecksMonitor,
 } = require('../scripts/poll-pr');
 
@@ -260,14 +255,14 @@ test('runPollPr ignores an in-flight old HEAD result after PR_PUSH and checks th
     noReviewManager: true,
     intervalMs: 1000,
   }, {
-    checkParentFn: () => true,
+
     findPrFn: () => '42',
     getPrHeadFn: () => headA,
     queryPrChecksFn: () => responses[queryIndex++],
     setIntervalFn: callback => { intervalCallback = callback; return 1; },
     clearIntervalFn: () => {},
-    spawnPollReviewsFn: async (pr, workspace, interval, onOutputLine) => {
-      onOutputLine(`PR_PUSH:${headB}`);
+    monitorReviewsFn: async (pr, workspace, interval, onPush) => {
+      onPush(headB);
       await new Promise(resolve => setImmediate(resolve));
       await new Promise(resolve => setImmediate(resolve));
       intervalCallback();
@@ -277,7 +272,7 @@ test('runPollPr ignores an in-flight old HEAD result after PR_PUSH and checks th
     getPrStateFn: () => 'MERGED',
     recordMergeAndSnapshotFn: () => {},
     runSlowTestFn: async () => {},
-    cleanupFn: () => {},
+
     writeStdoutFn: text => output.push(text),
   });
 
@@ -440,7 +435,6 @@ test('runPollPr connects PR detection, PR_PUSH slow launches, deduplication, and
   let h2Started = false;
   let releasePushedSlow;
   const pushedSlowRelease = new Promise((resolve) => { releasePushedSlow = resolve; });
-  let cleanupCode;
   let pollCall;
   const output = [];
   try {
@@ -453,22 +447,21 @@ test('runPollPr connects PR detection, PR_PUSH slow launches, deduplication, and
       intervalArg: '0',
       enablePrChecksMonitoring: false,
     }, {
-      checkParentFn: () => true,
+
       findPrFn: () => '42',
       getPrHeadFn: () => firstHead,
       startReviewManagerFn: () => {
         managerStarts += 1;
         return 'REVIEW_MANAGER_STARTED';
       },
-      spawnPollReviewsFn: async (pr, reviewWorkspace, interval, onOutputLine) => {
+      monitorReviewsFn: async (pr, reviewWorkspace, interval, onPush) => {
         pollCall = { pr, reviewWorkspace, interval };
-        onOutputLine(`PR_PUSH:${pushedHead}`);
-        onOutputLine(`PR_PUSH:${pushedHead}`);
+        onPush(pushedHead);
+        onPush(pushedHead);
         return 0;
       },
       getPrStateFn: () => 'OPEN',
       recordMergeAndSnapshotFn: () => {},
-      cleanupFn: (code) => { cleanupCode = code; },
       writeStdoutFn: (text) => output.push(text),
       slowTestDeps: {
         resolveSlowWorktreeFn: () => ({ workerName: 'fixture-senior', worktree }),
@@ -502,7 +495,6 @@ test('runPollPr connects PR detection, PR_PUSH slow launches, deduplication, and
     releasePushedSlow();
     const result = await runPromise;
     assert.deepEqual(result, { exitCode: 0 });
-    assert.equal(cleanupCode, 0);
     assert.equal(managerStarts, 1, 'Review Manager is claimed and started once for the PR');
     assert.deepEqual(pollCall, {
       pr: '42',
@@ -540,21 +532,21 @@ test('runPollPr skips automatic Review Manager restart after the same PR is dete
     intervalArg: '0',
     enablePrChecksMonitoring: false,
   }, {
-    checkParentFn: () => true,
+
     findPrFn: () => '42',
     getPrHeadFn: () => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     startReviewManagerFn: () => {
       managerStarts += 1;
       return 'REVIEW_MANAGER_STARTED';
     },
-    spawnPollReviewsFn: async () => {
+    monitorReviewsFn: async () => {
       childStarts += 1;
       return 0;
     },
     getPrStateFn: () => states.shift() || 'OPEN',
     recordMergeAndSnapshotFn: () => {},
     runSlowTestFn: async () => {},
-    cleanupFn: () => {},
+
     writeStdoutFn: (text) => output.push(text),
   });
 
@@ -581,18 +573,18 @@ test('runPollPr claims and starts a different PR after the previous PR closes', 
     intervalArg: '0',
     enablePrChecksMonitoring: false,
   }, {
-    checkParentFn: () => true,
+
     findPrFn: () => prs.shift() || '43',
     getPrHeadFn: () => 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
     startReviewManagerFn: (pr) => {
       started.push(String(pr));
       return 'REVIEW_MANAGER_STARTED';
     },
-    spawnPollReviewsFn: async () => 0,
+    monitorReviewsFn: async () => 0,
     getPrStateFn: () => states.shift() || 'OPEN',
     recordMergeAndSnapshotFn: () => {},
     runSlowTestFn: async () => {},
-    cleanupFn: () => {},
+
     writeStdoutFn: (text) => output.push(text),
   });
 
@@ -619,21 +611,21 @@ test('runPollPr --no-review-manager does not claim, start, or emit Review Manage
     intervalArg: '0',
     enablePrChecksMonitoring: false,
   }, {
-    checkParentFn: () => true,
+
     findPrFn: () => '42',
     getPrHeadFn: () => 'cccccccccccccccccccccccccccccccccccccccc',
     startReviewManagerFn: () => {
       managerStarts += 1;
       return 'REVIEW_MANAGER_STARTED';
     },
-    spawnPollReviewsFn: async (pr, reviewWorkspace, interval, onOutputLine, options) => {
+    monitorReviewsFn: async (pr, reviewWorkspace, interval, onPush, options) => {
       capturedPollReviewsOptions = options;
       return 0;
     },
     getPrStateFn: () => 'OPEN',
     recordMergeAndSnapshotFn: () => {},
     runSlowTestFn: async () => {},
-    cleanupFn: () => {},
+
     writeStdoutFn: (text) => output.push(text),
   });
 
@@ -669,7 +661,7 @@ test('runPollPr suppresses slow and CI only for lightweight PRs, while recovery 
       intervalMs: 0,
       intervalArg: '0',
     }, {
-      checkParentFn: () => true,
+
       findPrFn: () => '42',
       getPrHeadFn: () => (++getHeadCalls === 1 ? headA : headB),
       queryPrChecksFn: () => {
@@ -683,16 +675,16 @@ test('runPollPr suppresses slow and CI only for lightweight PRs, while recovery 
       },
       setIntervalFn: () => 1,
       clearIntervalFn: () => {},
-      spawnPollReviewsFn: async (pr, reviewWorkspace, interval, onOutputLine) => {
+      monitorReviewsFn: async (pr, reviewWorkspace, interval, onPush) => {
         await new Promise(resolve => setImmediate(resolve));
-        onOutputLine(`PR_PUSH:${headB}`);
+        onPush(headB);
         return 0;
       },
       getPrStateFn: () => 'OPEN',
       recordMergeAndSnapshotFn: () => {},
       runSlowTestFn: async ({ headSha }) => { slowHeads.push(headSha); },
       startReviewManagerFn: () => 'REVIEW_MANAGER_STARTED',
-      cleanupFn: () => {},
+
       writeStdoutFn: text => output.push(text),
     });
 
@@ -717,15 +709,15 @@ test('runPollPr leaves the claim sentinel when automatic Review Manager startup 
     intervalArg: '0',
     enablePrChecksMonitoring: false,
   }, {
-    checkParentFn: () => true,
+
     findPrFn: () => '42',
     getPrHeadFn: () => 'dddddddddddddddddddddddddddddddddddddddd',
     startReviewManagerFn: () => { throw new Error('startup failed'); },
-    spawnPollReviewsFn: async () => { throw new Error('must not monitor after startup failure'); },
+    monitorReviewsFn: async () => { throw new Error('must not monitor after startup failure'); },
     getPrStateFn: () => 'OPEN',
     recordMergeAndSnapshotFn: () => {},
     runSlowTestFn: async () => {},
-    cleanupFn: () => {},
+
   }), /startup failed/);
 
   const claimPath = mod.reviewManagerClaimPath(workspace, '42');
@@ -1367,9 +1359,9 @@ test('runPollPr routes cycle-metrics read/write failure warnings to stderr witho
       intervalArg: '0',
       enablePrChecksMonitoring: false,
     }, {
-      checkParentFn: () => true,
+
       findPrFn: () => '42',
-      spawnPollReviewsFn: async () => 0,
+      monitorReviewsFn: async () => 0,
       getPrStateFn: () => 'MERGED',
       recordMergeAndSnapshotFn: (params, deps) => mod.recordMergeAndSnapshot(params, {
         ...deps,
@@ -1382,7 +1374,7 @@ test('runPollPr routes cycle-metrics read/write failure warnings to stderr witho
         },
         postCycleSnapshotFn: postCycleSnapshot,
       }),
-      cleanupFn: () => {},
+
       writeStdoutFn: (text) => stdout.push(text),
       writeStderrFn: (text) => stderr.push(text),
     });
@@ -1421,7 +1413,7 @@ test('runPollPr does not start slow when the project declares only the full laye
     issue: 601, repo: 'fixture/repo', workspace, intervalMs: 0, intervalArg: '0',
   }, {
     isSlowLayerDeclaredFn: () => mod.isSlowLayerDeclared(workspace, { resolveTestConfigFn: resolveWithHome }),
-    checkParentFn: () => true,
+
     findPrFn: () => '42',
     getPrHeadFn: () => headA,
     queryPrChecksFn: () => {
@@ -1430,9 +1422,9 @@ test('runPollPr does not start slow when the project declares only the full laye
     },
     setIntervalFn: () => 1,
     clearIntervalFn: () => {},
-    spawnPollReviewsFn: async (pr, reviewWorkspace, interval, onOutputLine) => {
+    monitorReviewsFn: async (pr, reviewWorkspace, interval, onPush) => {
       await new Promise(resolve => setImmediate(resolve));
-      onOutputLine(`PR_PUSH:${headB}`);
+      onPush(headB);
       return 0;
     },
     getPrStateFn: () => 'OPEN',
@@ -1440,7 +1432,7 @@ test('runPollPr does not start slow when the project declares only the full laye
     runSlowTestFn: async ({ headSha }) => { slowHeads.push(headSha); },
     recordHeadUnavailableFn: async () => { slowHeads.push('head-unavailable'); },
     startReviewManagerFn: () => 'REVIEW_MANAGER_STARTED',
-    cleanupFn: () => {},
+
     writeStdoutFn: text => output.push(text),
   });
 

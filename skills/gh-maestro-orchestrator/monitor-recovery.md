@@ -51,6 +51,8 @@ Review Managerを起動しない軽量経路では、上のコマンドへ `--no
 
 `RESIDENT_NOTIFICATION` の source が `poll-pr-monitor.js` で引き継ぎ失敗を示す場合、本文のPID・PR・HEADまたは記録パスと理由を確認する。旧監視やslowの生存と同一性を確認し、判定不能または停止できない対象と破損した記録は保持して原因を解消する。固定monitorは同じセッションで自動再起動されると仮定しない。原因を解消した後、対話型セッションを終了して再起動し、plugin monitorによる引き継ぎと通知を確認する。
 
+旧形式の `poll-pr.js` / `poll-reviews.js` が残っている場合、常駐の再起動はそれらを停止せず、セッションの再起動が必要と報告する。次のセッションでplugin monitorが旧監視を停止して引き継ぐ。
+
 ### slow stateがrunningのまま残った場合
 
 `poll-pr-monitor.js` は対象の監視開始時に `.gh-maestro/poll-slow-test-<PR>.json` を走査する。`running` レコードのslow workerについて、endpointがdead、または記録がendpointを持たない旧形式（持ち主のいない記録として dead）の場合は、workerをkillせず `unavailable` と `SLOW_TEST_RESULT` を記録する。endpointへのI/Oがunknownの場合は状態を確定せず停止する。再実行は行わない。人間の判断が必要なときは、PR・HEAD・layerと取得できていない結果を判断材料として示す。生きたendpointと同じ `instanceId` を確認できる場合だけ、そのworkerを待つ。

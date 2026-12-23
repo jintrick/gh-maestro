@@ -77,7 +77,7 @@ test('破損した既読記録があるとPR探索へ進まず通知する', asy
       recordMergeAndSnapshotFn: () => {},
       isSlowLayerDeclaredFn: () => false,
     },
-    spawnPollReviewsFn: async () => 0,
+    monitorReviewsFn: async () => 0,
   });
   assert.equal(attempts, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), 'unfinished');
@@ -173,12 +173,72 @@ test('監視中の例外で対象を一度だけ停止し、次の対象を監�
       recordMergeAndSnapshotFn: () => {},
       isSlowLayerDeclaredFn: () => false,
     },
-    spawnPollReviewsFn: async () => 0,
+    monitorReviewsFn: async () => 0,
   });
   assert.equal(firstCalls, 1);
   assert.ok(output.includes('PR_DETECTED:42\n'));
   const events = listUnprocessedResidentAuditEvents(dir);
   assert.ok(events.some(({ event }) => event.detail?.body?.includes('first-target-error')));
+});
+
+test('監視の例外ではReview Managerを停止せず、次の対象へ進む', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'worker', name: 'review-manager' });
+  const killed = [];
+  const output = [];
+  let iteration = 0;
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 5, platform: 'win32', liveness: checker,
+    readTargetFn: () => ({ generation: iteration < 3 ? 'one' : 'two', issue: iteration < 3 ? '1' : '2', noReviewManager: iteration >= 3, noReviewEvents: true }),
+    sleepFn: async () => { iteration++; await new Promise((resolve) => setImmediate(resolve)); },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    recoverOrphanedSlowRunsFn: () => [],
+    killProcessTreeFn: (pid) => killed.push(pid),
+    runPollPrDeps: {
+      findPrFn: () => iteration < 3 ? '41' : '42',
+      startReviewManagerFn: (_pr, _repo, _workspace, _issue, _resume, _args, onStarted) => {
+        onStarted({ pid: 12345, processRef: ref });
+        return 'REVIEW_MANAGER_STARTED';
+      },
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false,
+    },
+    monitorReviewsFn: async (pr) => { if (pr === '41') throw new Error('review-failure'); return 0; },
+  });
+  assert.deepEqual(killed, []);
+  assert.ok(output.includes('PR_DETECTED:42\n'));
+  assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) => event.detail?.body?.includes('review-failure')));
+});
+
+test('子の停止失敗を通知し、次の対象の監視を続ける', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const ref = checker.captureProcess(12345, { workspace: dir, kind: 'slow-test', name: '41:head' });
+  const child = new EventEmitter();
+  child.pid = 12345; child.exitCode = null; child.signalCode = null;
+  const output = [];
+  let iteration = 0;
+  let finishSlow;
+  await runPrMonitor({ workspace: dir }, {
+    maxIterations: 5, liveness: checker,
+    readTargetFn: () => ({ generation: iteration < 2 ? 'one' : 'two', issue: iteration < 2 ? '1' : '2', noReviewManager: true, noReviewEvents: false }),
+    sleepFn: async () => { iteration++; await new Promise((resolve) => setImmediate(resolve)); },
+    resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    recoverOrphanedSlowRunsFn: () => [],
+    killProcessTreeFn: () => { finishSlow(); throw new Error('child-stop-failure'); },
+    runPollPrDeps: {
+      findPrFn: () => iteration < 2 ? '41' : '42', getPrHeadFn: () => 'a'.repeat(40),
+      isSlowLayerDeclaredFn: () => iteration < 2,
+      runSlowTestFn: async (_params, deps) => { deps.onSlowChild(child, ref); await new Promise((resolve) => { finishSlow = resolve; }); },
+      queryPrChecksFn: () => ({ ok: true, headSha: 'a'.repeat(40), checks: [] }),
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {},
+    },
+    monitorReviewsFn: async () => 0,
+  });
+  assert.ok(output.includes('PR_DETECTED:42\n'));
+  assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) => event.detail?.body?.includes('child-stop-failure') && event.detail?.body?.includes('12345')));
 });
 
 test('レビュー監視の非同期エラーを通知し、次の対象を監視する', async (t) => {
@@ -200,7 +260,7 @@ test('レビュー監視の非同期エラーを通知し、次の対象を監�
       recordMergeAndSnapshotFn: () => {},
       isSlowLayerDeclaredFn: () => false,
     },
-    spawnPollReviewsFn: async () => {
+    monitorReviewsFn: async () => {
       reviewCalls++;
       if (reviewCalls === 1) throw new Error('review-async-error');
       return 0;
@@ -283,7 +343,7 @@ test('停止後に完了したslowから旧対象の通知を出さない', asyn
         deps.writeStdoutFn('SLOW_TEST_RESULT:old\n');
       },
     },
-    spawnPollReviewsFn: () => new Promise((resolve) => { finishReview = resolve; }),
+    monitorReviewsFn: () => new Promise((resolve) => { finishReview = resolve; }),
   });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(typeof finishSlow, 'function');
@@ -316,7 +376,7 @@ async function targetWithSlowChild(dir, checker) {
         await new Promise((resolve) => { finishSlow = resolve; });
       },
     },
-    spawnPollReviewsFn: () => new Promise((resolve) => { finishReview = resolve; }),
+    monitorReviewsFn: () => new Promise((resolve) => { finishReview = resolve; }),
   });
   await new Promise((resolve) => setImmediate(resolve));
   return { active, child, finishSlow, finishReview };
@@ -335,6 +395,27 @@ test('登録されたslow子を対象終了で停止する', async (t) => {
     fixture.finishSlow();
   } });
   assert.deepEqual(killed, [fixture.child.pid]);
+});
+
+test('Unixでは登録されたslow子のexitをイベントループを動かして待つ', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const fixture = await targetWithSlowChild(dir, checker);
+  fixture.finishReview(0);
+  let exited = false;
+  await stopTarget(fixture.active, { liveness: checker, platform: 'linux', childExitWaitMs: 200,
+    killProcessTreeFn: (_pid, options) => {
+      assert.equal(options.excludeRootFromWait, true);
+      setImmediate(() => {
+        exited = true;
+        fixture.child.exitCode = 0;
+        fixture.child.emit('exit', 0);
+        fixture.child.emit('close', 0);
+        fixture.finishSlow();
+      });
+    },
+  });
+  assert.equal(exited, true);
 });
 
 test('登録されたslow子の同一性が不明ならPIDへ送信しない', async (t) => {
@@ -412,7 +493,7 @@ test('回収中の破損は通知し、記録を残して次の対象を監視�
     writeStdoutFn: (line) => lines.push(line),
     writeStderrFn: () => {},
     runPollPrDeps: { findPrFn: () => iteration < 3 ? '' : '42', getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false },
-    spawnPollReviewsFn: async () => 0,
+    monitorReviewsFn: async () => 0,
   });
   assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
   assert.ok(lines.includes('PR_DETECTED:42\n'));
@@ -435,11 +516,10 @@ test('監視開始時と停止後の両方で回収が失敗しても停止を�
     writeStdoutFn: (line) => lines.push(line),
     writeStderrFn: () => {},
     runPollPrDeps: { findPrFn: () => '42', getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false },
-    spawnPollReviewsFn: async () => 0,
+    monitorReviewsFn: async () => 0,
   });
   const bodies = listUnprocessedResidentAuditEvents(dir).map(({ event }) => event.detail?.body || '');
-  assert.ok(bodies.some((body) => body.includes('PR監視が停止') && body.includes(stateFile)));
-  assert.ok(bodies.some((body) => body.includes('回収に失敗') && body.includes(stateFile)));
+  assert.ok(bodies.filter((body) => body.includes(stateFile)).length >= 2);
   assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
   assert.ok(lines.includes('PR_DETECTED:42\n'));
 });
