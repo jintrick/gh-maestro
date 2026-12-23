@@ -158,6 +158,24 @@ test('processFindings resolves, checks prFiles patch, and separates unresolved f
   assert.equal(result.unresolved[0].status, 'unresolved_anchor');
 });
 
+test('publish preserves real HTML, ellipsis and TODO anchors and posts missing anchors at file level', () => {
+  const anchors = ['<button type="submit">{{ label }}</button>', '...', 'TODO'];
+  const calls = [];
+  const result = publish({
+    pr: 1, repo: 'o/r', headRefOid: 'abc',
+    findings: [...anchors.map((line_anchor) => finding({ line_anchor })), finding({ line_anchor: '<path>' }), finding({ line_anchor: '  ' })],
+  }, {
+    prFiles: [{ filename: 'src/foo.ts', patch: '@@ -0,0 +1,3 @@\n+' + anchors.join('\n+') }],
+    files: { 'src/foo.ts': anchors.join('\n') },
+    postInlineReviewFn: (_payload, item) => calls.push(item.resolved_line),
+    postFileReviewFn: (_payload, item) => calls.push(item.status),
+    postFinalReviewFn: () => {},
+  });
+  assert.deepEqual(calls, [1, 2, 3, 'unresolved_anchor']);
+  assert.equal(result.rejected.length, 1);
+  assert.ok(result.rejected[0].errors.includes('line_anchor is blank'));
+});
+
 test('processFindings rejects findings with missing severity without calling gh', () => {
   const f = finding();
   delete f.severity;

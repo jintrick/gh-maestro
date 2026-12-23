@@ -87,19 +87,39 @@ test('loadReviewFindings fails with exit 3 when pr does not match the requested 
   });
 });
 
-test('loadReviewFindings fails with exit 3 when a finding lacks body', () => {
+test('invalid findings remain readable and retain their original positions', () => {
   withWorkspace((dir) => {
-    const finding = validFinding();
-    delete finding.body;
-    writeManagerJson(dir, JSON.stringify(validPayload([finding])));
-    assert.throws(() => loadReviewFindings(dir, 7), (error) => error.exitCode === 3 && /findings\[0\]: body is required/.test(error.message));
+    const missingBody = validFinding();
+    delete missingBody.body;
+    const findings = [
+      validFinding({ body: 'first complete body' }),
+      validFinding({ summary: '...', body: 'rejected complete body' }),
+      validFinding({ body: 'last complete body' }),
+      null, missingBody, validFinding({ severity: 'CRITICAL' }),
+    ];
+    writeManagerJson(dir, JSON.stringify(validPayload(findings)));
+    const textResult = spawnSync(process.execPath, [SCRIPT, '--pr', '7', '--workspace', dir], { encoding: 'utf8' });
+    assert.equal(textResult.status, 0, textResult.stderr);
+    for (const body of ['first complete body', 'rejected complete body', 'last complete body']) {
+      assert.ok(textResult.stdout.includes(body));
+    }
+    assert.ok(textResult.stdout.includes('summary is blank'));
+    assert.ok(textResult.stdout.includes('finding must be an object'));
+    assert.ok(textResult.stdout.includes('body is required'));
+    assert.ok(textResult.stdout.includes('severity is invalid'));
+    const jsonResult = spawnSync(process.execPath, [SCRIPT, '--pr', '7', '--workspace', dir, '--json'], { encoding: 'utf8' });
+    assert.equal(jsonResult.status, 0, jsonResult.stderr);
+    const output = JSON.parse(jsonResult.stdout);
+    assert.deepEqual(output.findings, findings);
+    assert.deepEqual(output.rejectedFindings.map((item) => item.finding), [2, 4, 5, 6]);
+    assert.ok(output.rejectedFindings[0].errors.includes('summary is blank'));
   });
 });
 
-test('loadReviewFindings fails with exit 3 when a finding has an invalid severity', () => {
+test('loadReviewFindings rejects a non-array findings collection', () => {
   withWorkspace((dir) => {
-    writeManagerJson(dir, JSON.stringify(validPayload([validFinding({ severity: 'CRITICAL' })])));
-    assert.throws(() => loadReviewFindings(dir, 7), (error) => error.exitCode === 3 && /severity is invalid/.test(error.message));
+    writeManagerJson(dir, JSON.stringify(validPayload({})));
+    assert.throws(() => loadReviewFindings(dir, 7), (error) => error.exitCode === 3);
   });
 });
 
@@ -146,7 +166,7 @@ test('CLI exits 3 when manager.json is corrupt', () => {
   });
 });
 
-test('CLI --json prints the verified payload that start-review-manager accepts as prior findings', () => {
+test('CLI --json prints the review findings', () => {
   withWorkspace((dir) => {
     writeManagerJson(dir, JSON.stringify(validPayload([validFinding()])));
     const result = spawnSync(process.execPath, [SCRIPT, '--pr', '7', '--workspace', dir, '--json'], { encoding: 'utf8' });

@@ -172,6 +172,46 @@ test('workspace list returns a PR-level comment for a finding posted outside any
   });
 });
 
+test('workspace list keeps rejected finding identity before and after a PR comment is posted', () => {
+  withTempDir('gh-maestro-rejected-findings-', (workspace) => {
+    const base = {
+      aspect: 'Correctness', path: 'src/file.js', line_anchor: 'save()', severity: 'BLOCKER',
+      severity_rationale: 'data may be lost', body: 'await save', verified_references: ['src/file.js'],
+    };
+    const payload = {
+      pr: 7, repo: 'acme/repo', headRefOid: 'abc123',
+      findings: [{ ...base, summary: 'first' }, { ...base, summary: '...' }, { ...base, summary: 'third' }],
+    };
+    const bytes = Buffer.from(JSON.stringify(payload));
+    const artifact = reviewArtifactPath(workspace, 7, '.json');
+    fs.mkdirSync(path.dirname(artifact), { recursive: true });
+    fs.writeFileSync(artifact, bytes);
+    const marker1 = reviewFindingMarker(7, bytes, 1);
+    const marker2 = reviewFindingMarker(7, bytes, 2);
+    const marker3 = reviewFindingMarker(7, bytes, 3);
+    const graphqlExec = () => graphqlResult({ repository: { pullRequest: { reviewThreads: {
+      nodes: [threadNode({ marker: marker1 })], pageInfo: { hasNextPage: false, endCursor: null },
+    } } } });
+    const third = { id: 903, html_url: 'https://example.test/903', body: `[Correctness] BLOCKER: third\n${marker3}` };
+    const list = (comments) => threads.currentReviewManagerThreads(7, 'acme/repo', workspace, {
+      graphqlExec,
+      listComments: () => ({ status: 0, stderr: '', stdout: JSON.stringify(comments) }),
+    });
+    const before = list([third]);
+    assert.deepEqual(before.map((item) => item.finding), [1, 2, 3]);
+    assert.equal(before[0].threadId, 'PRRT_thread1');
+    assert.equal(before[1].subjectType, 'NOT_POSTED');
+    assert.equal(before[1].url, null);
+    assert.ok(before[1].rejectedReasons.includes('summary is blank'));
+    assert.equal(before[2].url, third.html_url);
+    const posted = { id: 902, html_url: 'https://example.test/902', body: `[Correctness] BLOCKER: ...\n${marker2}` };
+    const after = list([posted, third]);
+    assert.equal(after[1].subjectType, 'PR');
+    assert.equal(after[1].url, posted.html_url);
+    assert.ok(after[1].rejectedReasons.includes('summary is blank'));
+  });
+});
+
 test('workspace list still fails when a finding has neither a thread nor a PR-level comment', () => {
   withTempDir('gh-maestro-review-threads-', (workspace) => {
     fs.mkdirSync(path.join(workspace, '.gh-maestro'), { recursive: true });
