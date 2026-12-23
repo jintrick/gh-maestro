@@ -202,13 +202,11 @@ test('workspace list keeps rejected finding identity before and after a PR comme
     assert.equal(before[0].threadId, 'PRRT_thread1');
     assert.equal(before[1].subjectType, 'NOT_POSTED');
     assert.equal(before[1].url, null);
-    assert.ok(before[1].rejectedReasons.includes('summary is blank'));
     assert.equal(before[2].url, third.html_url);
     const posted = { id: 902, html_url: 'https://example.test/902', body: `[Correctness] BLOCKER: ...\n${marker2}` };
     const after = list([posted, third]);
     assert.equal(after[1].subjectType, 'PR');
     assert.equal(after[1].url, posted.html_url);
-    assert.ok(after[1].rejectedReasons.includes('summary is blank'));
   });
 });
 

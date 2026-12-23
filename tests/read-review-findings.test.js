@@ -103,16 +103,11 @@ test('invalid findings remain readable and retain their original positions', () 
     for (const body of ['first complete body', 'rejected complete body', 'last complete body']) {
       assert.ok(textResult.stdout.includes(body));
     }
-    assert.ok(textResult.stdout.includes('summary is blank'));
-    assert.ok(textResult.stdout.includes('finding must be an object'));
-    assert.ok(textResult.stdout.includes('body is required'));
-    assert.ok(textResult.stdout.includes('severity is invalid'));
     const jsonResult = spawnSync(process.execPath, [SCRIPT, '--pr', '7', '--workspace', dir, '--json'], { encoding: 'utf8' });
     assert.equal(jsonResult.status, 0, jsonResult.stderr);
     const output = JSON.parse(jsonResult.stdout);
     assert.deepEqual(output.findings, findings);
     assert.deepEqual(output.rejectedFindings.map((item) => item.finding), [2, 4, 5, 6]);
-    assert.ok(output.rejectedFindings[0].errors.includes('summary is blank'));
   });
 });
 

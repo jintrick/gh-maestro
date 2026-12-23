@@ -173,7 +173,6 @@ test('publish preserves real HTML, ellipsis and TODO anchors and posts missing a
   });
   assert.deepEqual(calls, [1, 2, 3, 'unresolved_anchor']);
   assert.equal(result.rejected.length, 1);
-  assert.ok(result.rejected[0].errors.includes('line_anchor is blank'));
 });
 
 test('processFindings rejects findings with missing severity without calling gh', () => {

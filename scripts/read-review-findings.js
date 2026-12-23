@@ -161,7 +161,8 @@ function formatText(payload, generationState, rejected = []) {
     if (finding && typeof finding === 'object' && !Array.isArray(finding)) {
       for (const [key, value] of Object.entries(finding)) {
         const rendered = typeof value === 'string' ? value : JSON.stringify(value);
-        lines.push(`- ${key}: ${rendered}`);
+        if (key === 'body') lines.push('- body:', '', rendered);
+        else lines.push(`- ${key}: ${rendered}`);
       }
     } else {
       lines.push(`- 内容: ${JSON.stringify(finding)}`);
