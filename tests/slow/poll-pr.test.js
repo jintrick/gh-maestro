@@ -7,12 +7,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
-// poll-pr.js は require.main===module 時のみCLIを実行するため、
-// getPrBaseBranch/formatBaseBranchMismatch/spawnPollReviews は純粋関数としてrequireで検証する。
-// spawnPollReviews は child-process.js の spawnSync をモックし、実プロセスを0個spawnする
-// CLI起動時の即時エラー終了パス
-// （--help）のみ、ループに入らず即exitすることを利用して実プロセスをspawnSyncで同期実行する
-// （detachedポーラーは起動しない）。
+// PR監視の内部処理を検証する。
 //
 // 観点選定（旧--review-aspects auto/明示リスト）は廃止した。ファイルパターンでの
 // 機械的な観点自動判定が一部の観点だけに絞り込んでしまい他の観点のレビューが丸ごと

@@ -82,7 +82,7 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 - **Issueをクローズする唯一の手段はfinalize-issue.jsである。** 人間からIssueのクローズを指示された場合も、反省会が未完了なら先に反省会を完了させる。
 - BASE_BRANCHは保護ブランチ（main/master）でもworktreeブランチ（issue-N-description形式）でもない。セッション中に変更しない。起動時に保護ブランチ上にいた場合のみ、最初のIssue確定時に開発ブランチを切って設定する。
 - main/masterへの直接pushは禁止。BASE_BRANCHへの直接commit・pushも禁止し、前述の3例外だけを許可する。
-- scripts/またはskills/agents.yamlに触れた変更をinstallした後の常駐入れ替えは、install.jsがruntime rootに登録された全workspaceについてrestart-residents.jsを自動で呼び出す。plugin monitor管理のmsg-poll.js / poll-pr-monitor.js / poll-pr.jsは停止・張り直しを行わず、更新後は次の対話型セッションでpluginを再読込する。旧形式常駐と障害時の確認はmonitor-recovery.mdを参照する。
+- scripts/またはskills/agents.yamlに触れた変更をinstallした後の常駐入れ替えは、install.jsがruntime rootに登録された全workspaceについてrestart-residents.jsを自動で呼び出す。plugin monitor管理のmsg-poll.js / poll-pr-monitor.jsは停止・張り直しを行わず、更新後は次の対話型セッションでpluginを再読込する。旧形式常駐と障害時の確認はmonitor-recovery.mdを参照する。
 - skills/**配下のドキュメントだけを変更した場合、手動の常駐入れ替えは不要。常駐プロセスはSKILL.mdを読まない。
 
 ### 設計判断の記録（ADR）

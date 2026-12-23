@@ -4,7 +4,6 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  main,
   isValidCommentId,
   isValidPrCommentId,
   buildPrCommentRelayEvents,
@@ -349,60 +348,10 @@ test('extractTestDeclaration: 形式不正や欠落のあるコメントを安�
   assert.equal(extractTestDeclaration(123), null);
 });
 
-// ── CLI: workspace 解決（サブプロセス経由） ─────────────────────────────────
-// workspace 解決は gh 呼び出しより前に行われるため、この検証だけなら実 gh 呼び出しは発生しない。
-
 const path = require('path');
-const { spawnSync } = require('child_process');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
-
-const pollReviewsScript = path.join(__dirname, '../scripts/poll-reviews.js');
 const tempDirScope = createTempDirScope();
-
 test.after(() => tempDirScope.cleanup());
-
-// ── CLI 引数境界テスト ───────────────────────────────────────────────────
-
-test('CLI: 未知のフラグを指定すると非ゼロで exit', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '12', '--unknown-flag'], { encoding: 'utf8' });
-  assert.notEqual(res.status, 0);
-  assert.ok(res.stderr.includes('未知の引数') || res.stderr.includes('--unknown-flag'));
-});
-
-test('CLI: --no-review-manager は未知フラグとして拒否される', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '--no-review-manager'], { encoding: 'utf8' });
-  assert.equal(res.status, 1);
-  assert.ok(res.stderr.includes('--no-review-manager') || res.stderr.includes('未知の引数'));
-});
-
-test('CLI: --no-review-events は未知フラグにならずパースされる', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '--no-review-events'], { encoding: 'utf8' });
-  assert.equal(res.status, 1);
-  assert.ok(res.stderr.includes('poll-reviews: 位置引数が必要です'));
-});
-
-test('CLI: 子プロセス起動で --no-review-events 引数が runPollReviews まで渡る', () => {
-  const probe = `
-    const { main } = require(${JSON.stringify(pollReviewsScript)});
-    main(['100', '/test/workspace', '--no-review-events'], {
-      resolveWorkspaceFn: (w) => w,
-      liveness: { watchParent: () => () => true },
-      registerProcessFn: () => {},
-      registerSignalHandlers: false,
-      pollReviewsStateFilesFn: () => ({ files: [] }),
-      runPollReviewsFn: async (params) => {
-        process.stdout.write(JSON.stringify(params));
-        return { exitCode: 0 };
-      },
-    });
-  `;
-  const res = spawnSync(process.execPath, ['-e', probe], { encoding: 'utf8' });
-  assert.equal(res.status, 0);
-  const parsed = JSON.parse(res.stdout);
-  assert.equal(parsed.noReviewEvents, true);
-  assert.equal(parsed.pr, '100');
-  assert.equal(parsed.workspace, '/test/workspace');
-});
 
 // ── runPollReviews: --no-review-events 振る舞い ────────────────────────────
 

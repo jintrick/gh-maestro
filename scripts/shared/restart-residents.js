@@ -6,8 +6,6 @@
 // 同じ検証済み registry 情報から現行スクリプトを立ち上げるために使う。PID registry
 // の生存確認だけでkill対象を決めず、停止直前にもOS資源参照の同一性を確認する。
 //
-// poll-pr.js は poll-reviews.js を子プロセスとして起動するため、両方が登録されて
-// いた場合は poll-reviews.js を単独で二重起動しない。msg-poll.js と poll-pr.js は
 // stdout が呼び出し元の Monitor へ届く契約を持つため、旧形式の通常Monitor常駐はdetached
 // 起動せず、停止後にMonitorから同じ引数で張り直すコマンドを返す。現行plugin monitorは
 // pluginのセッションライフサイクルが正本なので通常のinstall/resetでは保持する。
@@ -590,6 +588,10 @@ function restartResidents(workspace, opts = {}) {
   for (const entry of entriesToRestart) {
     const spec = specForScript(entry.script);
     try {
+      if (spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js') {
+        plans.set(entry, { ok: true });
+        continue;
+      }
       const built = buildRestartArgs(spec, entry, workspace, hooks, opts);
       plans.set(entry, {
         ok: true,
@@ -631,23 +633,14 @@ function restartResidents(workspace, opts = {}) {
     }
   }
 
-  const pollPrWasScheduled = () => ['monitor-required', 'plugin-managed']
-    .includes(resultByScript.get('poll-pr.js').status);
   for (const spec of RESIDENT_SPECS) {
     const result = resultByScript.get(spec.script);
     const oldEntries = entriesByScript.get(spec.script) || [];
     if (result.status !== 'pending') continue;
 
-    // poll-pr が新しい poll-reviews を子として起動するため、旧構成に両方が
-    // 登録されていた場合は、poll-reviewsを単独spawnして二重監視を作らない。
-    const pollPrEntries = allEntriesByScript.get('poll-pr.js') || [];
-    if (spec.script === 'poll-reviews.js'
-      && pollPrEntries.length === oldEntries.length
-      && pollPrEntries.length > 0
-      && pollPrWasScheduled()) {
-      result.status = 'delegated';
-      result.monitorScript = 'poll-pr.js';
-      result.reason = 'poll-pr.js が現行コードで子プロセスとして起動する';
+    if (spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js') {
+      result.status = 'session-restart-required';
+      result.reason = '旧PR監視を停止しました。対話型セッションでplugin monitorを起動してください';
       continue;
     }
 
@@ -694,6 +687,10 @@ function sessionRestartReason(results) {
   }
   if (results.some((result) => result.script === 'msg-poll.js' && result.pluginManaged)) {
     reasons.push('plugin monitor の msg-poll.js は起動中のコードのまま動いています');
+  }
+  if (results.some((result) => ['poll-pr.js', 'poll-reviews.js'].includes(result.script)
+      && result.status === 'session-restart-required')) {
+    reasons.push('旧PR監視を停止しました');
   }
   return reasons.length > 0 ? reasons.join(' / ') : null;
 }

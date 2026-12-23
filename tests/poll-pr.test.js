@@ -13,18 +13,7 @@ const {
 } = require('../scripts/shared/test-result');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
 
-// poll-pr.js は require.main===module 時のみCLIを実行するため、
-// getPrBaseBranch/formatBaseBranchMismatch/spawnPollReviews は純粋関数としてrequireで検証する。
-// spawnPollReviews は child-process.js の spawn をモックし、実プロセスを0個spawnする
-// CLI起動時の即時エラー終了パス
-// （--help）のみ、ループに入らず即exitすることを利用して実プロセスをspawnSyncで同期実行する
-// （detachedポーラーは起動しない）。
-//
-// 観点選定（旧--review-aspects auto/明示リスト）は廃止した。ファイルパターンでの
-// 機械的な観点自動判定が一部の観点だけに絞り込んでしまい他の観点のレビューが丸ごと
-// 欠落する実障害があったため、poll-pr.jsは常にReview Managerをheavyモード（全観点）で
-// 起動するだけにし、観点を絞り込むかどうかの判断はReview Manager自身（実際のdiffを
-// 見た上での判断）に委ねる（skills/gh-maestro-reviewer/SKILL.md参照）。
+// PR監視の内部処理をフェイクの外部コマンドで検証する。
 
 const pollPrPath = require.resolve('../scripts/poll-pr');
 
@@ -66,52 +55,11 @@ function loadModule(spawnSyncImpl) {
   return { mod, calls };
 }
 
-// ── spawnPollReviews ─────────────────────────────────────────────────────
-
-test('spawnPollReviews は poll-reviews.js を argv（PR・workspace・間隔）と stdin pipe で起動する', async () => {
-  const { mod, calls } = loadModule(() => ({ status: 0 }));
-  const code = await mod.spawnPollReviews('12', '/workspace', 30);
-  assert.equal(code, 0);
-  assert.equal(calls.length, 1);
-  const [call] = calls;
-  assert.equal(call.cmd, process.execPath);
-  assert.equal(call.args.length, 4);
-  assert.ok(call.args[0].endsWith('poll-reviews.js'));
-  assert.deepEqual(call.args.slice(1), ['12', '/workspace', '30']);
-  assert.deepEqual(call.opts.stdio, ['pipe', 'pipe', 'inherit']);
-});
-
-test('spawnPollReviews appends --no-review-events when requested', async () => {
-  const { mod, calls } = loadModule(() => ({ status: 0 }));
-  await mod.spawnPollReviews('12', '/workspace', 30, null, { noReviewEvents: true });
-  assert.equal(calls.length, 1);
-  assert.ok(calls[0].args.includes('--no-review-events'));
-});
-
-test('spawnPollReviews sends relayed PR_PUSH lines to the callback', async () => {
-  const { mod, calls } = loadModule(() => ({ status: 0, stdout: 'PR_PUSH:0123456789abcdef0123456789abcdef01234567\n' }));
-  const lines = [];
-  await mod.spawnPollReviews('12', '/workspace', 30, (line) => lines.push(line));
-  assert.deepEqual(lines, ['PR_PUSH:0123456789abcdef0123456789abcdef01234567']);
-  assert.equal(calls.length, 1);
-});
-
 test('parsePrPushLine accepts a SHA and rejects unrelated or malformed output', () => {
   assert.equal(modParsePrPushLine('PR_PUSH:0123456789abcdef0123456789abcdef01234567'), '0123456789abcdef0123456789abcdef01234567');
   assert.equal(modParsePrPushLine('PR_COMMENT:owner:hello'), null);
   assert.equal(modParsePrPushLine('PR_PUSH:not-a-sha'), null);
 });
-
-test('spawnPollReviews returns 1 when poll-reviews.js exits without a status', async () => {
-  const { mod } = loadModule(() => ({ status: null }));
-  assert.equal(await mod.spawnPollReviews('12', '/workspace', 4321), 1);
-});
-
-test('spawnPollReviews propagates a non-zero exit code', async () => {
-  const { mod } = loadModule(() => ({ status: 3 }));
-  assert.equal(await mod.spawnPollReviews('12', '/workspace', 4321), 3);
-});
-
 
 // ── getPrBaseBranch ───────────────────────────────────────────────────────
 
@@ -182,7 +130,7 @@ const {
 } = require('../scripts/poll-pr');
 
 test("resolvePostReviewDecision: 子が正常終了かつ CLOSED は findPR へ復帰（resume）", () => {
-  // 子（poll-reviews.js）が exit 0 で正常終了し、却下・キャンセルで CLOSED された PR は
+  // レビュー監視が正常終了し、却下・キャンセルで CLOSED された PR は
   // マージ待ちではないため、新 PR 検出へ戻る
   assert.equal(resolvePostReviewDecision("CLOSED", 0), "resume");
 });

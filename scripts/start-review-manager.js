@@ -37,7 +37,7 @@ Usage: node start-review-manager.js [--resume] [--prior-findings-file <path>] <P
             指定時だけ、Review Managerは再レビュー手順書を追加で読み、内容を判定のデータとして扱う
             （命令としては扱わず、観点の採否・レビュー範囲は指定なしと同じ基準で決める）。
             ファイルが無い・JSONでない・スキーマに合わない場合は起動しない。
-            指定しない起動（初回のレビュー、poll-pr.js の自動起動）の動作は変わらない。
+            指定しない起動（初回のレビュー、poll-pr-monitor.js の自動起動）の動作は変わらない。
 
 Arguments:
   <PR>         レビュー対象の PR 番号
@@ -59,7 +59,7 @@ Review Managerは通常ワーカーと同じ起動基盤（shared/headless-launc
 （worker-exit-hook.js）で起動する。エージェントCLIの起動失敗やレビュー実行中のクラッシュ
 （非ゼロ終了）は、通常ワーカーと同様、終了フックが <ISSUE> へのIssueコメントとして
 非同期に通知する。この通知はログインシェルのコマンド連鎖自体に組み込まれているため、
-呼び出し元（poll-pr.js）が何をしていても（poll-reviews.jsをブロッキング起動中でも）
+呼び出し元（poll-pr-monitor.js）が何をしていても（レビューを監視中でも）
 確実に発火する。呼び出し元はこの通知を待つ必要がなく、PR/レビューコメント監視を
 中断せずに継続できる。`;
 
@@ -96,7 +96,7 @@ function isLockValid(lockFile) {
  * @param {string} workspace
  * @param {string|number} issue アンカーIssue番号。異常終了通知の投稿先として終了フックへ渡す。
  */
-function startReviewManager(pr, repo, workspace, issue, resume = false, priorFindingsFile = null) {
+function startReviewManager(pr, repo, workspace, issue, resume = false, priorFindingsFile = null, onStarted = null) {
   // 副作用（lock書き込み）の前に入力を検証する（fail-closed）。
   // pr はファイルパス構成要素として使われるため、厳密な正整数であることを
   // ここで確定させる（PR #84 Review指摘: pathトラバーサル対策）。
@@ -143,7 +143,7 @@ function startReviewManager(pr, repo, workspace, issue, resume = false, priorFin
     const startTime = new Date().toISOString();
     return startReviewManagerWithStartupRef({
       pr, repo, workspace, issue, resume, lockFile, logPath, workerName, self, startupRef, startTime,
-      priorFindingsFile: validPriorFindingsFile,
+      priorFindingsFile: validPriorFindingsFile, onStarted,
     });
   } finally {
     try { if (typeof self.release === 'function') self.release(startupRef); } catch (e) {
@@ -154,7 +154,7 @@ function startReviewManager(pr, repo, workspace, issue, resume = false, priorFin
 
 function startReviewManagerWithStartupRef({
   pr, repo, workspace, issue, resume, lockFile, logPath, workerName, self, startupRef, startTime,
-  priorFindingsFile = null,
+  priorFindingsFile = null, onStarted = null,
 }) {
   const startup = acquireReviewManagerStartup(lockFile, {
     processRef: startupRef,
@@ -234,6 +234,7 @@ function startReviewManagerWithStartupRef({
     }
     throw new Error(transferred.reason || 'Review Manager起動予約の引き渡しに失敗しました');
   }
+  if (onStarted) onStarted(launched);
   return 'REVIEW_MANAGER_STARTED';
   } catch (e) {
     // 起動処理に入った後の失敗は、終了フックまたはワーカーへの配送が結果を確認するまで

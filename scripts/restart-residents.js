@@ -19,27 +19,27 @@ Options:
   --help, -h          このヘルプを表示する
 
 対象:
-  msg-poll.js（orchestrator）/ poll-pr.js / poll-reviews.js
+  msg-poll.js（orchestrator）と旧PR監視のregistry
   旧版の worker-supervisor.js（inbox-supervisor.js）は検出だけ行い、停止しない。
   稼働中の場合は、--plugin-monitor の無い msg-poll.js も停止しない。
   --restart-status-pane指定時は、status-pane registryに記録された監視ペインも対象。
   旧socketの消滅を確実に判定できない、または現在環境を取得できない場合は、registryを保持して停止する。
 
 Output (stdout):
-  RESIDENT script=<name> status=plugin-managed|monitor-required|delegated|not-running|session-restart-required|failed ...
+  RESIDENT script=<name> status=plugin-managed|monitor-required|not-running|session-restart-required|failed ...
   STATUS_PANE status=replaced|not-running|unavailable|failed oldPaneId=<id> newPaneId=<id> verified=<bool>
   MONITOR_REATTACH_REQUIRED script=<name> command=<command>
   SESSION_RESTART_REQUIRED workspace=<path> reason=<理由>
-                      旧版の配送常駐か plugin 管理の msg-poll.js が稼働中の場合に出力する。
+                      旧版の配送常駐、plugin 管理の msg-poll.js、または旧PR監視の停止時に出力する。
                       そのワークスペースのセッションを起動し直すと現行コードになる。
                       終了コードには影響しない。
-  旧形式のMonitor常駐は停止後にdetached起動せず、上記の再接続指示を必ず実行する。
+  旧形式の受信監視は停止後にdetached起動せず、上記の再接続指示を実行する。
   --plugin-monitorを含む現行endpoint常駐はplugin monitorが管理するため停止・再起動しない。
-  poll-pr.js が poll-reviews.js を子として起動する構成では、後者は delegated と出力する。
+  旧PR監視を停止した場合、対話型セッションの再起動を要求する。
 
 副作用:
   PIDとOS資源参照の同一性を確認できた対象だけを停止する。常駐は起動せず、旧形式の
-  Monitor常駐はMonitorからの再接続を要求する。
+  受信監視はMonitorからの再接続を、旧PR監視はセッションの再起動を要求する。
   registryの読み取り・停止に失敗した場合は、未確認のプロセスを削除せず終了コード1を返す。`;
 
 /**
