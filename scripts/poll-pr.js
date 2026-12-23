@@ -1,19 +1,5 @@
 #!/usr/bin/env node
-// Usage: node poll-pr.js <ISSUE> [--workspace <path>] [--base-branch <branch>] [INTERVAL_SECONDS]
-// Polls until a PR for the given issue is found, then launches the reviewer
-// (全観点。観点を絞り込むかどうかの判断はReview Manager自身が実際のdiffを見て行う —
-// オーケストレーターや機械的ロジックが観点を絞り込むことはしない）
-// and bridges into poll-reviews.js as a child process. Prints:
-//   PR_BASE_MISMATCH:<PR>:<expected>:<actual>  (only when --base-branch and actual base branch mismatch)
-//   PR_DETECTED:<number>
-//   REVIEW_MANAGER_STARTED:<number> | REVIEW_MANAGER_ALREADY_RUNNING:<number> |
-//   REVIEW_MANAGER_ALREADY_CLAIMED:<number>
-//   ...poll-reviews.js の出力がそのまま続く（REVIEW_COMMENT / PR_COMMENT / PR_REVIEW / PR_PUSH / PR_MERGED / PR_CLOSED / POLL_ERROR / POLL_RECOVERED）。
-//   軽量PR以外では、PR_PUSHを受け取るたびそのSHAのslow層を非同期で予約する（テスト層にslowが宣言されている場合だけ）。
-//   GitHub checksは軽量PR以外で現在HEADを定期確認し、CI_CHECK_*通知を出す。
-//   Review Managerの起動後のクラッシュ（エージェントCLI起動失敗等）は、本スクリプトの
-//   出力ではなく、通常ワーカーと同じ終了フック経由でIssueコメントとして非同期に通知される
-//   （start-review-manager.js参照）。本スクリプトはそれを待たずPR/レビュー監視を継続する。
+// Issueに紐づくPRの検出、slow層の予約、CI監視を提供する内部モジュール。
 'use strict';
 
 const path = require('path');
@@ -22,8 +8,6 @@ const { spawn, spawnSync } = require('./shared/child-process');
 const { startReviewManager } = require('./start-review-manager');
 const { waitChildExit } = require('./shared/child-wait');
 const { killProcessTree } = require('./shared/kill-tree');
-const { parseFlags } = require('./shared/workspace');
-const { resolveRepo } = require('./shared/repo');
 const { SHA_RE, readPrHead } = require('./shared/pr-view');
 const { queryPrChecks } = require('./shared/pr-checks');
 const { resolveGitHead } = require('./shared/git-head');
@@ -42,137 +26,12 @@ const {
   publicTestReason,
 } = require('./shared/test-result');
 const { declareTestResult } = require('./declare-test-result');
-const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
 const { resolveTestConfig } = require('./shared/resolve-config');
 const { postCycleSnapshot } = require('./shared/cycle-snapshot');
 const { ARTIFACTS, recordPath } = require('./shared/record-paths');
-const {
-  registerProcess,
-  cleanup: lifecycleCleanup,
-} = require('./process-lifecycle');
 const processLiveness = require('./shared/process-liveness');
-
-const USAGE = `poll-pr.js — Issue に対応する PR を検出し、検出時にレビュアーを起動し、
-その後 poll-reviews.js に処理を橋渡ししてレビュー監視を続行し、GitHub checksも監視する
-
-Usage: node poll-pr.js <ISSUE> [--workspace <path>] [--base-branch <branch>] [INTERVAL_SECONDS]
-
-Arguments:
-  <ISSUE>             対象の Issue 番号（必須）
-  [INTERVAL_SECONDS]  ポーリング間隔（秒、デフォルト 30）
-
-Options:
-  --no-review-manager        PR検出時に Review Manager を起動せず、レビュー監視だけを再開する。
-                             既にレビュー済み／再レビュー不要な状態で poll-pr.js を再起動するときに使う
-                             （再起動のたびにレビューを蒸し返すのを防ぐ）。
-  --no-review-events         inline review comments・formal reviews のAPI監視を行わない。軽量PRでは --no-review-manager と併用し、slow層とGitHub checks監視も行わない。
-  --workspace <path>         ワークスペースパス（省略時は環境変数またはCWDから解決）
-  --base-branch <branch>     期待するベースブランチ名（省略時はベースブランチ検証をスキップ）
-  --plugin-monitor            Claude Code plugin monitor から起動されたことをregistryへ記録する
-
-Output (stdout):
-  PR_BASE_MISMATCH:<PR>:<expected>:<actual>  ベースブランチ不一致を検出（--base-branch指定時のみ）
-  PR_DETECTED:<PR>                     PR を検出した
-  REVIEW_MANAGER_STARTED:<PR>          Review Manager を起動した
-  REVIEW_MANAGER_ALREADY_RUNNING:<PR>  Review Manager は既に稼働中
-  REVIEW_MANAGER_ALREADY_CLAIMED:<PR>  このPRの自動Review Manager起動は既にclaim済みのためスキップした
-  PR_CLOSED_RESUMED:<PR>               監視していたPRがクローズされ、新PR検出に復帰した
-  SLOW_TEST_STARTED:<json>             通常PRのslow層を非同期で開始した
-  SLOW_TEST_RESULT:<json>              通常PRのslow層の完了または失敗を記録した
-  CI_CHECK_FAILED:<json>               現在HEADで失敗したGitHub checkを検出した
-  CI_CHECKS_COMPLETE:<json>             現在HEADの全GitHub checkが完了した
-  CI_CHECKS_EMPTY:<json>                現在HEADにGitHub checkが無い
-  CI_CHECKS_UNAVAILABLE:<json>          GitHub checkの取得に失敗した
-  以降、poll-reviews.js を子プロセスとして起動し、その標準出力（REVIEW_COMMENT/PR_COMMENT/
-  PR_REVIEW/PR_PUSH/PR_MERGED/PR_CLOSED）をそのまま中継する。PR_PUSHを受け取ったHEADごとに
-  slow層を非同期で予約し、同じPR/HEAD/layerはstate予約で二重実行しない。テスト層の宣言（.gh-maestro/config.json
-  の test.layers）にslowが無いプロジェクトでは、slow層を予約しない。poll-reviews.js が正常終了
-  （exit 0）かつ PR_CLOSED で終了したときは、新 PR の検出（findPR ループ）へ復帰して監視を
-  継続する。子が非ゼロ終了・シグナル終了（SIGKILL等）した場合は PR 状態に関わらず、
-  その終了コードでこのプロセスも終了して監視停止を通知する（子自身の exit 通知が実行できなくても
-  親が異常終了通知で監視停止を届ける）。それ以外（MERGED 等・正常終了）も、その終了コードで
-  このプロセスを終了する。
-  Review Manager起動後のクラッシュはこの標準出力では通知されない（start-review-manager.js
-  参照。Issueコメントとして別経路で届く）。PR/レビュー監視はそれとは独立して継続する。
-
-PR が見つかるまでブロックし、見つけたら必要に応じて Review Manager(start-review-manager.js)を
-全観点で起動し（skills/gh-maestro-reviewer/SKILL.md参照）、続けて poll-reviews.js を
-子プロセスとして起動してPR状態監視を引き継ぐ。通常PRではGitHub checksを定期取得し、
-PR_PUSH後は新しいHEADをすぐ照会する。Review Managerを起動しない軽量経路
-（--no-review-manager と --no-review-events の併用）では、slow層とGitHub checks監視を行わない。
-その他のReview Managerを起動しない経路（復旧・revert等）では、slow層とGitHub checks監視を維持する。
-観点を絞り込む判断はReview Manager自身が実際のdiffを見た上で行う（本スクリプトは
-ファイルパターン等による機械的な観点選定を一切行わない）。slow層は対象worktreeで非同期実行し、
-通常PRではPR検出後と修正pushごとに予約し、完了時に層別成果物と申告コメントを更新する。
-poll-pr-monitor.jsの子プロセスとして起動され、stdinのEOFで親の終了を検知してregistryを
-解除し自動exitする。`;
-
-/**
- * poll-reviews.js を子プロセスとして起動し、その標準出力/標準エラーを自プロセスへ
- * 中継しながら終了を待つ。シェルのパイプ+ループではなくNode内の子プロセスとして
- * 起動することで、サブシェルの変数スコープ問題を避ける（Issue #111）。
- *
- * @param {string} pr
- * @param {string} workspace
- * @param {string|number} [intervalSeconds]
- * @param {(line:string)=>void} [onOutputLine] poll-reviews.jsのstdoutを受け取るcallback
- * @param {{noReviewEvents?:boolean}} [options]
- * @returns {Promise<number>} poll-reviews.js の終了コード（不明な場合は1）
- */
-function spawnPollReviews(pr, workspace, intervalSeconds = 30, onOutputLine, options = {}) {
-  const args = [path.join(__dirname, 'poll-reviews.js'), String(pr), workspace, String(intervalSeconds)];
-  if (options && options.noReviewEvents) {
-    args.push('--no-review-events');
-  }
-  let child;
-  try {
-    const childLiveness = processLiveness.createChildLivenessEnv({
-      env: process.env,
-      workspace,
-      kind: 'pr-job-child',
-      name: `poll-reviews:${pr}`,
-    });
-    child = spawn(process.execPath, args, {
-      env: childLiveness.env,
-      stdio: ['pipe', 'pipe', 'inherit'],
-    });
-  } catch {
-    return Promise.resolve(1);
-  }
-
-  if (child && child.stdout && typeof child.stdout.on === 'function') {
-    let buffer = '';
-    const relayLine = (line) => {
-      process.stdout.write(`${line}\n`);
-      if (onOutputLine) onOutputLine(line);
-    };
-    child.stdout.on('data', (chunk) => {
-      buffer += String(chunk);
-      let newlineIndex = buffer.indexOf('\n');
-      while (newlineIndex >= 0) {
-        relayLine(buffer.slice(0, newlineIndex).replace(/\r$/, ''));
-        buffer = buffer.slice(newlineIndex + 1);
-        newlineIndex = buffer.indexOf('\n');
-      }
-    });
-    child.stdout.on('end', () => {
-      if (buffer) relayLine(buffer.replace(/\r$/, ''));
-      buffer = '';
-    });
-  }
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (code) => {
-      if (settled) return;
-      settled = true;
-      resolve(typeof code === 'number' ? code : 1);
-    };
-    child.on('close', finish);
-    child.on('error', () => finish(1));
-  });
-}
+const GH_TIMEOUT_MS = 30000;
 
 /**
  * Review Manager を起動してよい PR 番号を返す（無ければ空文字列）。下書き（isDraft）は除外する。
@@ -186,7 +45,7 @@ function spawnPollReviews(pr, workspace, intervalSeconds = 30, onOutputLine, opt
 function findReviewablePr({ repo, issue }, spawnSyncFn = spawnSync) {
   const listOpenPrs = (extraArgs) => {
     const r = spawnSyncFn('gh', ['pr', 'list', '--repo', repo, '--state', 'open', ...extraArgs,
-      '--json', 'number,body,isDraft'], { encoding: 'utf8' });
+      '--json', 'number,body,isDraft'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
     if (!r || r.error || r.status !== 0) return [];
     try {
       const parsed = JSON.parse(String(r.stdout || '[]'));
@@ -204,12 +63,6 @@ function findReviewablePr({ repo, issue }, spawnSyncFn = spawnSync) {
   const byBody = reviewable(listOpenPrs([]))
     .filter((pr) => typeof pr.body === 'string' && pr.body.includes(`#${issue}`));
   return byBody.length > 0 ? String(byBody[0].number) : '';
-}
-
-function parsePrPushLine(line) {
-  if (typeof line !== 'string' || !line.startsWith('PR_PUSH:')) return null;
-  const headSha = line.slice('PR_PUSH:'.length).trim();
-  return /^[0-9a-fA-F]{7,40}$/.test(headSha) ? headSha : null;
 }
 
 function getPrHead(pr, repo, deps = {}) {
@@ -322,7 +175,13 @@ function updateSlowRun(statePath, runKey, update) {
   });
 }
 
+function isUnstartedSlowRun(entry) {
+  return typeof entry.startedAt === 'string' && !Number.isNaN(Date.parse(entry.startedAt))
+    && !Object.hasOwn(entry, 'pid') && !Object.hasOwn(entry, 'resourceKey') && !Object.hasOwn(entry, 'instanceId');
+}
+
 function orphanedSlowRunReason(entry, deps = {}) {
+  if (isUnstartedSlowRun(entry)) return 'slow-worker-exited-without-result';
   const checker = deps.liveness || processLiveness;
   const state = checker.observe(checker.readRef(entry));
   if (state === 'alive') return null;
@@ -331,18 +190,12 @@ function orphanedSlowRunReason(entry, deps = {}) {
 }
 
 /**
- * 親 poll-pr が停止した後に残った slow state の running レコードを回収する。
- * slow worker は poll-pr の子プロセスとして生存期間を共有するため、endpointがdead、
- * またはendpointを持たない旧形式（持ち主のいない記録）の running は再実行せず unavailable
- * へ確定する。endpointがunknownの場合は停止せず報告し、別プロセスをkillしない。
+ * running のslow実行を列挙する。破損や読み取り失敗は呼び出し元に伝える。
  */
-function recoverOrphanedSlowRuns(workspace, deps = {}) {
+function listRunningSlowRuns(workspace, deps = {}) {
   const slowDir = path.join(workspace, '.gh-maestro');
   const readdirFn = deps.readdirFn || fs.readdirSync;
   const readStateFn = deps.readSlowStateFn || readSlowState;
-  const updateRunFn = deps.updateSlowRunFn || updateSlowRun;
-  const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
-  const nowFn = deps.nowFn || (() => new Date().toISOString());
   let files;
   try {
     files = readdirFn(slowDir);
@@ -351,78 +204,85 @@ function recoverOrphanedSlowRuns(workspace, deps = {}) {
     throw new Error(`slow state ディレクトリを読み取れません: ${slowDir}: ${error.message}`, { cause: error });
   }
 
-  const recovered = [];
+  const runs = [];
   for (const file of files.filter((name) => /^poll-slow-test-[1-9][0-9]*\.json$/.test(name))) {
-    const match = file.match(/^poll-slow-test-([1-9][0-9]*)\.json$/);
-    const pr = match[1];
+    const pr = file.match(/^poll-slow-test-([1-9][0-9]*)\.json$/)[1];
     const statePath = path.join(slowDir, file);
     let state;
-    try {
-      state = readStateFn(statePath);
-    } catch (error) {
+    try { state = readStateFn(statePath); } catch (error) {
       throw new Error(`slow state を読み取れません: ${statePath}: ${error.message}`, { cause: error });
     }
     for (const [runKey, entry] of Object.entries(state.runs)) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         throw new Error(`slow state run の形式が不正です: ${statePath}#${runKey}`);
       }
-      if (entry.status !== 'running') continue;
-      const reason = orphanedSlowRunReason(entry, deps);
-      if (!reason) continue;
-
-      const headSha = entry.testedHead || (runKey === SLOW_UNKNOWN_HEAD_KEY ? null : runKey);
-      const logPath = entry.logPath || slowLogPath(workspace, pr, headSha);
-      let target = null;
-      if (typeof entry.worktree === 'string' && entry.worktree !== '') {
-        try {
-          if (fs.statSync(entry.worktree).isDirectory()) target = { worktree: entry.worktree };
-        } catch {}
-      }
-      let logError;
-      try { appendSlowFailureLog(logPath, reason); } catch (error) { logError = error.message; }
-      const result = {
-        status: 'unavailable',
-        ...(headSha ? { testedHead: headSha } : {}),
-        command: publicTestCommand('slow', 'partial'),
-        reason: publicTestReason(reason),
-        executionLogPath: logPath,
-        artifactPath: writeUnavailableLayer(target, headSha, logPath, reason, deps) || statePath,
-        statePath,
-        error: reason,
-        ...(logError ? { logError } : {}),
-      };
-      const completedAt = nowFn();
-      updateRunFn(statePath, runKey, {
-        status: 'unavailable',
-        completedAt,
-        logPath,
-        result,
-        ...(logError ? { logError } : {}),
-      });
-      let declaration = { status: 'not-attempted' };
-      if (target && headSha && typeof state.repo === 'string' && state.repo !== ''
-        && (typeof state.issue === 'string' || typeof state.issue === 'number')) {
-        declaration = declareSlowResult({
-          pr,
-          repo: state.repo,
-          workspace,
-          target,
-          headSha,
-          statePath,
-          runKey,
-        }, deps);
-        const declaredResult = {
-          ...result,
-          declaration: declaration.status,
-          ...(declaration.error ? { declarationError: declaration.error } : {}),
-        };
-        updateRunFn(statePath, runKey, { result: declaredResult });
-        Object.assign(result, declaredResult);
-      }
-      const event = { pr: String(pr), layer: 'slow', ...result };
-      writeStdoutFn(`SLOW_TEST_RESULT:${JSON.stringify(event)}\n`);
-      recovered.push(event);
+      if (entry.status === 'running') runs.push({ pr, statePath, state, runKey, entry });
     }
+  }
+  return runs;
+}
+
+function recoverOrphanedSlowRuns(workspace, deps = {}) {
+  const updateRunFn = deps.updateSlowRunFn || updateSlowRun;
+  const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
+  const nowFn = deps.nowFn || (() => new Date().toISOString());
+  const recovered = [];
+  for (const { pr, statePath, state, runKey, entry } of listRunningSlowRuns(workspace, deps)) {
+    const reason = orphanedSlowRunReason(entry, deps);
+    if (!reason) continue;
+
+    const headSha = entry.testedHead || (runKey === SLOW_UNKNOWN_HEAD_KEY ? null : runKey);
+    const logPath = entry.logPath || slowLogPath(workspace, pr, headSha);
+    let target = null;
+    if (typeof entry.worktree === 'string' && entry.worktree !== '') {
+      try {
+        if (fs.statSync(entry.worktree).isDirectory()) target = { worktree: entry.worktree };
+      } catch {}
+    }
+    let logError;
+    try { appendSlowFailureLog(logPath, reason); } catch (error) { logError = error.message; }
+    const result = {
+      status: 'unavailable',
+      ...(headSha ? { testedHead: headSha } : {}),
+      command: publicTestCommand('slow', 'partial'),
+      reason: publicTestReason(reason),
+      executionLogPath: logPath,
+      artifactPath: writeUnavailableLayer(target, headSha, logPath, reason, deps) || statePath,
+      statePath,
+      error: reason,
+      ...(logError ? { logError } : {}),
+    };
+    const completedAt = nowFn();
+    updateRunFn(statePath, runKey, {
+      status: 'unavailable',
+      completedAt,
+      logPath,
+      result,
+      ...(logError ? { logError } : {}),
+    });
+    let declaration = { status: 'not-attempted' };
+    if (target && headSha && typeof state.repo === 'string' && state.repo !== ''
+      && (typeof state.issue === 'string' || typeof state.issue === 'number')) {
+      declaration = declareSlowResult({
+        pr,
+        repo: state.repo,
+        workspace,
+        target,
+        headSha,
+        statePath,
+        runKey,
+      }, deps);
+      const declaredResult = {
+        ...result,
+        declaration: declaration.status,
+        ...(declaration.error ? { declarationError: declaration.error } : {}),
+      };
+      updateRunFn(statePath, runKey, { result: declaredResult });
+      Object.assign(result, declaredResult);
+    }
+    const event = { pr: String(pr), layer: 'slow', ...result };
+    writeStdoutFn(`SLOW_TEST_RESULT:${JSON.stringify(event)}\n`);
+    recovered.push(event);
   }
   return recovered;
 }
@@ -469,8 +329,8 @@ function currentPrHead(pr, repo, getPrHeadFn) {
   }
 }
 
-function emitSlowResult(pr, result) {
-  process.stdout.write(`SLOW_TEST_RESULT:${JSON.stringify({ pr: String(pr), layer: 'slow', ...result })}\n`);
+function emitSlowResult(pr, result, deps = {}) {
+  (deps.writeStdoutFn || ((text) => process.stdout.write(text)))(`SLOW_TEST_RESULT:${JSON.stringify({ pr: String(pr), layer: 'slow', ...result })}\n`);
 }
 
 function unavailableSlowLayer(headSha, logPath, reason) {
@@ -588,12 +448,12 @@ function finishSlowFailure({ pr, repo, workspace, target, headSha, statePath, ru
       result.stateError = error.message;
     }
   }
-  emitSlowResult(pr, result);
+  emitSlowResult(pr, result, deps);
   declareSlowResult({ pr, repo, workspace, target, headSha, statePath, runKey }, deps);
   return result;
 }
 
-function finishSlowStale({ pr, workspace, target, headSha, statePath, runKey, logPath, reason }) {
+function finishSlowStale({ pr, workspace, target, headSha, statePath, runKey, logPath, reason }, deps = {}) {
   let artifactPath = statePath || logPath;
   if (target && target.worktree) {
     try { artifactPath = testResultPath(target.worktree); } catch {}
@@ -620,7 +480,7 @@ function finishSlowStale({ pr, workspace, target, headSha, statePath, runKey, lo
       result.stateError = error.message;
     }
   }
-  emitSlowResult(pr, result);
+  emitSlowResult(pr, result, deps);
   return result;
 }
 
@@ -674,9 +534,9 @@ function finishSlowRun({ pr, repo, workspace, target, headSha, statePath, runKey
       runKey,
       logPath,
       reason: declaration.reason,
-    });
+    }, deps);
   }
-  emitSlowResult(pr, result);
+  emitSlowResult(pr, result, deps);
   return result;
 }
 
@@ -770,7 +630,7 @@ function recordHeadUnavailable({ pr, repo, workspace, reason }, deps = {}) {
       statePath,
       executionLogPath: reservation.existing.logPath || slowLogPath(workspace, pr, null),
     };
-    emitSlowResult(pr, result);
+    emitSlowResult(pr, result, deps);
     return result;
   }
   return finishSlowFailure({
@@ -805,7 +665,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
         statePath,
         executionLogPath: reservation.existing.logPath,
       };
-      process.stdout.write(`SLOW_TEST_ALREADY_RECORDED:${JSON.stringify({ pr: String(pr), layer: 'slow', ...(headSha ? { testedHead: headSha } : {}), status: reservation.existing.status })}\n`);
+      (deps.writeStdoutFn || ((text) => process.stdout.write(text)))(`SLOW_TEST_ALREADY_RECORDED:${JSON.stringify({ pr: String(pr), layer: 'slow', ...(headSha ? { testedHead: headSha } : {}), status: reservation.existing.status })}\n`);
       return result;
     }
     if (deps.onReserved) deps.onReserved({ pr: String(pr), layer: 'slow', testedHead: headSha });
@@ -873,12 +733,16 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
         if (spawned && spawned.pid) {
           const checker = deps.liveness || processLiveness;
           identity = checker.writeRef({}, checker.captureProcess(spawned.pid, childLiveness));
+          if (deps.onSlowChild) deps.onSlowChild(spawned, checker.readRef(identity));
         }
         updateSlowRun(statePath, runKey, { ...identity, logPath });
       },
     }, deps);
     child = childResult.child;
     closeLog = childResult.closeLog;
+    if (deps.signal?.aborted) {
+      return finishSlowFailure({ pr, repo, workspace, target, headSha, statePath, runKey, logPath, reason: 'monitor-stopped' }, deps);
+    }
     let finalLocalHead = '';
     try { finalLocalHead = resolveHeadFn(target.worktree); } catch {}
     if (!sameHead(finalLocalHead, headSha)) {
@@ -891,7 +755,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
         runKey,
         logPath,
         reason: `slow対象worktreeのHEADが実行中に変更されました: ${finalLocalHead || '(empty)'} != ${headSha}`,
-      });
+      }, deps);
     } else {
       const getPrHeadFn = deps.getPrHeadFn || getPrHead;
       const prHead = currentPrHead(pr, repo, getPrHeadFn);
@@ -905,7 +769,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
           runKey,
           logPath,
           reason: `PR HEADを再確認できません: ${prHead.error}`,
-        });
+        }, deps);
       } else if (!sameHead(prHead.headSha, headSha)) {
         result = finishSlowStale({
           pr,
@@ -916,7 +780,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
           runKey,
           logPath,
           reason: `PRのHEADが実行中に変更されました: ${prHead.headSha} != ${headSha}`,
-        });
+        }, deps);
       } else {
         result = finishSlowRun({
           pr, repo, workspace, target, headSha, statePath, runKey, logPath, exitCode: childResult.exitCode,
@@ -933,7 +797,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
       statePath,
       runKey,
       logPath,
-      child: error.child || child,
+      child: deps.signal?.aborted ? null : (error.child || child),
       closeLog,
       reason: error && error.message ? error.message : 'slow-run-failed',
     }, deps);
@@ -963,7 +827,7 @@ async function runSlowTest({ pr, issue, repo, workspace, headSha }, deps = {}) {
  */
 function getPrBaseBranch(pr, repo) {
   const r = spawnSync('gh', ['pr', 'view', pr, '--repo', repo,
-    '--json', 'baseRefName', '-q', '.baseRefName'], { encoding: 'utf8' });
+    '--json', 'baseRefName', '-q', '.baseRefName'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
   if (r.status !== 0) {
     console.error('poll-pr: PR #' + pr + ' のベースブランチ取得に失敗しました（gh pr view）: ' + (r.stderr || '').toString().trim());
     return '';
@@ -979,7 +843,7 @@ function getPrBaseBranch(pr, repo) {
  */
 function getPrState(pr, repo) {
   const r = spawnSync('gh', ['pr', 'view', pr, '--repo', repo,
-    '--json', 'state', '-q', '.state'], { encoding: 'utf8' });
+    '--json', 'state', '-q', '.state'], { encoding: 'utf8', timeout: GH_TIMEOUT_MS });
   if (r.status !== 0) {
     console.error('poll-pr: PR #' + pr + ' の状態取得に失敗しました（gh pr view）: ' + (r.stderr || '').toString().trim());
     return '';
@@ -988,19 +852,16 @@ function getPrState(pr, repo) {
 }
 
 /**
- * poll-reviews.js 終了後の続行判断（純粋関数）。
+ * レビュー監視終了後の続行判断（純粋関数）。
  *
  * 却下・キャンセルで CLOSED された PR はマージ待ちではないため、新 PR 検出（findPR）へ復帰する。
- * ただし復帰できるのは、子プロセス（poll-reviews.js）が正常終了（exit 0）した場合に限る。
- * 子が非ゼロ終了・シグナル終了（SIGKILL等）した場合は、SIGKILLでは子自身の exit 通知が実行
- * できず監視停止が誰にも届かないため、PR状態に関わらず親も exit に倒して異常を表面化させる
- * （Issue #289 受け入れ条件3）。親が非ゼロで終了することで、親自身の exit 通知
- * （notifyWatchdogExit）が監視停止を待機側へ届ける。
- * それ以外（MERGED 含む）はプロセスを終了する。状態が取得できない空文字列は fail-closed で
- * exit に倒す（poll-reviews の異常終了を勝手に新PR監視で隠蔽しない。異常は exit 通知で表面化する）。
+ * ただし復帰できるのは、レビュー監視が正常終了（exit 0）した場合に限る。
+ * レビュー監視が非ゼロを返した場合はPR状態に関わらず終了し、その終了コードを
+ * poll-pr-monitor が受け取って常駐通知に記録する（Issue #289 受け入れ条件3）。
+ * MERGED や状態取得失敗も終了し、CLOSED の正常終了だけを再探索する。
  *
  * @param {string} prState PRのstate（空文字列は取得失敗）
- * @param {number} exitCode poll-reviews.js の終了コード（0 は正常終了）
+ * @param {number} exitCode レビュー監視の終了コード（0 は正常終了）
  * @returns {'resume' | 'exit'}
  */
 function resolvePostReviewDecision(prState, exitCode) {
@@ -1084,6 +945,7 @@ function createPrChecksMonitor({ pr, repo, intervalMs }, deps = {}) {
   const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
   const setIntervalFn = deps.setIntervalFn || setInterval;
   const clearIntervalFn = deps.clearIntervalFn || clearInterval;
+  const onError = deps.onError || (() => {});
   const failedNotifications = new Map();
   const completedNotifications = new Map();
   const emptyNotifications = new Set();
@@ -1168,27 +1030,28 @@ function createPrChecksMonitor({ pr, repo, intervalMs }, deps = {}) {
     }
 
     const requestHeadSha = expectedHeadSha || latestExpectedHeadSha;
+    const staleFailure = Symbol('stale failure');
     const task = Promise.resolve()
       .then(() => queryPrChecksFn({ pr, repo }))
-      .then(result => reportResult(result, latestExpectedHeadSha || requestHeadSha))
       .catch((error) => {
         // PR_PUSH後に前のHEAD向け照会が失敗しても、新HEADの取得失敗とは報告しない。
-        if (latestExpectedHeadSha && latestExpectedHeadSha !== requestHeadSha) return;
-        emitUnavailable(error && error.message, latestExpectedHeadSha || requestHeadSha);
-      });
+        if (latestExpectedHeadSha && latestExpectedHeadSha !== requestHeadSha) return staleFailure;
+        return { ok: false, error: error && error.message };
+      })
+      .then(result => { if (result !== staleFailure) reportResult(result, latestExpectedHeadSha || requestHeadSha); });
     const tracked = task.finally(() => {
       if (inFlight === tracked) inFlight = null;
       const nextHeadSha = queuedHeadSha;
       queuedHeadSha = '';
-      if (!stopped && nextHeadSha) void request(nextHeadSha);
+      if (!stopped && nextHeadSha) request(nextHeadSha).catch(onError);
     });
     inFlight = tracked;
     return tracked;
   }
 
   function start() {
-    void request();
-    timer = setIntervalFn(() => { void request(); }, intervalMs);
+    request().catch(onError);
+    timer = setIntervalFn(() => { request().catch(onError); }, intervalMs);
   }
 
   async function stop() {
@@ -1235,27 +1098,26 @@ async function runPollPr(params, deps = {}) {
     baseBranch,
     noReviewManager = false,
     noReviewEvents = false,
-    pluginMonitor = false,
     intervalMs = 30 * 1000,
     intervalArg,
     enablePrChecksMonitoring = true,
   } = params;
-  const checkParentFn = deps.checkParentFn || (() => true);
   const findPrFn = deps.findPrFn || (() => findReviewablePr({ repo, issue }));
   const getPrHeadFn = deps.getPrHeadFn || getPrHead;
   const queryPrChecksFn = deps.queryPrChecksFn || queryPrChecks;
   const getPrBaseBranchFn = deps.getPrBaseBranchFn || getPrBaseBranch;
   const startReviewManagerFn = deps.startReviewManagerFn || startReviewManager;
-  const spawnPollReviewsFn = deps.spawnPollReviewsFn || spawnPollReviews;
+  const monitorReviewsFn = deps.monitorReviewsFn;
   const getPrStateFn = deps.getPrStateFn || getPrState;
   const recordMergeAndSnapshotFn = deps.recordMergeAndSnapshotFn || recordMergeAndSnapshot;
-  const cleanupFn = deps.cleanupFn || (() => {});
   const runSlowTestFn = deps.runSlowTestFn || runSlowTest;
   const recordHeadUnavailableFn = deps.recordHeadUnavailableFn || recordHeadUnavailable;
   const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
   const writeStderrFn = deps.writeStderrFn || ((text) => process.stderr.write(text));
   const sleepFn = deps.sleepFn || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
   const slowTestDeps = deps.slowTestDeps || {};
+  const signal = deps.signal;
+  const onError = deps.onError || (() => {});
   const lightweightPr = noReviewManager && noReviewEvents;
   const isSlowLayerDeclaredFn = deps.isSlowLayerDeclaredFn || (() => isSlowLayerDeclared(workspace));
   // slow を宣言していないプロジェクトで起動すると run-tests.js が未知の層として失敗し、
@@ -1277,14 +1139,16 @@ async function runPollPr(params, deps = {}) {
   function queueSlowTask(pr, operation) {
     const queueKey = String(pr);
     const previous = slowQueues.get(queueKey) || Promise.resolve();
-    const task = previous.catch(() => {}).then(operation);
+    const task = previous.catch(() => {}).then(() => {
+      if (!signal?.aborted) return operation();
+    });
     slowQueues.set(queueKey, task);
     pendingSlowTests.add(task);
     const remove = () => {
       pendingSlowTests.delete(task);
       if (slowQueues.get(queueKey) === task) slowQueues.delete(queueKey);
     };
-    task.then(remove, remove);
+    task.then(remove, (error) => { remove(); onError(error); });
     return task;
   }
 
@@ -1298,13 +1162,15 @@ async function runPollPr(params, deps = {}) {
         repo,
         workspace,
         reason: `pr-head-unavailable: ${headResult.error}`,
-      }, slowTestDeps));
+      }, { ...slowTestDeps, signal, writeStdoutFn }));
       return;
     }
     queueSlowTask(pr, () => runSlowTestFn(
       { pr, issue, repo, workspace, headSha: headResult.headSha },
       {
         ...slowTestDeps,
+        signal,
+        writeStdoutFn,
         onReserved: (event) => {
           writeStdoutFn(`SLOW_TEST_STARTED:${JSON.stringify({ pr: String(pr), layer: 'slow', testedHead: event.testedHead })}\n`);
           if (slowTestDeps.onReserved) slowTestDeps.onReserved(event);
@@ -1314,11 +1180,7 @@ async function runPollPr(params, deps = {}) {
   }
 
   while (true) {
-    if (!checkParentFn()) {
-      writeStderrFn('poll-pr: parent stdin reached EOF — exiting\n');
-      cleanupFn();
-      return { exitCode: 0 };
-    }
+    if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
 
     const pr = findPrFn();
     if (!pr) {
@@ -1340,6 +1202,7 @@ async function runPollPr(params, deps = {}) {
         writeStdoutFn,
         setIntervalFn: deps.setIntervalFn,
         clearIntervalFn: deps.clearIntervalFn,
+        onError,
       })
       : { start() {}, request() { return Promise.resolve(); }, async stop() {} };
 
@@ -1348,7 +1211,7 @@ async function runPollPr(params, deps = {}) {
       if (!claim.claimed) {
         writeStdoutFn(`REVIEW_MANAGER_ALREADY_CLAIMED:${pr}\n`);
       } else {
-        const reviewStatus = startReviewManagerFn(pr, repo, workspace, issue);
+        const reviewStatus = startReviewManagerFn(pr, repo, workspace, issue, false, null, deps.onReviewManagerStarted);
         writeStdoutFn(`${reviewStatus}:${pr}\n`);
       }
     }
@@ -1357,15 +1220,14 @@ async function runPollPr(params, deps = {}) {
 
     let exitCode;
     try {
-      exitCode = await spawnPollReviewsFn(
+      exitCode = await monitorReviewsFn(
         pr,
         workspace,
         intervalArg || String(Math.round(intervalMs / 1000)),
-        (line) => {
-          const pushedHead = parsePrPushLine(line);
+        (pushedHead) => {
           if (pushedHead && !lightweightPr) {
             if (runsSlowLayer) launchSlowTest(pr, pushedHead);
-            void checksMonitor.request(pushedHead);
+            checksMonitor.request(pushedHead).catch(onError);
           }
         },
         { noReviewEvents },
@@ -1374,6 +1236,7 @@ async function runPollPr(params, deps = {}) {
       await checksMonitor.stop();
     }
     if (pendingSlowTests.size > 0) await Promise.all([...pendingSlowTests]);
+    if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
 
     const prState = getPrStateFn(pr, repo);
     recordMergeAndSnapshotFn({ prState, issue, pr, repo, workspace, exitCode }, { writeStderrFn });
@@ -1381,7 +1244,6 @@ async function runPollPr(params, deps = {}) {
       writeStdoutFn(`PR_CLOSED_RESUMED:${pr}\n`);
       continue;
     }
-    cleanupFn(exitCode);
     return { exitCode };
   }
 }
@@ -1397,9 +1259,9 @@ module.exports = {
   getPrState,
   resolvePostReviewDecision,
   recordMergeAndSnapshot,
-  spawnPollReviews,
-  parsePrPushLine,
   slowStatePath,
+  listRunningSlowRuns,
+  isUnstartedSlowRun,
   isSlowLayerDeclared,
   reserveSlowRun,
   resolveSlowWorktree,
@@ -1410,90 +1272,3 @@ module.exports = {
   claimReviewManagerLaunch,
   runPollPr,
 };
-
-if (require.main === module) {
-  const argv = process.argv.slice(2);
-  let values, rest;
-  try {
-    ({ values, rest } = parseFlags(argv, {
-      flags: { '--workspace': {}, '--base-branch': {} },
-      booleans: ['--no-review-manager', '--no-review-events', '--plugin-monitor', '--help', '-h'],
-      // issue（必須）と interval（任意）の2つまで。未知フラグ・余剰位置引数はパーサ側で拒否される
-      // （Issue #14 / argv-parsing-pitfalls）。
-      positionals: { min: 1, max: 2 },
-    }));
-  } catch (err) {
-    if (err.name !== 'ArgsValidationError') throw err;
-    if (err.helpRequested) {
-      console.log(USAGE);
-      process.exit(0);
-    }
-    for (const e of err.errors) console.error(`poll-pr: ${e.message}`);
-    console.error(USAGE);
-    process.exit(1);
-  }
-
-  if (values['--help'] || values['-h']) {
-    console.log(USAGE);
-    process.exit(0);
-  }
-
-  const workspaceArg = values['--workspace'];
-  const baseBranch = values['--base-branch'];
-  const noReviewManager = values['--no-review-manager'] === true;
-  const noReviewEvents = values['--no-review-events'] === true;
-  const pluginMonitor = values['--plugin-monitor'] === true;
-
-  const [issue, intervalArg] = rest;
-
-  const interval = parseInt(intervalArg || '30') * 1000;
-
-  const repoResult = resolveRepo({ workspace: workspaceArg });
-  if (!repoResult.ok) {
-    console.error(`poll-pr: ${repoResult.error}`);
-    process.exit(1);
-  }
-  const { workspacePath: workspace, repo } = repoResult;
-
-  // ── ライフサイクル管理 ─────────────────────────────────────────────────
-
-  const checkParent = processLiveness.watchParent();
-
-  // PID registry に自己登録
-  registerProcess(workspace, { script: 'poll-pr.js' });
-
-  // cleanup: registry 解除 + exit
-  function cleanup(code = 0) {
-    lifecycleCleanup(workspace);
-    process.exit(code);
-  }
-
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
-
-  // 異常終了（非ゼロexit）を orchestrator へ通知する（Issue #289 受け入れ条件3）。
-  // 正常終了（exit 0: SIGINT/SIGTERM/親セッション消滅/MERGED/CLOSED）では何もしない。
-  // process.on('exit') は同期コードしか実行できないため、共有ヘルパーは spawnSync で
-  // 同期投稿する（best-effort・throwしない）。
-  // 通知先は手元にあるこの監視対象 Issue を明示する。workers.json の先頭ワーカー推測
-  // フォールバックに落とすと、別 Issue へ誤配送されたり宛先不明で破棄されたりして
-  // 監視停止が待機側へ届かない（Issue #289 レビュー指摘）。orchestrator に確実に届ける。
-  process.on('exit', () => { notifyWatchdogExit({ workspace, scriptName: 'poll-pr.js', issue }); });
-  runPollPr({
-    issue,
-    repo,
-    workspace,
-    baseBranch,
-    noReviewManager,
-    noReviewEvents,
-    pluginMonitor,
-    intervalMs: interval,
-    intervalArg: intervalArg || '30',
-  }, {
-    checkParentFn: checkParent,
-    cleanupFn: cleanup,
-  }).catch((error) => {
-    console.error(`poll-pr: ${error.message}`);
-    cleanup(1);
-  });
-}

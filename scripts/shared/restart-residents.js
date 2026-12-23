@@ -6,9 +6,7 @@
 // 同じ検証済み registry 情報から現行スクリプトを立ち上げるために使う。PID registry
 // の生存確認だけでkill対象を決めず、停止直前にもOS資源参照の同一性を確認する。
 //
-// poll-pr.js は poll-reviews.js を子プロセスとして起動するため、両方が登録されて
-// いた場合は poll-reviews.js を単独で二重起動しない。msg-poll.js と poll-pr.js は
-// stdout が呼び出し元の Monitor へ届く契約を持つため、旧形式の通常Monitor常駐はdetached
+// 旧形式の通常Monitor常駐は stdout が呼び出し元へ届く契約を持つため、detached
 // 起動せず、停止後にMonitorから同じ引数で張り直すコマンドを返す。現行plugin monitorは
 // pluginのセッションライフサイクルが正本なので通常のinstall/resetでは保持する。
 // 旧版の独立常駐 worker-supervisor.js（改名前は inbox-supervisor.js）は、配送を担う唯一の
@@ -524,13 +522,10 @@ function restartResidents(workspace, opts = {}) {
   const capturedEntries = entries.filter((entry) => specForScript(entry.script) !== LEGACY_DELIVERY_SPEC);
   const pluginManagedEntries = capturedEntries.filter(isPluginManagedEntry);
   const pluginManagedScripts = new Set(pluginManagedEntries.map((entry) => entry.script));
-  const hasPluginManagedPollPr = pluginManagedScripts.has('poll-pr.js');
-  // plugin poll-pr の子 poll-reviews は同じ process tree に属するため、
-  // poll-pr が plugin 管理なら poll-reviews も停止対象から外す。
   const entriesToRestart = capturedEntries.filter((entry) => {
+    if (entry.script === 'poll-pr.js' || entry.script === 'poll-reviews.js') return false;
     if (isPluginManagedEntry(entry)) return false;
     if (legacyDelivery.length > 0 && entry.script === 'msg-poll.js') return false;
-    if (hasPluginManagedPollPr && entry.script === 'poll-reviews.js') return false;
     return true;
   });
 
@@ -548,14 +543,15 @@ function restartResidents(workspace, opts = {}) {
     const oldEntries = allEntriesByScript.get(spec.script) || [];
     const legacyEntries = entriesByScript.get(spec.script) || [];
     const pluginEntries = oldEntries.filter(isPluginManagedEntry);
-    const pluginManaged = pluginManagedScripts.has(spec.script)
-      || (hasPluginManagedPollPr && spec.script === 'poll-reviews.js' && oldEntries.length > 0);
+    const legacyPrMonitor = spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js';
+    const pluginManaged = !legacyPrMonitor && pluginManagedScripts.has(spec.script);
     const pluginOnly = pluginManaged && legacyEntries.length === 0;
     return {
       script: spec.script,
-      status: oldEntries.length === 0 ? 'not-running' : pluginOnly ? 'plugin-managed' : 'pending',
+      status: oldEntries.length === 0 ? 'not-running' : legacyPrMonitor ? 'session-restart-required' : pluginOnly ? 'plugin-managed' : 'pending',
       oldPids: oldEntries.map((entry) => entry.pid),
       monitorRequired: false,
+      ...(legacyPrMonitor && oldEntries.length > 0 ? { reason: '旧PR監視はセッション再起動時に引き継がれます' } : {}),
       ...(pluginManaged ? {
         pluginManaged: true,
         pluginManagedPids: pluginEntries.map((entry) => entry.pid),
@@ -631,25 +627,10 @@ function restartResidents(workspace, opts = {}) {
     }
   }
 
-  const pollPrWasScheduled = () => ['monitor-required', 'plugin-managed']
-    .includes(resultByScript.get('poll-pr.js').status);
   for (const spec of RESIDENT_SPECS) {
     const result = resultByScript.get(spec.script);
     const oldEntries = entriesByScript.get(spec.script) || [];
     if (result.status !== 'pending') continue;
-
-    // poll-pr が新しい poll-reviews を子として起動するため、旧構成に両方が
-    // 登録されていた場合は、poll-reviewsを単独spawnして二重監視を作らない。
-    const pollPrEntries = allEntriesByScript.get('poll-pr.js') || [];
-    if (spec.script === 'poll-reviews.js'
-      && pollPrEntries.length === oldEntries.length
-      && pollPrEntries.length > 0
-      && pollPrWasScheduled()) {
-      result.status = 'delegated';
-      result.monitorScript = 'poll-pr.js';
-      result.reason = 'poll-pr.js が現行コードで子プロセスとして起動する';
-      continue;
-    }
 
     const readyEntries = oldEntries.filter((entry) => plans.get(entry)?.ok);
 
@@ -694,6 +675,10 @@ function sessionRestartReason(results) {
   }
   if (results.some((result) => result.script === 'msg-poll.js' && result.pluginManaged)) {
     reasons.push('plugin monitor の msg-poll.js は起動中のコードのまま動いています');
+  }
+  if (results.some((result) => ['poll-pr.js', 'poll-reviews.js'].includes(result.script)
+      && result.status === 'session-restart-required')) {
+    reasons.push('旧PR監視はセッション再起動時に引き継がれます');
   }
   return reasons.length > 0 ? reasons.join(' / ') : null;
 }

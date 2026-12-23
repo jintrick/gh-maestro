@@ -592,7 +592,7 @@ function validateResidentMetadata(entry, role) {
 function acquireResidentEndpointLease(options) {
   const {
     workspace, role, handoff = false, takeover = false,
-    deadlineMs = HANDOFF_WAIT_MS, processRef = null, beforeClaim = null,
+    deadlineMs = HANDOFF_WAIT_MS, processRef = null, beforeClaim = null, strictTreeStop = false,
   } = options;
   const checker = liveness();
   if (takeover && !handoff) throw new Error('resident lease: plugin takeover requires handoff mode');
@@ -634,7 +634,9 @@ function acquireResidentEndpointLease(options) {
           if (!Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) {
             throw new Error(`role "${role}" のtakeover endpoint所有PIDが停止対象として不正です`);
           }
-          try { _killProcessTree(ownerPid); } catch { /* endpoint probe below verifies release */ }
+          try { _killProcessTree(ownerPid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined); } catch (error) {
+            if (strictTreeStop) throw new Error(`旧 takeover PID ${ownerPid} の停止に失敗しました: ${error.message}`, { cause: error });
+          }
           _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));
           continue;
         }
@@ -712,8 +714,10 @@ function acquireResidentEndpointLease(options) {
       }
       try {
         if (role.startsWith('msgpoll-')) _killProcess(ownerPid);
-        else _killProcessTree(ownerPid);
-      } catch { /* the endpoint probe below decides whether ownership ended */ }
+        else _killProcessTree(ownerPid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined);
+      } catch (error) {
+        if (strictTreeStop) throw new Error(`旧 monitor PID ${ownerPid} の停止に失敗しました: ${error.message}`, { cause: error });
+      }
       _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));
     }
 
@@ -810,6 +814,7 @@ function acquireResidentLease({
   env = process.env,
   processRef = null,
   beforeClaim = null,
+  strictTreeStop = false,
 }) {
   const checker = liveness();
   if (typeof checker.observeResource === 'function'
@@ -825,6 +830,7 @@ function acquireResidentLease({
       env,
       processRef,
       beforeClaim,
+      strictTreeStop,
     });
   }
   if (beforeClaim) beforeClaim();
@@ -928,7 +934,9 @@ function acquireResidentLease({
           const stopProcess = role.startsWith('msgpoll-') ? _killProcess : _killProcessTree;
           for (const { pid, ref } of targets.values()) {
             if (checker.observe(ref) !== 'alive') continue;
-            try { stopProcess(pid); } catch {}
+            try { stopProcess(pid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined); } catch (error) {
+              if (strictTreeStop) throw new Error(`旧 monitor PID ${pid} の停止に失敗しました: ${error.message}`, { cause: error });
+            }
           }
         }
         _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));

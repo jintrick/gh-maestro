@@ -982,7 +982,7 @@ function resolveNotifyPr(candidates) {
 /**
  * 実行manifestの機械検証に失敗した旨を報告するプレーンコメント本文を生成する。
  * finalize-review.js の buildIncompleteComment とは別経路だが、同じ「PRへのプレーン
- * コメント」チャネルに載ることで、オーケストレーターの poll-reviews.js が検証失敗を
+ * コメント」チャネルに載ることで、オーケストレーターの poll-pr-monitor.js が検証失敗を
  * 確実に受け取れる（Issue #271: 検証失敗の内容がオーケストレーターへ届かなかった）。
  *
  * @param {object} manifest
@@ -1027,7 +1027,7 @@ function readSentinelReason(sentinelPath) {
 /**
  * manifestの読み込み・JSONパースに失敗した旨を報告するプレーンコメント本文を生成する。
  * 検証失敗（buildManifestValidationComment）と同一の「PRへのプレーンコメント」チャネルに
- * 載ることで、オーケストレーターの poll-reviews.js が失敗を確実に受け取れる
+ * 載ることで、オーケストレーターの poll-pr-monitor.js が失敗を確実に受け取れる
  * （Issue #271: モデルが書くJSONの構文エラーは最も起きやすく、stderrのみでは黙って済む）。
  *
  * @param {'read'|'parse'} kind 読み込み失敗かJSONパース失敗か

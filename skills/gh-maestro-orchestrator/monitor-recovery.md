@@ -25,7 +25,9 @@ node "{{SCRIPTS_PATH}}/activate-pr-monitor.js" \
   --issue <ISSUE> --workspace "$WORKSPACE" --base-branch "$BASE_BRANCH"
 ```
 
-Review Managerを起動しない軽量経路では、上のコマンドへ `--no-review-manager --no-review-events` を追加する。`poll-pr-monitor.js` がruntimeの `pr-monitor-target.json` を読み、世代ごとに `poll-pr.js` を1回だけ子プロセスとして起動する。targetの切替・削除では旧poll-prとslow子プロセスをまとめて停止し、同じ世代を自動再試行しない。
+Review Managerを起動しない軽量経路では、上のコマンドへ `--no-review-manager --no-review-events` を追加する。`poll-pr-monitor.js` がruntimeの `pr-monitor-target.json` を読み、世代ごとに同じプロセス内で1回だけ監視する。targetの切替・削除では旧世代のslow子プロセスを停止し、同じ世代を自動再試行しない。
+
+中断したslow実行は結果を回収してテスト申告へ反映し、旧対象のstdout通知は抑止する。既読・HEAD・テスト状態の記録は中断時に保持し、PRのマージまたはクローズ時に消去する。回収に失敗した場合は `RESIDENT_NOTIFICATION` の内容と対象記録を確認する。監視中のGitHub照会には期限があり、取得失敗は各監視の失敗通知または既存の失敗処理で扱う。
 
 途中停止した Review Manager を続行する場合は `node "{{SCRIPTS_PATH}}/start-review-manager.js" --resume <PR> <REPO> "$WORKSPACE" <ISSUE>` を明示する。同じHEADの計画と成功済みジョブを再利用し、記録なし・HEAD変更時は新規開始する。`--resume` なしでは常に新規開始し、古い記録は保持する。前回のジョブ実行器が生存中または同一性を確認できない場合は再開を拒否し、停止しない。記録の破損や読み取り失敗は削除・修復せず停止する。復旧判断を人間に求める場合は、対象ファイルと失敗理由を示して必要な操作を尋ねる。
 
@@ -45,21 +47,27 @@ Review Managerを起動しない軽量経路では、上のコマンドへ `--no
 - `PR_DETECTED:<PR>`、`SLOW_TEST_STARTED:<json>`、`SLOW_TEST_RESULT:<json>` がplugin monitorの出力として届く。
 - PR監視のtargetが消えた後、対象slow stateの `running` が残らず、成果物が無い場合は `unavailable` として記録される。
 
+### 引き継ぎに失敗した場合
+
+`RESIDENT_NOTIFICATION` の source が `poll-pr-monitor.js` で引き継ぎ失敗を示す場合、本文のPID・PR・HEADまたは記録パスと理由を確認する。旧監視やslowの生存と同一性を確認し、判定不能または停止できない対象と破損した記録は保持して原因を解消する。固定monitorは同じセッションで自動再起動されると仮定しない。原因を解消した後、対話型セッションを終了して再起動し、plugin monitorによる引き継ぎと通知を確認する。
+
+旧形式の `poll-pr.js` / `poll-reviews.js` が残っている場合、常駐の再起動はそれらを停止せず、セッションの再起動が必要と報告する。次のセッションでplugin monitorが旧監視を停止して引き継ぐ。
+
 ### slow stateがrunningのまま残った場合
 
-`poll-pr.js` は起動時に `.gh-maestro/poll-slow-test-<PR>.json` を走査する。`running` レコードのslow workerについて、endpointがdead、または記録がendpointを持たない旧形式（持ち主のいない記録として dead）の場合は、workerをkillせず `unavailable` と `SLOW_TEST_RESULT` を記録する。endpointへのI/Oがunknownの場合は状態を確定せず停止する。再実行は行わない。人間の判断が必要なときは、PR・HEAD・layerと取得できていない結果を判断材料として示す。生きたendpointと同じ `instanceId` を確認できる場合だけ、そのworkerを待つ。
+`poll-pr-monitor.js` は対象の監視開始時に `.gh-maestro/poll-slow-test-<PR>.json` を走査する。`running` レコードのslow workerについて、endpointがdead、または記録がendpointを持たない旧形式（持ち主のいない記録として dead）の場合は、workerをkillせず `unavailable` と `SLOW_TEST_RESULT` を記録する。endpointへのI/Oがunknownの場合は状態を確定せず停止する。再実行は行わない。人間の判断が必要なときは、PR・HEAD・layerと取得できていない結果を判断材料として示す。生きたendpointと同じ `instanceId` を確認できる場合だけ、そのworkerを待つ。
 
-再現調査で `poll-pr.js` を停止するとslow実行も停止し、stateが `running` のまま残った事実は、親子プロセス寿命の契約を確認する回帰材料である。slowをdetached化して監視から切り離すことで隠すのではなく、回収処理で結果を確定する。
+再現調査で `poll-pr-monitor.js` を停止するとslow実行も停止し、stateが `running` のまま残った事実は、親子プロセス寿命の契約を確認する回帰材料である。slowをdetached化して監視から切り離すことで隠すのではなく、回収処理で結果を確定する。
 
-### plugin monitorまたはpoll-prが終了した場合
+### PR監視が終了した場合
 
-1. registryの `script=msg-poll.js` / `script=poll-pr.js` と、plugin monitorのセッション状態を別々に確認する。
+1. registryの `script=msg-poll.js` / `script=poll-pr-monitor.js` と、plugin monitorのセッション状態を別々に確認する。
 2. `pr-monitor-target.json` の読み取りエラーは対象なしとして扱わず、処理を止める。人間に復旧を求めるときは対象ファイルと読み取り理由を示して復旧指示を尋ねる。
 3. targetが意図せず消えている場合だけ、`activate-pr-monitor.js` で現在のIssueを再設定する。Review Managerだけを再起動する場合は `start-review-manager.js` の規約に従い、PR監視全体を重複起動しない。
 
 ## Issue終了時
 
-後始末は工程9の手順で `finalize-issue.js` を1回実行する。出力に `REVIEW_ARTIFACT_KEPT:pr=<PR> reason=<理由>` が出たら、manager.json は掲載を確かめられず残っている。理由を人間に示し、自動で消し直さない。`finalize-issue.js` は一致するtargetだけを削除し、plugin monitorが次の周回でpoll-prを停止できる状態にする。`reset-session.js` はセッション全体を初期化するためtargetを無条件に削除する。
+後始末は工程9の手順で `finalize-issue.js` を1回実行する。出力に `REVIEW_ARTIFACT_KEPT:pr=<PR> reason=<理由>` が出たら、manager.json は掲載を確かめられず残っている。理由を人間に示し、自動で消し直さない。`finalize-issue.js` は一致するtargetだけを削除し、plugin monitorが次の周回で対象の監視を停止できる状態にする。`reset-session.js` はセッション全体を初期化するためtargetを無条件に削除する。
 
 ## ワーカー状態監視と異常対応
 

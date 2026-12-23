@@ -154,8 +154,8 @@ test('restartResidents: plugin monitor管理の常駐は停止・再起動しな
     });
     const byScript = new Map(result.results.map((item) => [item.script, item]));
     assert.equal(byScript.get('msg-poll.js').status, 'plugin-managed');
-    assert.equal(byScript.get('poll-pr.js').status, 'plugin-managed');
-    assert.equal(byScript.get('poll-reviews.js').status, 'plugin-managed');
+    assert.equal(byScript.get('poll-pr.js').status, 'session-restart-required');
+    assert.equal(byScript.get('poll-reviews.js').status, 'session-restart-required');
     assert.ok(!harness.unregistered.some((pid) => [102, 103, 104].includes(pid)));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
@@ -221,10 +221,10 @@ test('restartResidents: 旧版の配送常駐が稼働中なら、それも旧�
     assert.deepEqual(result.errors, []);
     assert.equal(status['worker-supervisor.js'], 'session-restart-required');
     assert.equal(status['msg-poll.js'], 'session-restart-required');
-    assert.equal(status['poll-pr.js'], 'monitor-required');
+    assert.equal(status['poll-pr.js'], 'session-restart-required');
     assert.equal(harness.live.has(101), true);
     assert.equal(harness.live.has(102), true);
-    assert.equal(harness.live.has(103), false);
+    assert.equal(harness.live.has(103), true);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -244,7 +244,7 @@ test('restartResidents: 改名前の inbox-supervisor.js も停止せず報告�
   }
 });
 
-test('restartResidents: Monitor常駐は再接続を要求し、poll-reviewsは親へ委譲する', () => {
+test('restartResidents: 旧PR監視は維持し、セッション再起動を要求する', () => {
   const workspace = makeWorkspace();
   try {
     const harness = makeHarness(workspace, { entries: residentEntries(workspace).slice(1) });
@@ -252,11 +252,14 @@ test('restartResidents: Monitor常駐は再接続を要求し、poll-reviewsは�
 
     assert.deepEqual(result.errors, []);
     assert.deepEqual(result.results.map((item) => item.status), [
-      'monitor-required', 'monitor-required', 'delegated',
+      'monitor-required', 'session-restart-required', 'session-restart-required',
     ]);
     assert.equal(result.results[0].commands.length, 1);
-    assert.equal(result.results[2].monitorScript, 'poll-pr.js');
-    assert.ok(harness.unregistered.includes(104));
+    assert.equal(result.results[1].commands, undefined);
+    assert.equal(result.results[2].commands, undefined);
+    assert.equal(harness.live.has(103), true);
+    assert.equal(harness.live.has(104), true);
+    assert.ok(!harness.unregistered.includes(104));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -537,7 +540,7 @@ test('restartResidents: session-pidのないMonitor常駐は停止しMonitorか�
   }
 });
 
-test('restartResidents: 同一スクリプトの複数poll-prを停止数と同じ件数でMonitor再接続要求する', () => {
+test('restartResidents: 同一スクリプトの複数の旧PR監視を維持する', () => {
   const workspace = makeWorkspace();
   try {
     const entries = [0, 1].map((index) => ({
@@ -553,11 +556,12 @@ test('restartResidents: 同一スクリプトの複数poll-prを停止数と同�
       waitMs: 0,
     });
     assert.equal(result.errors.length, 0);
-    assert.equal(result.results[1].status, 'monitor-required');
+    assert.equal(result.results[1].status, 'session-restart-required');
     assert.equal(result.results[1].oldPids.length, 2);
-    assert.equal(result.results[1].commands.length, 2);
+    assert.equal(result.results[1].commands, undefined);
     assert.equal('command' in result.results[1], false);
-    assert.deepEqual(harness.unregistered.sort((a, b) => a - b), [103, 113]);
+    assert.ok(harness.live.has(103) && harness.live.has(113));
+    assert.ok(!harness.unregistered.some((pid) => [103, 113].includes(pid)));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }

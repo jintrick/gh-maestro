@@ -1,69 +1,17 @@
 #!/usr/bin/env node
-// Usage: node poll-reviews.js <PR> [WORKSPACE] [INTERVAL_SECONDS] [--no-review-events]
-// Polls for review comments, commit pushes, and merge status. Emits:
-//   REVIEW_COMMENT:<path>:<line>|<user>:<body>
-//   PR_COMMENT:<user>:<body>
-//   PR_REVIEW:<user>:<state>:<body>
-//   PR_PUSH:<sha>
-//   PR_MERGED:<PR>
-//   PR_CLOSED:<PR>
-//   POLL_ERROR:<detail>  (GitHubアクセスが失敗し始めたとき。遷移時のみ)
-//   POLL_RECOVERED       (失敗から復旧したとき。遷移時のみ)
+// PRのレビュー、コメント、push、終了状態を監視する内部モジュール。
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
 const fs = require('fs');
 const path = require('path');
-const { parseFlags, resolveWorkspace } = require('./shared/workspace');
 const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
-const { notifyWatchdogExit } = require('./shared/watchdog-exit-notify');
 const {
   extractTestDeclaration,
   evaluateTestDeclaration,
   findLatestTrustedTestDeclaration,
 } = require('./shared/test-declaration');
-const {
-  registerProcess,
-  cleanup: lifecycleCleanup,
-} = require('./process-lifecycle');
-const processLiveness = require('./shared/process-liveness');
 
-const USAGE = `poll-reviews.js — PR のレビューコメント・push・マージ状態をポーリングする
-
-Usage: node poll-reviews.js <PR> [WORKSPACE] [INTERVAL_SECONDS] [--no-review-events]
-
-Arguments:
-  <PR>                対象の PR 番号
-  [WORKSPACE]         状態ファイルを置くワークスペース（省略時は GH_MAESTRO_WORKSPACE env
-                      またはCWDからの .gh-maestro/ 上方探索で解決）
-  [INTERVAL_SECONDS]  ポーリング間隔（秒、デフォルト 30）
-
-Options:
-  --no-review-events   レビュー監視（inline/formalレビュー）を行わず、PR状態・テスト申告・push監視のみ行う
-
-Output (stdout):
-  REVIEW_COMMENT:<path>:<line>|<user>:<body>  インラインレビューコメント
-  PR_COMMENT:<user>:<body>                    PR 全体コメント
-  PR_REVIEW:<user>:<state>:<body>             正式レビュー提出（APPROVED/CHANGES_REQUESTED/COMMENTED）
-  PR_PUSH:<sha>                               新しいコミットが push された
-  TEST_STATUS:<state>:<declaredSha>:<headSha>:<provenance>:<scope>:lint=<state>:typecheck=<state>
-                                              テスト申告状態・実行記録・lint/型チェック状態
-  PR_MERGED:<PR>                              マージ完了（このとき終了する）
-  PR_CLOSED:<PR>                              却下・キャンセルでクローズ（このとき終了する）
-  POLL_ERROR:<detail>                         GitHubアクセスが失敗し始めた（遷移時のみ。再試行は継続）
-  POLL_RECOVERED                              失敗から復旧した（遷移時のみ）
-
-PR_MERGED または PR_CLOSED を検出するまで永続的にポーリングする。
-poll-pr.jsの子プロセスとして起動され、stdinのEOFで親の終了を検知してregistryを解除し
-自動exitする。`;
-
-/**
- * REST API が返す inline comment / formal review のIDは正の整数。gh のエラーレスポンス
- *（404 JSON 等）や切れた出力の断片が state に記録されたり中継されたりするのを防ぐため、
- * これらの経路では記録・中継の前に必ず検証する。
- * @param {string} id
- * @returns {boolean}
- */
 function isValidCommentId(id) {
   return /^[0-9]+$/.test(id);
 }
@@ -201,6 +149,59 @@ function pollReviewsStateFiles(workspace, pr) {
   };
 }
 
+// 旧版が保存した3項目および7項目の形式も読み取れるようにする。
+const LEGACY_TEST_STATUS_FIELD_COUNTS = [3, 7];
+
+function formatTestStatusKey(evaluation) {
+  return [
+    evaluation.status,
+    evaluation.declaredSha || '',
+    evaluation.headSha || '',
+    evaluation.provenance || 'unknown',
+    evaluation.scope || 'unknown',
+    evaluation.fail === undefined ? '' : evaluation.fail,
+    evaluation.pass === undefined ? '' : evaluation.pass,
+    formatTestStatusEvent(evaluation).split(':').at(-1),
+  ].join(':');
+}
+
+function isValidTestStatusKey(content) {
+  const fields = content.split(':');
+  const currentFieldCount = formatTestStatusKey({ status: 'NONE' }).split(':').length;
+  return [...LEGACY_TEST_STATUS_FIELD_COUNTS, currentFieldCount].includes(fields.length)
+    && /^(GREEN|PARTIAL|RED|STALE|NONE)$/.test(fields[0])
+    && !content.includes('\n') && !content.includes('\x00');
+}
+
+function validateReviewCursors(workspace, fsMod = fs) {
+  const dir = path.join(workspace, '.gh-maestro');
+  let names;
+  try { names = fsMod.readdirSync(dir); } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw new Error(`監視記録を列挙できません: ${dir}: ${error.message}`, { cause: error });
+  }
+  for (const name of names) {
+    const match = /^(poll-state|poll-sha|poll-test-status)-([1-9][0-9]*)$/.exec(name);
+    if (!match) continue;
+    const file = path.join(dir, name);
+    let content;
+    try { content = fsMod.readFileSync(file, 'utf8'); } catch (error) {
+      throw new Error(`監視記録を読み取れません: ${file}: ${error.message}`, { cause: error });
+    }
+    if (!content) continue;
+    let valid = false;
+    if (match[1] === 'poll-state') {
+      const lines = content.split('\n');
+      valid = lines.pop() === '' && lines.every((line) => line.trim() !== '' && !/[\r\x00]/.test(line));
+    } else if (match[1] === 'poll-sha') {
+      valid = /^[0-9a-f]{7,64}\s*$/i.test(content);
+    } else {
+      valid = isValidTestStatusKey(content);
+    }
+    if (!valid) throw new Error(`監視記録の形式が不正です: ${file}`);
+  }
+}
+
 /**
  * poll-reviews のポーリング実行ループ。
  *
@@ -221,11 +222,10 @@ async function runPollReviews(params, deps = {}) {
   const writeStdoutFn = deps.writeStdoutFn || ((text) => process.stdout.write(text));
   const writeStderrFn = deps.writeStderrFn || ((text) => process.stderr.write(text));
   const sleepFn = deps.sleepFn || ((ms) => new Promise(r => setTimeout(r, ms)));
-  const checkParentFn = deps.checkParentFn || (() => true);
-  const cleanupFn = deps.cleanupFn || (() => {});
+  const signal = deps.signal;
 
   const ghCapture = deps.ghCaptureFn || ((args) => {
-    const r = spawnSync('gh', args, { encoding: 'utf8' });
+    const r = (deps.spawnSyncFn || spawnSync)('gh', args, { encoding: 'utf8', timeout: 30000 });
     if (r.status !== 0) {
       writeStderrFn(`poll-reviews: gh ${args.join(' ')} 失敗 (status ${r.status}): ${(r.stderr || '').toString().trim()}\n`);
       return null;
@@ -273,12 +273,7 @@ async function runPollReviews(params, deps = {}) {
     }
     cycle++;
 
-    // dead-man's switch: 親セッション生存確認
-    if (!checkParentFn()) {
-      writeStderrFn('poll-reviews: parent stdin reached EOF — exiting\n');
-      cleanupFn();
-      return { exitCode: 0, reason: 'parent_dead' };
-    }
+    if (signal?.aborted) return { exitCode: 0, reason: 'stopped' };
 
     const prJson = ghCapture(['pr', 'view', String(pr), '--repo', repo,
       '--json', 'state,headRefOid,author', '-q', '[.state, .headRefOid, (.author.login // "")] | join("|")']);
@@ -296,7 +291,6 @@ async function runPollReviews(params, deps = {}) {
     const terminalEvent = reviewTerminalEvent(state, String(pr));
     if (terminalEvent) {
       writeStdoutFn(`${terminalEvent}\n`);
-      cleanupFn();
       return { exitCode: 0, terminalEvent };
     }
 
@@ -306,6 +300,7 @@ async function runPollReviews(params, deps = {}) {
       fsMod.writeFileSync(shaFile, headSha);
       if (prevSha) {
         writeStdoutFn(`PR_PUSH:${headSha}\n`);
+        if (deps.onPush) deps.onPush(headSha);
         isPushEvent = true;
       }
     }
@@ -348,16 +343,7 @@ async function runPollReviews(params, deps = {}) {
         fullLayers: testConfig && testConfig.source === 'declared'
           ? Object.keys(testConfig.layers).filter(name => testConfig.layers[name].scope === 'full') : undefined,
       });
-      const evalKey = [
-        testEvaluation.status,
-        testEvaluation.declaredSha || '',
-        testEvaluation.headSha || '',
-        testEvaluation.provenance || 'unknown',
-        testEvaluation.scope || 'unknown',
-        testEvaluation.fail === undefined ? '' : testEvaluation.fail,
-        testEvaluation.pass === undefined ? '' : testEvaluation.pass,
-        formatTestStatusEvent(testEvaluation).split(':').at(-1),
-      ].join(':');
+      const evalKey = formatTestStatusKey(testEvaluation);
       const prevEvalKey = fsMod.existsSync(testStatusFile) ? fsMod.readFileSync(testStatusFile, 'utf8').trim() : '';
 
       if (evalKey !== prevEvalKey || isPushEvent) {
@@ -400,120 +386,7 @@ async function runPollReviews(params, deps = {}) {
   }
 }
 
-/**
- * poll-reviews の CLI メイン関数。
- * process.exit() は直接呼ばず、結果オブジェクト（exitCode 等）を返す。
- * require.main === module の薄いエントリポイントから呼び出される。
- *
- * @param {string[]} [argv]
- * @param {object} [deps]
- * @returns {Promise<{exitCode:number}>}
- */
-async function main(argv = process.argv.slice(2), deps = {}) {
-  const parseFlagsFn = deps.parseFlagsFn || parseFlags;
-  const resolveWorkspaceFn = deps.resolveWorkspaceFn || resolveWorkspace;
-  const pollReviewsStateFilesFn = deps.pollReviewsStateFilesFn || pollReviewsStateFiles;
-  const registerProcessFn = deps.registerProcessFn || registerProcess;
-  const lifecycleCleanupFn = deps.lifecycleCleanupFn || lifecycleCleanup;
-  const notifyWatchdogExitFn = deps.notifyWatchdogExitFn || notifyWatchdogExit;
-  const runPollReviewsFn = deps.runPollReviewsFn || runPollReviews;
-  const logFn = deps.logFn || console.log;
-  const errorFn = deps.errorFn || console.error;
-  const fsMod = deps.fs || fs;
-
-  let values, rest;
-  try {
-    ({ values, rest } = parseFlagsFn(argv, {
-      flags: {},
-      booleans: ['--help', '-h', '--no-review-events'],
-      // pr（必須）・workspace・interval の3つまで。未知フラグ・余剰位置引数はパーサ側で拒否。
-      positionals: { min: 1, max: 3 },
-    }));
-  } catch (err) {
-    if (err.name !== 'ArgsValidationError') throw err;
-    if (err.helpRequested) {
-      logFn(USAGE);
-      return { exitCode: 0 };
-    }
-    for (const e of err.errors) errorFn(`poll-reviews: ${e.message}`);
-    errorFn(USAGE);
-    return { exitCode: 1 };
-  }
-
-  if (values['--help'] || values['-h']) {
-    logFn(USAGE);
-    return { exitCode: 0 };
-  }
-
-  const noReviewEvents = Boolean(values['--no-review-events']);
-  const [pr, workspaceArg, intervalArg] = rest;
-  const intervalSec = parseInt(intervalArg || '30');
-
-  if (!pr) {
-    errorFn(USAGE);
-    return { exitCode: 1 };
-  }
-
-  // 他スクリプト（poll-pr.js等）と同じ workspace 解決順（引数 >
-  // GH_MAESTRO_WORKSPACE env > CWD探索）に統一する。素の process.cwd() フォールバックだと、CWD が
-  // ホームディレクトリ配下のどこか等に誤解決される余地が残るため使わない
-  // （Issue #214: process-lifecycle.js の PID registry が managed root と衝突する事故の一因）。
-  const workspace = resolveWorkspaceFn(workspaceArg);
-  if (!workspace) {
-    errorFn('poll-reviews: ワークスペースを解決できません。--workspace を指定するか、.gh-maestro/ のあるディレクトリで実行してください。');
-    return { exitCode: 1 };
-  }
-
-  const stateFiles = pollReviewsStateFilesFn(workspace, pr);
-
-  // ── ライフサイクル管理 ─────────────────────────────────────────────────
-
-  const checker = deps.liveness || processLiveness;
-  const checkParent = checker.watchParent();
-
-  // PID registry に自己登録
-  registerProcessFn(workspace, { script: 'poll-reviews.js' });
-
-  function cleanup() {
-    lifecycleCleanupFn(workspace, () => {
-      for (const file of stateFiles.files) {
-        try { fsMod.unlinkSync(file); } catch {}
-      }
-    });
-  }
-
-  if (deps.registerSignalHandlers !== false) {
-    process.on('SIGINT',  () => { cleanup(); process.exit(0); });
-    process.on('SIGTERM', () => { cleanup(); process.exit(0); });
-
-    // 異常終了（非ゼロexit）を orchestrator へ通知する（Issue #289 受け入れ条件3）。
-    // 正常終了（exit 0: SIGINT/SIGTERM/親セッション消滅/MERGED/CLOSED）では何もしない。
-    // process.on('exit') は同期コードしか実行できないため、共有ヘルパーは spawnSync で
-    // 同期投稿する（best-effort・throwしない）。
-    process.on('exit', () => { notifyWatchdogExitFn({ workspace, scriptName: 'poll-reviews.js' }); });
-  }
-
-  try {
-    const result = await runPollReviewsFn({
-      pr,
-      workspace,
-      intervalSec,
-      noReviewEvents,
-    }, {
-      checkParentFn: checkParent,
-      cleanupFn: cleanup,
-      ...deps.runPollReviewsDeps,
-    });
-    return result;
-  } catch (err) {
-    errorFn('poll-reviews fatal:', err);
-    cleanup();
-    return { exitCode: 1 };
-  }
-}
-
 module.exports = {
-  main,
   isValidCommentId,
   isValidPrCommentId,
   buildPrCommentRelayEvents,
@@ -523,14 +396,6 @@ module.exports = {
   reviewTerminalEvent,
   formatTestStatusEvent,
   pollReviewsStateFiles,
+  validateReviewCursors,
   runPollReviews,
 };
-
-if (require.main === module) {
-  main().then((result) => {
-    process.exit(result.exitCode);
-  }).catch((err) => {
-    console.error('poll-reviews fatal:', err);
-    process.exit(1);
-  });
-}

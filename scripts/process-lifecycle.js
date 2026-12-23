@@ -28,8 +28,8 @@ function getLiveness(candidate) {
 }
 
 function captureSelfForRole(checker, workspace, kind, name) {
-  // A parent may have supplied this process's identity explicitly (for example,
-  // poll-pr-monitor -> poll-pr). Preserve that resource. Standalone entrypoints
+  // A parent may have supplied this process's identity explicitly. Preserve
+  // that resource. Standalone entrypoints
   // derive a stable endpoint from their workspace and logical role.
   if (process.env.GH_MAESTRO_RESOURCE_KEY !== undefined
       || process.env.GH_MAESTRO_INSTANCE_ID !== undefined) {

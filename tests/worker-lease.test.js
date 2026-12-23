@@ -1019,6 +1019,27 @@ test('acquireResidentLease: plugin takeover は生存中の同役割monitorを�
   }
 });
 
+test('PR監視の引き継ぎは旧ツリーの停止失敗後に旧endpointが消えても開始しない', () => {
+  const store = tempStore();
+  const workspace = store._tmpDir;
+  let oldAlive = true;
+  const checker = createTestLiveness({ probePid: (pid) => pid === process.pid ? 'alive' : oldAlive ? 'alive' : 'dead' });
+  try {
+    installTestLiveness(checker);
+    const role = lease.POLL_PR_MONITOR_ROLE;
+    const oldRef = checker.captureProcess(4242, { workspace, kind: 'resident', name: role, instanceId: 'old-monitor' });
+    const residentStore = lease.createResidentLeaseStore(workspace);
+    residentStore.write(lease.roleLeaseKey(role), checker.writeRef({ workerName: role, phase: 'active', createdAt: new Date().toISOString() }, oldRef));
+    lease._setKillProcessTree(() => { oldAlive = false; throw new Error('descendant alive'); });
+    lease._setSleep(() => {});
+    const processRef = checker.prepareSelf({ workspace, kind: 'resident', name: role });
+    assert.throws(() => lease.acquireResidentLease({ workspace, role, handoff: true, takeover: true, strictTreeStop: true, processRef }), /descendant alive/);
+    assert.equal(residentStore.read(lease.roleLeaseKey(role)).pid, 4242);
+  } finally {
+    cleanupStore(store);
+  }
+});
+
 test('acquireResidentLease: plugin takeover は旧monitorがunknownなら停止もlease置換もしない', () => {
   const store = tempStore();
   const workspace = store._tmpDir;

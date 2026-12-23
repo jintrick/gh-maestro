@@ -4,7 +4,6 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  main,
   isValidCommentId,
   isValidPrCommentId,
   buildPrCommentRelayEvents,
@@ -349,60 +348,10 @@ test('extractTestDeclaration: 形式不正や欠落のあるコメントを安�
   assert.equal(extractTestDeclaration(123), null);
 });
 
-// ── CLI: workspace 解決（サブプロセス経由） ─────────────────────────────────
-// workspace 解決は gh 呼び出しより前に行われるため、この検証だけなら実 gh 呼び出しは発生しない。
-
 const path = require('path');
-const { spawnSync } = require('child_process');
 const { createTempDirScope } = require('../scripts/shared/temp-directory');
-
-const pollReviewsScript = path.join(__dirname, '../scripts/poll-reviews.js');
 const tempDirScope = createTempDirScope();
-
 test.after(() => tempDirScope.cleanup());
-
-// ── CLI 引数境界テスト ───────────────────────────────────────────────────
-
-test('CLI: 未知のフラグを指定すると非ゼロで exit', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '12', '--unknown-flag'], { encoding: 'utf8' });
-  assert.notEqual(res.status, 0);
-  assert.ok(res.stderr.includes('未知の引数') || res.stderr.includes('--unknown-flag'));
-});
-
-test('CLI: --no-review-manager は未知フラグとして拒否される', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '--no-review-manager'], { encoding: 'utf8' });
-  assert.equal(res.status, 1);
-  assert.ok(res.stderr.includes('--no-review-manager') || res.stderr.includes('未知の引数'));
-});
-
-test('CLI: --no-review-events は未知フラグにならずパースされる', () => {
-  const res = spawnSync(process.execPath, [pollReviewsScript, '--no-review-events'], { encoding: 'utf8' });
-  assert.equal(res.status, 1);
-  assert.ok(res.stderr.includes('poll-reviews: 位置引数が必要です'));
-});
-
-test('CLI: 子プロセス起動で --no-review-events 引数が runPollReviews まで渡る', () => {
-  const probe = `
-    const { main } = require(${JSON.stringify(pollReviewsScript)});
-    main(['100', '/test/workspace', '--no-review-events'], {
-      resolveWorkspaceFn: (w) => w,
-      liveness: { watchParent: () => () => true },
-      registerProcessFn: () => {},
-      registerSignalHandlers: false,
-      pollReviewsStateFilesFn: () => ({ files: [] }),
-      runPollReviewsFn: async (params) => {
-        process.stdout.write(JSON.stringify(params));
-        return { exitCode: 0 };
-      },
-    });
-  `;
-  const res = spawnSync(process.execPath, ['-e', probe], { encoding: 'utf8' });
-  assert.equal(res.status, 0);
-  const parsed = JSON.parse(res.stdout);
-  assert.equal(parsed.noReviewEvents, true);
-  assert.equal(parsed.pr, '100');
-  assert.equal(parsed.workspace, '/test/workspace');
-});
 
 // ── runPollReviews: --no-review-events 振る舞い ────────────────────────────
 
@@ -447,7 +396,7 @@ test('runPollReviews: noReviewEvents=true のとき inline comments と formal r
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
@@ -503,7 +452,7 @@ test('runPollReviews: noReviewEvents=false のとき inline comments と formal 
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
@@ -541,7 +490,7 @@ test('runPollReviews: noReviewEvents=true でも MERGED / CLOSED 終端検出が
   }, {
     ghCaptureFn: mockGhCapture,
     repo: 'owner/repo',
-    checkParentFn: () => true,
+
     writeStdoutFn: (text) => stdoutLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
@@ -563,9 +512,25 @@ test('pollReviewsStateFiles: 状態ファイルのパス定義を一元的に払
 });
 
 // 退行経路6（PR #655〜）: 親の監視は PID 監視から stdin EOF 監視へ変わった。
-// 親が居ない（checkParentFn が false）と、GitHub を1回も照会せず parent_dead で終了すること。
-// 親の生存確認を loop の後ろへ移す、または無視すると、この検査が落ちる。
-test('runPollReviews: 親の stdin が EOF（親が居ない）なら GitHub を照会せず parent_dead で終了する', async () => {
+test('runPollReviews: ghタイムアウトを接続失敗として通知する', async () => {
+  const tmpDir = tempDirScope.mkdtemp('poll-reviews-timeout-');
+  const output = [];
+  const calls = [];
+  await runPollReviews({ pr: 100, workspace: tmpDir, maxCycles: 1 }, {
+    repo: 'owner/repo',
+    spawnSyncFn: (_cmd, _args, options) => {
+      calls.push(options);
+      return { status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) };
+    },
+    writeStdoutFn: (line) => output.push(line),
+    writeStderrFn: () => {},
+    sleepFn: async () => {},
+  });
+  assert.ok(calls.every((options) => Number.isFinite(options.timeout) && options.timeout > 0));
+  assert.ok(output.some((line) => line.startsWith('POLL_ERROR:')));
+});
+
+test('runPollReviews: 中断済みならGitHubを照会せず終了する', async () => {
   const tmpDir = tempDirScope.mkdtemp('poll-reviews-parent-eof-');
   const ghCalls = [];
   const stderrLines = [];
@@ -579,17 +544,17 @@ test('runPollReviews: 親の stdin が EOF（親が居ない）なら GitHub を
   }, {
     ghCaptureFn: (args) => { ghCalls.push(args); return ''; },
     repo: 'owner/repo',
-    checkParentFn: () => false,
+    signal: AbortSignal.abort(),
     writeStdoutFn: (text) => stdoutLines.push(text),
     writeStderrFn: (text) => stderrLines.push(text),
     sleepFn: () => Promise.resolve(),
   });
 
   assert.equal(res.exitCode, 0);
-  assert.equal(res.reason, 'parent_dead');
-  assert.equal(ghCalls.length, 0, '親が居ない間は GitHub を照会しない');
-  assert.equal(stdoutLines.length, 0, '親が居ない間は中継イベントを出さない');
-  assert.ok(stderrLines.join('').includes('parent stdin reached EOF'), '終了理由を標準エラーへ出す');
+  assert.equal(res.reason, 'stopped');
+  assert.equal(ghCalls.length, 0);
+  assert.equal(stdoutLines.length, 0);
+  assert.equal(stderrLines.length, 0);
 });
 
 
