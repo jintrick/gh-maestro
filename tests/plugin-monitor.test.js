@@ -56,6 +56,7 @@ async function until(predicate) {
 async function withMonitor(t, {
   comments = [REPORT], workersText, prepare, findPr = () => '42', readTarget, previousStopError = null,
   wrapScan = (scan) => scan, intervalMs = 60000, run,
+  repoView = () => ({ status: 0, stdout: 'test/repo\n' }), prDeps = {},
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghm-plugin-monitor-'));
   const meta = path.join(dir, '.gh-maestro');
@@ -67,7 +68,7 @@ async function withMonitor(t, {
 
   const counts = { fetches: 0, launches: 0, prLookups: 0 };
   const output = [];
-  msgPoll._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+  msgPoll._setGhRepoView(repoView);
   msgPoll._setGhApiComments(() => { counts.fetches++; return { status: 0, stdout: JSON.stringify(comments) }; });
   msgPoll._setTryClaimDelivery(() => ({ claimed: true, release() {} }));
   msgPoll._setWaitForLegacyDelivery(() => 'gone');
@@ -103,6 +104,7 @@ async function withMonitor(t, {
         isSlowLayerDeclaredFn: () => false,
       },
       monitorReviewsFn: async () => 0,
+      ...prDeps,
     },
   });
   t.after(async () => {
@@ -207,6 +209,28 @@ test('workers.json が壊れていても PR 監視は続く', (t) => withMonitor
     assert.equal(counts.fetches, 0);
   },
 }));
+
+test('受信側と PR 側がどちらも解決できない状態から回復すると、両方の通知が届く', (t) => {
+  let recovered = false;
+  let now = 0;
+  return withMonitor(t, {
+    repoView: () => (recovered ? { status: 0, stdout: 'test/repo\n' } : { status: 1, stderr: 'no-remote' }),
+    prDeps: {
+      nowFn: () => now,
+      resolveRepoFn: () => (recovered ? { ok: true, repo: 'test/repo' } : { ok: false, error: 'no-remote' }),
+    },
+    run: async ({ output, tick }) => {
+      await until(() => { tick(); return notifications(output, 'poll-pr-monitor.js').length > 0; });
+      recovered = true;
+      now = 30000;
+      await until(() => { tick(); return output.includes('NEW_MESSAGE:5:3') && output.includes('PR_DETECTED:42'); });
+      assert.equal(notifications(output, '"source":"msg-poll.js"').length, 1);
+      assert.equal(notifications(output, '"source":"poll-pr-monitor.js"').length, 1);
+      assert.equal(count(output, 'NEW_MESSAGE:5:3'), 1);
+      assert.equal(count(output, 'PR_DETECTED:42'), 1);
+    },
+  });
+});
 
 test('stop は PR 監視の停止が終わるまで解決せず、巡回の予約を取り消す', async () => {
   let finishStop;

@@ -188,7 +188,7 @@ test('既定のレビュー監視でpushを検出するとslowとCIが新HEADを
   const slowHeads = [];
   const output = [];
   let cycle = 0;
-  const active = spawnTarget({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: (line) => output.push(line),
     runPollPrDeps: {
@@ -423,7 +423,7 @@ test('停止後に完了したslowから旧対象の通知を出さない', asyn
   const output = [];
   let finishSlow;
   let finishReview;
-  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: (line) => output.push(line),
     writeStderrFn: () => {},
@@ -458,7 +458,7 @@ async function targetWithSlowChild(dir, checker) {
   const ref = checker.captureProcess(child.pid, { workspace: dir, kind: 'slow-test', name: '41:head' });
   let finishSlow;
   let finishReview;
-  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: () => {},
     runPollPrDeps: {
@@ -633,4 +633,79 @@ test('監視開始時と停止後の両方で回収が失敗しても停止を�
   assert.ok(bodies.filter((body) => body.includes(stateFile)).length >= 2);
   assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
   assert.ok(lines.includes('PR_DETECTED:42\n'));
+});
+
+const retryTarget = (generation, issue) => ({ generation, issue, baseBranch: null, noReviewManager: true, noReviewEvents: true });
+
+// 1周を10秒として時刻を進め、周回ごとの対象と解決結果を差し替える。
+async function runRepoRetry(t, { iterations, targetAt = () => retryTarget('g', '7'), resolveAt, abortAfter }) {
+  const dir = workspace(t);
+  const output = [];
+  const attempts = [];
+  const issues = [];
+  const controller = new AbortController();
+  let iteration = 0;
+  await runPrMonitor({ workspace: dir, signal: controller.signal }, {
+    maxIterations: iterations,
+    nowFn: () => iteration * 10000,
+    readTargetFn: () => targetAt(iteration),
+    sleepFn: async () => {
+      iteration++;
+      if (iteration === abortAfter) controller.abort();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    resolveRepoFn: () => { attempts.push(iteration); return resolveAt(attempts.length); },
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    recoverOrphanedSlowRunsFn: () => [],
+    runPollPrDeps: {
+      findPrFn: () => { issues.push(targetAt(iteration)?.issue); return '42'; },
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false,
+    },
+    monitorReviewsFn: async () => 0,
+  });
+  const notices = listUnprocessedResidentAuditEvents(dir).filter((item) => item.event.type === 'notification');
+  return { output, attempts, issues, notices };
+}
+const unresolved = { ok: false, error: 'no-remote' };
+const resolvedRepo = { ok: true, repo: 'example/repo' };
+
+test('リポジトリを解決できない対象は30秒ごとに試し直し、通知は1回で、解決後に一度だけ監視する', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 12, resolveAt: (n) => (n < 3 ? unresolved : resolvedRepo) });
+  assert.deepEqual(result.attempts, [0, 3, 6]);
+  assert.equal(result.notices.length, 1);
+  assert.equal(result.notices[0].event.detail.issue, '7');
+  assert.match(result.notices[0].event.detail.body, /no-remote/);
+  assert.equal(result.output.filter((line) => line === 'PR_DETECTED:42\n').length, 1);
+});
+
+test('リポジトリ解決が例外を投げても、次の試行で監視を始める', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 6, resolveAt: (n) => {
+    if (n === 1) throw new Error('spawn-failed');
+    return resolvedRepo;
+  } });
+  assert.match(result.notices[0].event.detail.body, /spawn-failed/);
+  assert.ok(result.output.includes('PR_DETECTED:42\n'));
+});
+
+test('開始待ちの間に対象が切り替わると、待たずに新しい対象だけを始める', async (t) => {
+  const result = await runRepoRetry(t, {
+    iterations: 4,
+    targetAt: (i) => (i < 1 ? retryTarget('old', '7') : retryTarget('new', '8')),
+    resolveAt: (n) => (n === 1 ? unresolved : resolvedRepo),
+  });
+  assert.deepEqual(result.attempts, [0, 1]);
+  assert.deepEqual(result.issues, ['8']);
+});
+
+test('開始待ちの間に対象が消えると、解決を試みない', async (t) => {
+  const result = await runRepoRetry(t, {
+    iterations: 8, targetAt: (i) => (i < 1 ? retryTarget('g', '7') : null), resolveAt: () => unresolved,
+  });
+  assert.deepEqual(result.attempts, [0]);
+});
+
+test('開始待ちの間に停止すると、PRを探さずに終わる', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 100, abortAfter: 2, resolveAt: () => unresolved });
+  assert.deepEqual(result.attempts, [0]);
+  assert.deepEqual(result.issues, []);
 });

@@ -249,3 +249,17 @@ test('plugin monitor 以外の起動は、リポジトリを解決できなけ�
     assert.equal(msgPoll.main(['orchestrator', '--workspace', dir, '--once']).code, 1);
   });
 });
+
+test('plugin monitor は排他の準備が例外を投げたら、理由を通知して終了する', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    msgPoll._setParentLiveness({ ...fakeLiveness, prepareSelf: () => { throw new Error('endpoint-broken'); } });
+    try {
+      const result = msgPoll.main(['orchestrator', '--workspace', dir, '--plugin-monitor']);
+      assert.equal(result.code, 1);
+      assert.equal(result.lines.filter((line) => line.startsWith('RESIDENT_NOTIFICATION:') && line.includes('endpoint-broken')).length, 1);
+    } finally {
+      msgPoll._setParentLiveness(fakeLiveness);
+    }
+  });
+});

@@ -108,7 +108,9 @@ PR監視（orchestrator plugin monitor のみ）:
   受信の巡回が例外を投げても RESIDENT_NOTIFICATION（source: msg-poll.js）を出して続ける。
   GitHub への照会は同期呼び出しのため、片方の照会中はもう片方が待つ。
   workers.json が壊れている間も PR 監視は続く。リポジトリを解決できないときは終了せず、
-  解決できるまで受信と配送を始めない。監視の排他（role lease）を取得できないときは
+  受信・配送・PR監視のどれも、解決できしだい自動で始める。PR監視は対象を始めるときに
+  30秒間隔で解決し直し、理由を RESIDENT_NOTIFICATION（source: poll-pr-monitor.js）で
+  通知する。監視の排他（role lease）を取得できないときは
   monitor 全体が終了する。終了時（SIGINT / SIGTERM）は PR 監視を止めてから lease を解放する。
 
 Output (stdout):
@@ -402,7 +404,6 @@ function main(argsOverride, opts = {}) {
   };
   if (!onceMode) {
     // leaseとPID registryへ同じOS資源参照を保存する。
-    residentIdentity = _parentLiveness.prepareSelf({ workspace, kind: 'resident', name: role });
     const handoffTargets = () => {
       const workerNameForRegistry = self !== 'orchestrator' ? self : null;
       return findRunningInstances(workspace, {
@@ -410,6 +411,7 @@ function main(argsOverride, opts = {}) {
       });
     };
     try {
+      residentIdentity = _parentLiveness.prepareSelf({ workspace, kind: 'resident', name: role });
       const res = acquireResidentLease({
         workspace,
         role,
@@ -438,7 +440,7 @@ function main(argsOverride, opts = {}) {
       residentLease = res;
     } catch (e) {
       notifyStartupFailure(`⚠️ 監視の排他を取得できないため monitor を終了します: ${e.message}`);
-      writeErr(`msg-poll: 重複起動を検出しました。${e.message}`);
+      writeErr(`msg-poll: 監視の排他を取得できません。${e.message}`);
       return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode, intervalMs, residentLease: null };
     }
   }

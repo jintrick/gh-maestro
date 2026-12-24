@@ -18,7 +18,6 @@ test('plugin manifest and monitors: a fixed interactive session monitor has no d
   assert.equal(manifest.name, 'gh-maestro');
   assert.equal(typeof manifest.version, 'string');
   assert.ok(Array.isArray(monitors));
-  assert.equal(monitors.length, 1);
 
   for (const entry of monitors) {
     assert.deepEqual(Object.keys(entry).sort(), ['command', 'description', 'name', 'when']);

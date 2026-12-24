@@ -17,6 +17,8 @@ const { findRunningInstances } = require('./process-lifecycle');
 const { POLL_PR_MONITOR_ROLE } = require('./shared/worker-lease');
 
 const DEFAULT_INTERVAL_MS = 1000;
+// PR の検出を照会する間隔と同じ。ループの間隔で照会すると、同期照会が受信監視を止め続ける。
+const REPO_RETRY_MS = 30 * 1000;
 
 function stopLegacyPrMonitors(workspace, checker = processLiveness) {
   for (const script of ['poll-pr.js', 'poll-reviews.js']) {
@@ -63,7 +65,7 @@ function takeOverPrMonitor(workspace, deps = {}) {
   validateReviewCursors(workspace);
 }
 
-function spawnTarget(target, workspace, deps = {}) {
+function spawnTarget(target, workspace, repo, deps = {}) {
   const controller = new AbortController();
   const writeOut = deps.writeStdoutFn || ((chunk) => process.stdout.write(chunk));
   const writeErr = deps.writeStderrFn || ((chunk) => process.stderr.write(chunk));
@@ -91,11 +93,9 @@ function spawnTarget(target, workspace, deps = {}) {
   };
   state.promise = Promise.resolve().then(async () => {
     validateReviewCursors(workspace);
-    const resolved = (deps.resolveRepoFn || resolveRepo)({ workspace });
-    if (!resolved.ok) throw new Error(resolved.error);
     return runPollPr({
       issue: target.issue,
-      repo: resolved.repo,
+      repo,
       workspace,
       baseBranch: target.baseBranch,
       noReviewManager: target.noReviewManager,
@@ -116,7 +116,7 @@ function spawnTarget(target, workspace, deps = {}) {
         const result = await runPollReviews({
             pr, workspace: reviewWorkspace, intervalSec: Number(interval), noReviewEvents: options.noReviewEvents,
           }, {
-            repo: resolved.repo,
+            repo,
             sleepFn: sleep,
             signal: controller.signal,
             writeStdoutFn: emit,
@@ -219,7 +219,11 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, signa
   const writeStdoutFn = deps.writeStdoutFn || ((chunk) => process.stdout.write(chunk));
   const writeStderrFn = deps.writeStderrFn || ((chunk) => process.stderr.write(chunk));
   const maxIterations = deps.maxIterations === undefined ? Infinity : deps.maxIterations;
+  const resolveRepoFn = deps.resolveRepoFn || resolveRepo;
+  const nowFn = deps.nowFn || Date.now;
   let active = null;
+  // リポジトリを解決できず、まだ始めていない対象。完了扱いにはしない。
+  let waiting = null;
   let finishedGeneration = null;
   let recoveryPending = false;
   let recoveredThisIteration = false;
@@ -238,6 +242,30 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, signa
     }
   };
   function silentOutput() {}
+  // 解決できなければ null を返し、REPO_RETRY_MS が経つまで照会しない。
+  const resolveTargetRepo = (target) => {
+    if (waiting?.generation !== target.generation) {
+      waiting = { generation: target.generation, retryAt: 0, reportedReason: null };
+    }
+    if (nowFn() < waiting.retryAt) return null;
+    let resolved;
+    try {
+      resolved = resolveRepoFn({ workspace });
+    } catch (error) {
+      resolved = { ok: false, error: error.message };
+    }
+    if (resolved.ok) {
+      waiting = null;
+      return resolved.repo;
+    }
+    waiting.retryAt = nowFn() + REPO_RETRY_MS;
+    if (waiting.reportedReason !== resolved.error) {
+      recordResidentNotification({ workspace, source: 'poll-pr-monitor.js', issue: target.issue,
+        body: `リポジトリを解決できないためPR監視を始められません。解決できしだい自動で始めます: ${resolved.error}` });
+      waiting.reportedReason = resolved.error;
+    }
+    return null;
+  };
   const stopActive = async (preserveReviewManager = false) => {
     if (!active) return;
     const old = active;
@@ -264,6 +292,7 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, signa
 
       const target = readTargetFn(workspace);
       if (!target) {
+        waiting = null;
         await stopActive();
         if (recoveryPending && !recoveredThisIteration) recover(silentOutput);
         await sleepFn(intervalMs);
@@ -293,11 +322,14 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, signa
         recover();
       }
       if (!active && finishedGeneration !== target.generation) {
-        try {
-          active = spawnTarget(target, workspace, { ...deps, writeStdoutFn, writeStderrFn });
-        } catch (error) {
-          writeStderrFn(`poll-pr-monitor: PR監視の開始に失敗しました: ${error.message}\n`);
-          finishedGeneration = target.generation;
+        const repo = resolveTargetRepo(target);
+        if (repo) {
+          try {
+            active = spawnTarget(target, workspace, repo, { ...deps, writeStdoutFn, writeStderrFn });
+          } catch (error) {
+            writeStderrFn(`poll-pr-monitor: PR監視の開始に失敗しました: ${error.message}\n`);
+            finishedGeneration = target.generation;
+          }
         }
       }
       if (!active && recoveryPending && !recoveredThisIteration) recover(silentOutput);
