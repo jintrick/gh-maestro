@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
+const { resolveRepo } = require('./shared/repo');
 const { validateField } = require('./shared/validate');
 const { isRetryableGhFailure, graphqlListComments } = require('./shared/gh-fallback');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
@@ -452,15 +453,25 @@ function main(argsOverride, opts = {}) {
   let reportedRepoError = null;
   // 解決できたら repo を確定して true。失敗の理由は writeErr する。
   const resolveRepository = () => {
-    const repoResult = _ghRepoView(ghOpts);
-    if (repoResult.status !== 0) {
-      const reason = `リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`;
+    // 配送は空のリポジトリ名で作ると作り直されないため、PR監視と同じ判定を使う。
+    if (deliveryEnabled) {
+      const resolved = resolveRepo({ workspace }, { ghRepoViewFn: _ghRepoView });
+      if (resolved.ok) {
+        repo = resolved.repo;
+        return true;
+      }
+      const reason = `リポジトリを解決できません: ${resolved.error}`;
       writeErr(`msg-poll: ${reason}`);
       // plugin monitor は PR 監視も動かすので終了せず、次の巡回で解決し直す。
-      if (deliveryEnabled && reportedRepoError !== reason) {
+      if (reportedRepoError !== reason) {
         writeOut(formatResidentNotification('msg-poll.js', `⚠️ ${reason}。解決できるまで受信と配送を始めません。`));
         reportedRepoError = reason;
       }
+      return false;
+    }
+    const repoResult = _ghRepoView(ghOpts);
+    if (repoResult.status !== 0) {
+      writeErr(`msg-poll: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
       return false;
     }
     repo = repoResult.stdout.trim();

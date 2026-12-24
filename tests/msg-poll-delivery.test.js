@@ -242,6 +242,30 @@ test('plugin monitor はリポジトリを解決できなくても終了せず�
   });
 });
 
+test('plugin monitor は gh の出力が空なら配送を作らず、解決できたリポジトリ名で配送する', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    let attempts = 0;
+    const monitor = start(dir, {
+      comments: [comment(3, 'issue-5-coder-a', '2026-07-25T00:00:03Z')],
+      repoView: () => ({ status: 0, stdout: ++attempts < 3 ? '\n' : 'test/repo\n' }),
+    });
+    const checkedRepos = [];
+    closedPrGuard._setListFn((repo) => {
+      checkedRepos.push(repo);
+      return { status: 0, stdout: '[]', stderr: '' };
+    });
+    monitor.scan();
+    assert.deepEqual(monitor.fetches, []);
+    const lines = monitor.scan();
+    monitor.close();
+
+    assert.equal(lines.filter((line) => line.startsWith('RESIDENT_NOTIFICATION:') && line.includes('リポジトリ名が空です')).length, 1);
+    assert.equal(monitor.launches.length, 1);
+    assert.deepEqual(checkedRepos, ['test/repo']);
+  });
+});
+
 test('plugin monitor 以外の起動は、リポジトリを解決できなければ終了コード1', () => {
   withDir((dir) => {
     setup(dir, { workers: WORKERS });
