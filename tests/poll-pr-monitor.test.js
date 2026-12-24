@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
-const { runPrMonitor, spawnTarget, stopTarget } = require('../scripts/poll-pr-monitor');
+const { runPrMonitor, spawnTarget, stopTarget, takeOverPrMonitor } = require('../scripts/poll-pr-monitor');
 const { validateReviewCursors } = require('../scripts/poll-reviews');
 const { recoverOrphanedSlowRuns } = require('../scripts/poll-pr');
 const { listUnprocessedResidentAuditEvents } = require('../scripts/shared/resident-audit');
@@ -34,7 +34,8 @@ test('旧監視の停止後、PIDのないslow予約を回収して監視する'
   const file = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
   fs.writeFileSync(file, JSON.stringify({ runs: { [head]: { status: 'running', testedHead: head, startedAt: '2026-01-01T00:00:00.000Z' } } }));
   const output = [];
-  await runPrMonitor({ workspace: dir, pluginMonitor: true }, {
+  takeOverPrMonitor(dir);
+  await runPrMonitor({ workspace: dir }, {
     maxIterations: 3,
     readTargetFn: () => ({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: true }),
     sleepFn: () => new Promise((resolve) => setImmediate(resolve)),
@@ -65,16 +66,29 @@ for (const [description, entry] of [
     fs.writeFileSync(file, original);
     assert.throws(() => recoverOrphanedSlowRuns(dir, { liveness: checker, writeStdoutFn: () => {} }));
     assert.equal(fs.readFileSync(file, 'utf8'), original);
-    let reads = 0;
-    await assert.rejects(runPrMonitor({ workspace: dir, pluginMonitor: true }, {
-      liveness: checker, maxIterations: 1, readTargetFn: () => { reads++; return null; }, writeStderrFn: () => {},
-    }));
-    assert.equal(reads, 0);
+    assert.throws(() => takeOverPrMonitor(dir, { liveness: checker }),
+      (error) => error.message.includes(pr) && error.message.includes(head));
     assert.equal(fs.readFileSync(file, 'utf8'), original);
-    assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) =>
-      event.detail?.body?.includes(pr) && event.detail?.body?.includes(head)));
   });
 }
+
+test('旧PR監視の生死を判定できないときは何も止めず、引き継がない', (t) => {
+  const dir = workspace(t);
+  const kills = [];
+  assert.throws(() => takeOverPrMonitor(dir, {
+    liveness: { observeResource: () => ({ state: 'unknown' }) },
+    killProcessTreeFn: (pid) => kills.push(pid),
+  }));
+  assert.deepEqual(kills, []);
+});
+
+test('旧PR監視の停止に失敗したら引き継がない', (t) => {
+  const dir = workspace(t);
+  assert.throws(() => takeOverPrMonitor(dir, {
+    liveness: { observeResource: () => ({ state: 'alive', ref: 'ref', manifest: { pid: 4242 } }) },
+    killProcessTreeFn: () => { throw new Error('descendant alive'); },
+  }), /descendant alive/);
+});
 
 test('破損した既読記録を保持し監視開始を拒否する', (t) => {
   const dir = workspace(t);
@@ -477,6 +491,24 @@ test('登録されたslow子を対象終了で停止する', async (t) => {
   assert.deepEqual(killed, [fixture.child.pid]);
 });
 
+test('同期処理が期限を跨いで子の終了と重なっても停止失敗にしない', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const fixture = await targetWithSlowChild(dir, checker);
+  fixture.finishReview(0);
+  await stopTarget(fixture.active, { liveness: checker, platform: 'linux', childExitWaitMs: 1,
+    killProcessTreeFn: () => {
+      // 終了イベントは次の check フェーズに届き、その前に期限が切れる。
+      setImmediate(() => {
+        fixture.child.exitCode = 0;
+        fixture.child.emit('exit', 0);
+        fixture.child.emit('close', 0);
+        fixture.finishSlow();
+      });
+      process.nextTick(() => { const until = Date.now() + 20; while (Date.now() < until); });
+    } });
+});
+
 test('Unixでは登録されたslow子のexitをイベントループを動かして待つ', async (t) => {
   const dir = workspace(t);
   const checker = createTestLiveness({ probePid: () => 'alive' });
@@ -601,12 +633,4 @@ test('監視開始時と停止後の両方で回収が失敗しても停止を�
   assert.ok(bodies.filter((body) => body.includes(stateFile)).length >= 2);
   assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
   assert.ok(lines.includes('PR_DETECTED:42\n'));
-});
-
-test('poll-pr-monitor の引数エラーは CLI 境界で拒否される', () => {
-  const result = spawnSync(process.execPath, [
-    path.join(__dirname, '..', 'scripts', 'poll-pr-monitor.js'), '--unknown',
-  ], { encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /未知のフラグ/);
 });

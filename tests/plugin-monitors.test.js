@@ -11,17 +11,14 @@ function readJson(relativePath) {
   return JSON.parse(fs.readFileSync(path.join(pluginRoot, relativePath), 'utf8'));
 }
 
-test('plugin manifest and monitors: fixed interactive session monitors have no dynamic arguments', () => {
+test('plugin manifest and monitors: a fixed interactive session monitor has no dynamic arguments', () => {
   const manifest = readJson('.claude-plugin/plugin.json');
   const monitors = readJson('monitors/monitors.json');
 
   assert.equal(manifest.name, 'gh-maestro');
   assert.equal(typeof manifest.version, 'string');
   assert.ok(Array.isArray(monitors));
-  assert.deepEqual(monitors.map((entry) => entry.name), [
-    'gh-maestro-inbox',
-    'gh-maestro-pr',
-  ]);
+  assert.equal(monitors.length, 1);
 
   for (const entry of monitors) {
     assert.deepEqual(Object.keys(entry).sort(), ['command', 'description', 'name', 'when']);

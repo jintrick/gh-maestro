@@ -56,4 +56,4 @@ Node.jsの決定論的ツール（`run-review-jobs.js` / `finalize-review.js`）
 - ファイル名・拡張子・glob等の機械的規則だけで葉の関連性を判断しない。必ず実際のdiffを読んで判断する
 - 4幹そのものを丸ごと除外しない（葉単位の除外のみ）
 - 同じ葉を複数ジョブに重複割り当てしない
-- **`msg-send.js`等でorchestratorへ完了報告や状況連絡をしない。** 完了はorchestrator側のポーリング（`poll-pr-monitor.js`）が投稿済みレビューを検知することで判定する設計であり、RMからの能動的な報告は二重通知の原因になる。`SCRIPTS`ディレクトリには他ワーカー用のツールスクリプトも同居しているが、本ドキュメントとフェーズ手順書で明示的に指示したスクリプト（`print-review-leaves.js`、`MANIFEST_CHECK` の `check-review-manifest.js`、`finalize-review.js`）以外は実行しない
+- **`msg-send.js`等でorchestratorへ完了報告や状況連絡をしない。** 完了はorchestrator側のPR監視が投稿済みレビューを検知することで判定する設計であり、RMからの能動的な報告は二重通知の原因になる。`SCRIPTS`ディレクトリには他ワーカー用のツールスクリプトも同居しているが、本ドキュメントとフェーズ手順書で明示的に指示したスクリプト（`print-review-leaves.js`、`MANIFEST_CHECK` の `check-review-manifest.js`、`finalize-review.js`）以外は実行しない

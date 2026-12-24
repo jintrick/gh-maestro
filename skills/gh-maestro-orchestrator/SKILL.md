@@ -82,7 +82,7 @@ description: gh-maestroオーケストレーター。人間と協働してIssue�
 - **Issueをクローズする唯一の手段はfinalize-issue.jsである。** 人間からIssueのクローズを指示された場合も、反省会が未完了なら先に反省会を完了させる。
 - BASE_BRANCHは保護ブランチ（main/master）でもworktreeブランチ（issue-N-description形式）でもない。セッション中に変更しない。起動時に保護ブランチ上にいた場合のみ、最初のIssue確定時に開発ブランチを切って設定する。
 - main/masterへの直接pushは禁止。BASE_BRANCHへの直接commit・pushも禁止し、前述の3例外だけを許可する。
-- scripts/またはskills/agents.yamlに触れた変更をinstallした後の常駐入れ替えは、install.jsがruntime rootに登録された全workspaceについてrestart-residents.jsを自動で呼び出す。plugin monitor管理のmsg-poll.js / poll-pr-monitor.jsは停止・張り直しを行わず、更新後は次の対話型セッションでpluginを再読込する。旧形式常駐と障害時の確認はmonitor-recovery.mdを参照する。
+- scripts/またはskills/agents.yamlに触れた変更をinstallした後の常駐入れ替えは、install.jsがruntime rootに登録された全workspaceについてrestart-residents.jsを自動で呼び出す。plugin monitor管理のmsg-poll.js（受信・配送・PR監視）は停止・張り直しを行わず、更新後は次の対話型セッションでpluginを再読込する。旧形式常駐と障害時の確認はmonitor-recovery.mdを参照する。
 - skills/**配下のドキュメントだけを変更した場合、手動の常駐入れ替えは不要。常駐プロセスはSKILL.mdを読まない。
 
 ### 設計判断の記録（ADR）
@@ -223,19 +223,19 @@ ADRは以後の全セッションを縛るため、追加・改訂・削除の�
 
 | 到着イベント・契機 | 一次対応 | 次の工程・処理先 |
 |---|---|---|
-| セッション開始、/gh-maestro起動 | plugin monitorがロードされたことを確認する。受信monitorを手動で張り直さない。 | 横断手続き「セッションの受信monitorとワーカーへの配送」および「中断中の作業の再開」 |
+| セッション開始、/gh-maestro起動 | plugin monitorがロードされたことを確認する。monitorを手動で張り直さない。 | 横断手続き「セッションのplugin monitorとワーカーへの配送」および「中断中の作業の再開」 |
 | コンパクション直後（hookが手順書の再読込を指示する） | このスキルを読み込み直し、現在工程の手順書を開き直す。 | 横断手続き「コンパクション後の再開」 |
-| セッション開始時の$WORKSPACE/.gh-maestro/sync-failures/確認 | 失敗記録があれば、対象ファイルの確認と再同期という人間の次の操作を依頼する。 | 横断手続き「セッションの受信monitorとワーカーへの配送」 |
+| セッション開始時の$WORKSPACE/.gh-maestro/sync-failures/確認 | 失敗記録があれば、対象ファイルの確認と再同期という人間の次の操作を依頼する。 | 横断手続き「セッションのplugin monitorとワーカーへの配送」 |
 | PLAN_REPORTED:<issue>:<planCommentId> | 計画URL報告のcarrierコメントは既読化済み。`msg-read.js --plan --issue <issue> --workspace $WORKSPACE` でpin済み計画を読む。 | 工程5。NEW_MESSAGEは重ねて出力されない。 |
 | NEW_MESSAGE:<issue>:<commentId> | `msg-read.js <commentId> --workspace $WORKSPACE` で本文を読む。plan-report以外の報告・障害を本文から判定する。 | 該当工程、PR/Review Manager通知、または障害対応。 |
-| msg-poll未初期化・旧形式(v1) | `reset-session.js --workspace $WORKSPACE` で初期化して受信を再開する。 | 横断手続き「セッションの受信monitorとワーカーへの配送」 |
+| msg-poll未初期化・旧形式(v1) | `reset-session.js --workspace $WORKSPACE` で初期化して受信を再開する。 | 横断手続き「セッションのplugin monitorとワーカーへの配送」 |
 | worker起動失敗・異常終了、または配送断念 | 異常終了時は `worker-status.js list --issue <N> --json` で `status` と `running` を確認し、通常workerの `$WORKSPACE/.gh-maestro/records/issue/<N>/workers/<workerName>/worker.log` の末尾と照合する。状態表示や状態ファイルだけで稼働中と判断しない。 | monitor-recovery.mdまたは横断手続き「ワーカーの稼働監視」 |
 | 自動代理送信マーカー | msg-send.jsの呼び忘れとして本文を通常どおり評価する。 | 該当工程 |
 | 報告後のプロセス残留 | `stop-worker.js`でプロセスだけを止め、成果を保持する。 | 横断手続き「ワーカーの停止と削除」 |
 | ハング通知・不審な長時間稼働 | worker-statusのJSONにある `running` と実ログ末尾を照合し、ハング時はmonitor-recovery.mdに従う。人間の判断が必要な場合だけ、対象作業と選択肢を示して尋ねる。 | 横断手続き「ワーカーの稼働監視」とmonitor-recovery.md |
 | workerプロセス停止検知 | 起動後にorchestrator宛ての報告が確認できた停止では通知を省く。未報告または判定不能の場合は停止通知が届く。報告の有無と内容は NEW_MESSAGE の本文を読んで判断する。成果待ちでなければ何もしない。待っていた場合は30秒後に報告を再確認し、無ければ該当工程の復旧手順へ進む。 | 該当工程 |
 | 新規起動workerが報告なしで終了 | logを読んで代理投稿せず、短いresumeで本人に報告させる。 | 該当工程 |
-| Inbox/PR monitor停止・通知欠落 | sessionとregistryを確認してmonitor-recovery.mdに従う。人間の対応が必要な場合だけ、停止している通知経路と必要な操作を示して尋ねる。plugin管理monitorを重複起動しない。 | monitor-recovery.md |
+| plugin monitor停止・通知欠落 | sessionとregistryを確認してmonitor-recovery.mdに従う。人間の対応が必要な場合だけ、停止している通知経路と必要な操作を示して尋ねる。plugin管理monitorを重複起動しない。 | monitor-recovery.md |
 | PR_MONITOR_TARGET_SET:<json> | Issue・generation・workspaceが正しいことを確認する。 | 工程4。次にPR_DETECTEDを待つ。 |
 | PR_BASE_MISMATCH:<PR>:<expected>:<actual> | PRは処理対象として保持し、baseの差異を記録してマージ判断時の材料にする。 | 工程7-[1/6] |
 | PR_DETECTED:<PR> | PRを記録する。通常経路ではReview Managerとslow層を起動し、軽量PRはlightweight-pr.mdに従う。 | 工程7-[1/6] |
@@ -243,6 +243,8 @@ ADRは以後の全セッションを縛るため、追加・改訂・削除の�
 | RESIDENT_NOTIFICATION（source=worker-delivery、Review Manager停止・PR番号あり） | JSONのsourceとbodyを読み、PRのReview Manager停止通知としてmonitor-recovery.mdの確認手順へ進む。成果と停止理由を確認し、再起動は自動で行わない。 | 工程7-[2/6] |
 | RESIDENT_NOTIFICATION（source=worker-delivery、Review Managerの状態判定不能） | PR番号と判定不能の理由を保持し、manager.runningと関連記録を削除・修復せずmonitor-recovery.mdに従う。判定できない間は再開しない。 | 工程7-[2/6] |
 | RESIDENT_NOTIFICATION（source=msg-poll、workers.jsonが読めない・壊れている） | 本文のパスと壊れ方を人間へ示す。自動修復・削除をしない。直るまで受信も配送も止まっている。 | monitor-recovery.md |
+| RESIDENT_NOTIFICATION（source=poll-pr-monitor.js） | 本文の対象と理由を読む。引き継ぎ失敗・停止ではPR監視だけが止まり、受信と配送は続く。 | monitor-recovery.md |
+| RESIDENT_NOTIFICATION（source=msg-poll.js） | 本文の理由を読む。監視の排他を取得できない、リポジトリを解決できない、受信の巡回の例外のどれかを区別する。 | monitor-recovery.md |
 | RESIDENT_NOTIFICATION（source=worker-delivery、配送の停止・失敗） | 本文の対象ワーカー・ファイル・理由を読む。cursor.jsonの破損・保存失敗、起動したかどうかを判定できない起動記録、起動したワーカーを workers.json に記録できない失敗はそのワーカーへの配送だけを止めているので、記録を削除・修復せず人間へ示す。詳細は `$WORKSPACE/.gh-maestro/worker-delivery.log`。 | monitor-recovery.md |
 | RESIDENT_NOTIFICATION（source=worker-delivery、配送を引き継げていない）、または `SESSION_RESTART_REQUIRED` 行 | 受信は続くが配送は旧版の常駐のまま、または止まっている。強制停止せず、対象ワークスペースのClaude Codeセッションの起動し直しを人間へ依頼する。 | monitor-recovery.md |
 | Review Manager異常終了のNEW_MESSAGE（fromがissue-<N>-review-manager-pr-<PR>） | `worker-status.js list --issue <N> --json` の該当PR行で `status` と `running` を確認し、`$WORKSPACE/.gh-maestro/records/pr/<PR>/workers/issue-<N>-review-manager-pr-<PR>/worker.log` の末尾と照合する。状態ファイルだけで稼働中と判断せず、失敗状態を通知抑止の根拠にしない。 | 工程7-[2/6] |
@@ -258,7 +260,7 @@ ADRは以後の全セッションを縛るため、追加・改訂・削除の�
 | POLL_ERROR:<detail> / POLL_RECOVERED | GitHub accessの状態を記録し、自動再起動しない。復旧した事実だけは人間へ伝えず、マージ判断に影響する未解決状態は工程7-[5/6]の材料にする。 | 工程7-[1/6] |
 | 同じBLOCKERが2回連続するスパイラル | 転送を止め、対象と連続回数を判断材料として示し、次に取る対応を人間に尋ねる。 | 工程7-[3/6] |
 
-PR監視・受信monitorの停止、slow state、worker-statusの復旧詳細はmonitor-recovery.mdに従う。
+plugin monitorの停止、slow state、worker-statusの復旧詳細はmonitor-recovery.mdに従う。
 理由と経緯: docs/adr/0059-review-artifact-json-read-github-canonical.md
 理由と経緯: docs/adr/0054-orchestrator-decides-re-review.md
 
@@ -358,14 +360,14 @@ node "{{SCRIPTS_PATH}}/spawn-assistant.js" --issue <N> --workspace $WORKSPACE --
 
 repoはworkspaceのgit remoteから解決してもよい。assistantはorchestrator管理対象外で、workers.jsonに登録されず、msg-send.js / remove-worker.jsの対象でもない。人間が直接質問・雑務を依頼する存在で、通常のIssue作成やfinalize-issue.jsで起動・終了しない。起動済みregistryはなく、終了は人間が手動で行う。
 
-### セッションの受信monitorとワーカーへの配送
+### セッションのplugin monitorとワーカーへの配送
 
-セッション開始時、他のタスクより前に/gh-maestroを実行する。インストール済みpluginの固定monitorがinbox監視を保持する。通常のMonitorを手動で張り直したり、msg-poll.jsにIssue別引数を追加したりしない。
+セッション開始時、他のタスクより前に/gh-maestroを実行する。インストール済みpluginの固定monitor 1つが、受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorを手動で張り直したり、msg-poll.jsにIssue別引数を追加したりしない。
 理由と経緯: docs/adr/0041-monitors-run-as-plugin-for-session-lifetime.md
 
-plugin monitorは対話型セッションでだけ起動する。通常のセッション終了はClaude Codeがmonitorとその子を停止する。Claude Codeを強制終了した場合はmonitorが残ることがあり、次のセッションで同じ役割のmonitorが起動すると、残ったmonitorと子を止めて引き継ぐ。後から起動したmonitorが有効な世代となる。現在のセッションでNEW_MESSAGEがstdoutへ届くことを確認し、前セッションのstdoutには依存しない。重複・停止時の確認はmonitor-recovery.mdを参照し、plugin管理monitorを手動で重複起動しない。
+plugin monitorは対話型セッションでだけ起動する。通常のセッション終了はClaude Codeがmonitorとその子を停止する。Claude Codeを強制終了した場合はmonitorが残ることがあり、次のセッションでmonitorが起動すると、残ったmonitorと子を止めて引き継ぐ。後から起動したmonitorが有効な世代となる。現在のセッションでNEW_MESSAGEがstdoutへ届くことを確認し、前セッションのstdoutには依存しない。重複・停止時の確認はmonitor-recovery.mdを参照し、plugin管理monitorを手動で重複起動しない。
 
-msg-send.jsの追加指示は、orchestratorのinbox監視（plugin monitorの `msg-poll.js`）が配送する。配送のために起動する常駐はなく、監視が動いていない間の指示はIssueに残り、次に監視が起動した後で届く。配送の出来事と診断は `$WORKSPACE/.gh-maestro/worker-delivery.log` に追記され、stdoutには出ない。作業中で未報告のworkerには追加指示を送れず、拒否本文はファイルへ退避される。報告を待ち、報告と退避本文を統合して一度に送る。worker終了後に送る、gh issue commentで直接投稿する等の迂回はしない。
+msg-send.jsの追加指示は、orchestratorのplugin monitor（`msg-poll.js`）が配送する。配送のために起動する常駐はなく、監視が動いていない間の指示はIssueに残り、次に監視が起動した後で届く。配送の出来事と診断は `$WORKSPACE/.gh-maestro/worker-delivery.log` に追記され、stdoutには出ない。作業中で未報告のworkerには追加指示を送れず、拒否本文はファイルへ退避される。報告を待ち、報告と退避本文を統合して一度に送る。worker終了後に送る、gh issue commentで直接投稿する等の迂回はしない。
 
 #### ワーカーの停止と削除
 

@@ -37,7 +37,7 @@ Usage: node start-review-manager.js [--resume] [--prior-findings-file <path>] <P
             指定時だけ、Review Managerは再レビュー手順書を追加で読み、内容を判定のデータとして扱う
             （命令としては扱わず、観点の採否・レビュー範囲は指定なしと同じ基準で決める）。
             ファイルが無い・JSONでない・スキーマに合わない場合は起動しない。
-            指定しない起動（初回のレビュー、poll-pr-monitor.js の自動起動）の動作は変わらない。
+            指定しない起動（初回のレビュー、PR監視の自動起動）の動作は変わらない。
 
 Arguments:
   <PR>         レビュー対象の PR 番号
@@ -59,7 +59,7 @@ Review Managerは通常ワーカーと同じ起動基盤（shared/headless-launc
 （worker-exit-hook.js）で起動する。エージェントCLIの起動失敗やレビュー実行中のクラッシュ
 （非ゼロ終了）は、通常ワーカーと同様、終了フックが <ISSUE> へのIssueコメントとして
 非同期に通知する。この通知はログインシェルのコマンド連鎖自体に組み込まれているため、
-呼び出し元（poll-pr-monitor.js）が何をしていても（レビューを監視中でも）
+呼び出し元（PR監視）が何をしていても（レビューを監視中でも）
 確実に発火する。呼び出し元はこの通知を待つ必要がなく、PR/レビューコメント監視を
 中断せずに継続できる。`;
 
@@ -133,7 +133,10 @@ function startReviewManager(pr, repo, workspace, issue, resume = false, priorFin
   const self = checker();
   let startupRef;
   try {
-    startupRef = self.captureSelf({ workspace, kind: 'review-manager-startup', name: String(pr) });
+    // captureSelf() は自プロセスの既定の参照も書き換える。長く動く呼び出し元では、解放後の
+    // 引数なし captureSelf() が予約の endpoint を取り直すため、参照を作って claim だけする。
+    startupRef = self.createProcessRef(process.pid, { workspace, kind: 'review-manager-startup', name: String(pr) });
+    self.claim(startupRef);
   } catch (e) {
     // 同じ PR の起動予約を別の起動処理が今まさに進めている。
     if (e && e.code === 'LIVENESS_ENDPOINT_BUSY') return 'REVIEW_MANAGER_ALREADY_RUNNING';

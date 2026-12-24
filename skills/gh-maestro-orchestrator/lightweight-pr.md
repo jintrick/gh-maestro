@@ -95,7 +95,7 @@ node "{{SCRIPTS_PATH}}/activate-pr-monitor.js" --issue "$ISSUE" \
   --no-review-manager --no-review-events --workspace "$WORKSPACE" --base-branch "$BASE_BRANCH" --guidance-signal lightweight-pr
 ```
 
-固定の `poll-pr-monitor.js` がtargetを読み、同じプロセス内でその世代を1回だけ監視する。`--no-review-manager`でReview Managerの起動を、`--no-review-events`でinline/formalレビューAPI監視を抑止する。この2つを併用した軽量経路では、初回検出時・`PR_PUSH`時ともslow層とGitHub CI checksの照会を行わない。PR検出とマージ・クローズ監視は継続する。`run-slow-tests.js` を別途手動で回して代替してはならない。
+plugin monitorがtargetを読み、同じプロセス内でその世代を1回だけ監視する。`--no-review-manager`でReview Managerの起動を、`--no-review-events`でinline/formalレビューAPI監視を抑止する。この2つを併用した軽量経路では、初回検出時・`PR_PUSH`時ともslow層とGitHub CI checksの照会を行わない。PR検出とマージ・クローズ監視は継続する。`run-slow-tests.js` を別途手動で回して代替してはならない。
 
 確認する記録は次のとおりである。
 

@@ -8,7 +8,7 @@ PRを作成した時点で実装作業は完了する。CI監視はorchestrator�
 
 - **毎回側**: `scope` が `full` の層。
 - **分離側**: `scope` が `partial` の層。
-- **slow 層**: `name` が `slow` の層。PR 検出後に `poll-pr-monitor.js` が PR の HEAD ごとに実行し、結果をテスト申告へ載せる。`run-tests.js` はコーダーからの実行を拒否する。
+- **slow 層**: `name` が `slow` の層。PR 検出後に orchestrator の PR 監視が PR の HEAD ごとに実行し、結果をテスト申告へ載せる。`run-tests.js` はコーダーからの実行を拒否する。
 
 ## 手順
 

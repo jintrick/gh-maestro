@@ -592,7 +592,7 @@ function validateResidentMetadata(entry, role) {
 function acquireResidentEndpointLease(options) {
   const {
     workspace, role, handoff = false, takeover = false,
-    deadlineMs = HANDOFF_WAIT_MS, processRef = null, beforeClaim = null, strictTreeStop = false,
+    deadlineMs = HANDOFF_WAIT_MS, processRef = null, beforeClaim = null, stopOwnerTree = false,
   } = options;
   const checker = liveness();
   if (takeover && !handoff) throw new Error('resident lease: plugin takeover requires handoff mode');
@@ -616,6 +616,18 @@ function acquireResidentEndpointLease(options) {
     });
   }
 
+  // stopOwnerTree のときの旧所有者の停止。ツリーの停止に失敗しても所有者だけは止めて
+  // 引き継ぎを続け、失敗の理由を戻り値で呼び出し元へ返す。
+  let ownerTreeStopError = null;
+  const stopTree = (ownerPid) => {
+    try {
+      _killProcessTree(ownerPid, { sameGroupTreeOnly: true });
+    } catch (error) {
+      ownerTreeStopError = `旧 monitor PID ${ownerPid} のプロセスツリーの停止に失敗しました: ${error.message}`;
+      try { _killProcess(ownerPid); } catch { /* endpoint の観測が結果を確定する */ }
+    }
+  };
+
   let claimed = false;
   try {
     let deadline = Date.now() + (handoff ? deadlineMs : 0);
@@ -634,8 +646,9 @@ function acquireResidentEndpointLease(options) {
           if (!Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) {
             throw new Error(`role "${role}" のtakeover endpoint所有PIDが停止対象として不正です`);
           }
-          try { _killProcessTree(ownerPid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined); } catch (error) {
-            if (strictTreeStop) throw new Error(`旧 takeover PID ${ownerPid} の停止に失敗しました: ${error.message}`, { cause: error });
+          if (stopOwnerTree) stopTree(ownerPid);
+          else {
+            try { _killProcessTree(ownerPid); } catch { /* endpoint の観測が結果を確定する */ }
           }
           _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));
           continue;
@@ -712,11 +725,12 @@ function acquireResidentEndpointLease(options) {
       if (!Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) {
         throw new Error(`role "${role}" のendpoint所有PIDが停止対象として不正です`);
       }
-      try {
-        if (role.startsWith('msgpoll-')) _killProcess(ownerPid);
-        else _killProcessTree(ownerPid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined);
-      } catch (error) {
-        if (strictTreeStop) throw new Error(`旧 monitor PID ${ownerPid} の停止に失敗しました: ${error.message}`, { cause: error });
+      if (stopOwnerTree) stopTree(ownerPid);
+      else {
+        try {
+          if (role.startsWith('msgpoll-')) _killProcess(ownerPid);
+          else _killProcessTree(ownerPid);
+        } catch { /* endpoint の観測が結果を確定する */ }
       }
       _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));
     }
@@ -747,6 +761,7 @@ function acquireResidentEndpointLease(options) {
       acquired: true,
       key,
       staleReclaimed: Boolean(existing),
+      ...(ownerTreeStopError ? { ownerTreeStopError } : {}),
       release: () => {
         const current = store.read(key);
         if (current && checker.sameRef(checker.readRef(current), selfRef)) store.remove(key);
@@ -800,7 +815,9 @@ function recordAudit(workspace, type, role, detail) {
  * @param {number} [opt.deadlineMs] 引き継ぎ待機の上限時間（既定: HANDOFF_WAIT_MS）
  * @param {string} [opt.processRef] 呼び出し元が捕捉済みの不透明なプロセス参照
  * @param {() => void} [opt.beforeClaim] 旧所有者の停止後、役割を確保する前に1回呼ぶ
- * @returns {{ acquired: true, key: string, release: () => void, staleReclaimed: boolean }
+ * @param {boolean} [opt.stopOwnerTree] 旧所有者をプロセスツリーごと止める。失敗したら所有者だけを
+ *   止めて取得を続け、理由を戻り値の ownerTreeStopError に入れる
+ * @returns {{ acquired: true, key: string, release: () => void, staleReclaimed: boolean, ownerTreeStopError?: string }
  *          | { acquired: false, reason: 'handoff-timeout', key: string, ownerPid: number|null }}
  * @throws {Error} live lease が存在する（handoff なし）場合、または監査記録に失敗した場合
  */
@@ -814,7 +831,7 @@ function acquireResidentLease({
   env = process.env,
   processRef = null,
   beforeClaim = null,
-  strictTreeStop = false,
+  stopOwnerTree = false,
 }) {
   const checker = liveness();
   if (typeof checker.observeResource === 'function'
@@ -830,7 +847,7 @@ function acquireResidentLease({
       env,
       processRef,
       beforeClaim,
-      strictTreeStop,
+      stopOwnerTree,
     });
   }
   if (beforeClaim) beforeClaim();
@@ -934,9 +951,7 @@ function acquireResidentLease({
           const stopProcess = role.startsWith('msgpoll-') ? _killProcess : _killProcessTree;
           for (const { pid, ref } of targets.values()) {
             if (checker.observe(ref) !== 'alive') continue;
-            try { stopProcess(pid, strictTreeStop ? { sameGroupTreeOnly: true } : undefined); } catch (error) {
-              if (strictTreeStop) throw new Error(`旧 monitor PID ${pid} の停止に失敗しました: ${error.message}`, { cause: error });
-            }
+            try { stopProcess(pid); } catch { /* 次の周回の観測が結果を確定する */ }
           }
         }
         _sleep(Math.min(HANDOFF_POLL_MS, Math.max(1, deadline - Date.now())));

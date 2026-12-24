@@ -44,7 +44,11 @@ const RESIDENT_SPECS = Object.freeze([
   Object.freeze({ script: 'msg-poll.js', workerName: null }),
   Object.freeze({ script: 'poll-pr.js', workerName: null }),
   Object.freeze({ script: 'poll-reviews.js', workerName: null }),
+  Object.freeze({ script: 'poll-pr-monitor.js', workerName: null }),
 ]);
+
+// 旧 PR 監視。停止せず、セッションの起動し直し（統合後の monitor の引き継ぎ）に任せる。
+const LEGACY_PR_MONITOR_SCRIPTS = Object.freeze(['poll-pr.js', 'poll-reviews.js', 'poll-pr-monitor.js']);
 
 // 旧版の独立常駐。検出して報告するだけで、停止も起動もしない。
 const LEGACY_DELIVERY_SPEC = Object.freeze({ script: 'worker-supervisor.js', workerName: null });
@@ -488,7 +492,7 @@ function restartStatusPane(workspace, scriptsPath, opts = {}) {
 }
 
 /**
- * 常駐3種を入れ替える。旧版の独立した配送常駐は、検出したら `session-restart-required` を返す。
+ * 常駐を入れ替える。旧版の独立した配送常駐は、検出したら `session-restart-required` を返す。
  *
  * @param {string} workspace
  * @param {object} opts
@@ -523,7 +527,7 @@ function restartResidents(workspace, opts = {}) {
   const pluginManagedEntries = capturedEntries.filter(isPluginManagedEntry);
   const pluginManagedScripts = new Set(pluginManagedEntries.map((entry) => entry.script));
   const entriesToRestart = capturedEntries.filter((entry) => {
-    if (entry.script === 'poll-pr.js' || entry.script === 'poll-reviews.js') return false;
+    if (LEGACY_PR_MONITOR_SCRIPTS.includes(entry.script)) return false;
     if (isPluginManagedEntry(entry)) return false;
     if (legacyDelivery.length > 0 && entry.script === 'msg-poll.js') return false;
     return true;
@@ -543,7 +547,7 @@ function restartResidents(workspace, opts = {}) {
     const oldEntries = allEntriesByScript.get(spec.script) || [];
     const legacyEntries = entriesByScript.get(spec.script) || [];
     const pluginEntries = oldEntries.filter(isPluginManagedEntry);
-    const legacyPrMonitor = spec.script === 'poll-pr.js' || spec.script === 'poll-reviews.js';
+    const legacyPrMonitor = LEGACY_PR_MONITOR_SCRIPTS.includes(spec.script);
     const pluginManaged = !legacyPrMonitor && pluginManagedScripts.has(spec.script);
     const pluginOnly = pluginManaged && legacyEntries.length === 0;
     return {
@@ -676,7 +680,7 @@ function sessionRestartReason(results) {
   if (results.some((result) => result.script === 'msg-poll.js' && result.pluginManaged)) {
     reasons.push('plugin monitor の msg-poll.js は起動中のコードのまま動いています');
   }
-  if (results.some((result) => ['poll-pr.js', 'poll-reviews.js'].includes(result.script)
+  if (results.some((result) => LEGACY_PR_MONITOR_SCRIPTS.includes(result.script)
       && result.status === 'session-restart-required')) {
     reasons.push('旧PR監視はセッション再起動時に引き継がれます');
   }

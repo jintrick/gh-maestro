@@ -108,6 +108,8 @@ function createTestLiveness({
   }
 
   function prepareSelf(spec) {
+    // 本番と同じく、spec の無い呼び出しは直前に用意した自プロセスの参照を返す。
+    if (!spec && preparedSelf) return preparedSelf;
     const resourceKey = spec ? processLiveness.resourceKeyFor(spec) : testKey('self');
     const identity = {
       resourceKey,

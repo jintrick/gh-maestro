@@ -857,7 +857,7 @@ function getPrState(pr, repo) {
  * 却下・キャンセルで CLOSED された PR はマージ待ちではないため、新 PR 検出（findPR）へ復帰する。
  * ただし復帰できるのは、レビュー監視が正常終了（exit 0）した場合に限る。
  * レビュー監視が非ゼロを返した場合はPR状態に関わらず終了し、その終了コードを
- * poll-pr-monitor が受け取って常駐通知に記録する（Issue #289 受け入れ条件3）。
+ * PR監視（poll-pr-monitor.js）が受け取って常駐通知に記録する（Issue #289 受け入れ条件3）。
  * MERGED や状態取得失敗も終了し、CLOSED の正常終了だけを再探索する。
  *
  * @param {string} prState PRのstate（空文字列は取得失敗）

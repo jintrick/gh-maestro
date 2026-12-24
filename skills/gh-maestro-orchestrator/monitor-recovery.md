@@ -1,8 +1,8 @@
 # 監視・配送系の異常時対応（参照専用）
 
-通常の `msg-poll.js` とPR監視は、Claude Code plugin の monitors が対話型セッション開始時に固定コマンドで起動する。通常のMonitorツールは既定5分、最大30分で終了するため、`persistent` を付けたり、30分ごとに同じMonitorを張り直したりしてはならない。
+対話型セッションでは、Claude Code plugin の monitor `gh-maestro-monitor` 1つが、`msg-poll.js orchestrator --plugin-monitor` の1プロセスで受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorツールは既定5分、最大30分で終了するため、`persistent` を付けたり、30分ごとに同じMonitorを張り直したりしてはならない。
 
-通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次に対話型セッションで同じ役割のplugin monitorが起動したとき、後発monitorが残った同役割プロセスとその子を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。
+通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次の対話型セッションでplugin monitorが起動したとき、残ったmonitorと子、旧版の受信監視・PR監視を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。
 
 ## install後の確認
 
@@ -10,11 +10,13 @@
 
 旧形式の通常Monitorに `MONITOR_REATTACH_REQUIRED` が出た場合は、出力されたコマンドを人間が確認して通常のMonitorで実行する。決定論的endpointを持つplugin monitorに手動で重複起動を行わない。
 
-## inbox監視の確認
+## monitorの確認
 
-1. `/gh-maestro` を実行した現在の対話型セッションに、plugin monitor `gh-maestro-inbox` がロードされていることを確認する。
+1. `/gh-maestro` を実行した現在の対話型セッションに、plugin monitor `gh-maestro-monitor` がロードされていることを確認する。
 2. `node "{{SCRIPTS_PATH}}/process-lifecycle.js" status --workspace $WORKSPACE --script msg-poll.js` でregistryの事実を確認する。生存していても、別セッションのstdoutを現在の画面へ届ける根拠にはしない。
-3. Claude Codeの強制終了後に残った同役割monitorは、次の対話型セッションで自動引き継ぎされる。monitorの起動後に現在のセッションへ通知が届くことを確認する。pluginのロード失敗・引き継ぎ後のmonitor終了・`NEW_MESSAGE` の欠落が続く場合は復旧手順に従う。復旧が止まり人間の対応が必要なときだけ、停止している通知経路と必要な操作を示して尋ねる。手動でmonitorを重複起動しない。
+3. Claude Codeの強制終了後に残ったmonitorは、次の対話型セッションで自動引き継ぎされる。monitorの起動後に現在のセッションへ通知が届くことを確認する。pluginのロード失敗・引き継ぎ後のmonitor終了・`NEW_MESSAGE` の欠落が続く場合は、対話型セッションを起動し直す。復旧が止まり人間の対応が必要なときだけ、停止している通知経路と必要な操作を示して尋ねる。手動でmonitorを重複起動しない。
+
+`RESIDENT_NOTIFICATION` の `source` が `msg-poll.js` の場合は受信監視の通知である。監視の排他を取得できない通知ではmonitor全体が終了しているので、本文の理由とPIDを確認して原因を解消し、セッションを起動し直す。リポジトリを解決できない通知では、解決できるまで受信と配送が始まらない（PR監視は動く）。巡回の例外の通知ではmonitorは動き続けるので、本文の理由を確認して原因を解消する。
 
 ## PR監視・Review Managerの再起動
 
@@ -25,7 +27,7 @@ node "{{SCRIPTS_PATH}}/activate-pr-monitor.js" \
   --issue <ISSUE> --workspace "$WORKSPACE" --base-branch "$BASE_BRANCH"
 ```
 
-Review Managerを起動しない軽量経路では、上のコマンドへ `--no-review-manager --no-review-events` を追加する。`poll-pr-monitor.js` がruntimeの `pr-monitor-target.json` を読み、世代ごとに同じプロセス内で1回だけ監視する。targetの切替・削除では旧世代のslow子プロセスを停止し、同じ世代を自動再試行しない。
+Review Managerを起動しない軽量経路では、上のコマンドへ `--no-review-manager --no-review-events` を追加する。monitorがruntimeの `pr-monitor-target.json` を読み、世代ごとに同じプロセス内で1回だけ監視する。targetの切替・削除では旧世代のslow子プロセスを停止し、同じ世代を自動再試行しない。
 
 中断したslow実行は結果を回収してテスト申告へ反映し、旧対象のstdout通知は抑止する。既読・HEAD・テスト状態の記録は中断時に保持し、PRのマージまたはクローズ時に消去する。回収に失敗した場合は `RESIDENT_NOTIFICATION` の内容と対象記録を確認する。監視中のGitHub照会には期限があり、取得失敗は各監視の失敗通知または既存の失敗処理で扱う。
 
@@ -47,23 +49,23 @@ Review Managerを起動しない軽量経路では、上のコマンドへ `--no
 - `PR_DETECTED:<PR>`、`SLOW_TEST_STARTED:<json>`、`SLOW_TEST_RESULT:<json>` がplugin monitorの出力として届く。
 - PR監視のtargetが消えた後、対象slow stateの `running` が残らず、成果物が無い場合は `unavailable` として記録される。
 
-### 引き継ぎに失敗した場合
+### PR監視の引き継ぎ失敗・停止
 
-`RESIDENT_NOTIFICATION` の source が `poll-pr-monitor.js` で引き継ぎ失敗を示す場合、本文のPID・PR・HEADまたは記録パスと理由を確認する。旧監視やslowの生存と同一性を確認し、判定不能または停止できない対象と破損した記録は保持して原因を解消する。固定monitorは同じセッションで自動再起動されると仮定しない。原因を解消した後、対話型セッションを終了して再起動し、plugin monitorによる引き継ぎと通知を確認する。
+`RESIDENT_NOTIFICATION` の `source` が `poll-pr-monitor.js` で、引き継ぎの失敗またはPR監視の停止を伝える場合、PR監視は止まっており、受信と配送は続いている。本文のPID・PR・HEADまたは記録パスと理由を確認する。旧監視やslowの生存と同一性を確認し、判定不能または停止できない対象と破損した記録は保持して原因を解消する。PR監視は同じセッションでは再開しない。原因を解消した後、対話型セッションを起動し直し、plugin monitorによる引き継ぎと通知を確認する。
 
-旧形式の `poll-pr.js` / `poll-reviews.js` が残っている場合、常駐の再起動はそれらを停止せず、セッションの再起動が必要と報告する。次のセッションでplugin monitorが旧監視を停止して引き継ぐ。
+旧形式の `poll-pr-monitor.js` / `poll-pr.js` / `poll-reviews.js` が残っている場合、常駐の再起動はそれらを停止せず、セッションの再起動が必要と報告する。次のセッションでplugin monitorが旧監視を停止して引き継ぐ。
 
 ### slow stateがrunningのまま残った場合
 
-`poll-pr-monitor.js` は対象の監視開始時に `.gh-maestro/poll-slow-test-<PR>.json` を走査する。`running` レコードのslow workerについて、endpointがdead、または記録がendpointを持たない旧形式（持ち主のいない記録として dead）の場合は、workerをkillせず `unavailable` と `SLOW_TEST_RESULT` を記録する。endpointへのI/Oがunknownの場合は状態を確定せず停止する。再実行は行わない。人間の判断が必要なときは、PR・HEAD・layerと取得できていない結果を判断材料として示す。生きたendpointと同じ `instanceId` を確認できる場合だけ、そのworkerを待つ。
+PR監視は対象の監視開始時に `.gh-maestro/poll-slow-test-<PR>.json` を走査する。`running` レコードのslow workerについて、endpointがdead、または記録がendpointを持たない旧形式（持ち主のいない記録として dead）の場合は、workerをkillせず `unavailable` と `SLOW_TEST_RESULT` を記録する。endpointへのI/Oがunknownの場合は状態を確定せず停止する。再実行は行わない。人間の判断が必要なときは、PR・HEAD・layerと取得できていない結果を判断材料として示す。生きたendpointと同じ `instanceId` を確認できる場合だけ、そのworkerを待つ。
 
-再現調査で `poll-pr-monitor.js` を停止するとslow実行も停止し、stateが `running` のまま残った事実は、親子プロセス寿命の契約を確認する回帰材料である。slowをdetached化して監視から切り離すことで隠すのではなく、回収処理で結果を確定する。
+monitorを停止するとslow実行も停止する。slowをdetached化して監視から切り離さず、回収処理で結果を確定する。
 
-### PR監視が終了した場合
+### PR検出などの通知が届かない場合
 
-1. registryの `script=msg-poll.js` / `script=poll-pr-monitor.js` と、plugin monitorのセッション状態を別々に確認する。
+1. registryの `script=msg-poll.js` と、plugin monitorのセッション状態を別々に確認する。
 2. `pr-monitor-target.json` の読み取りエラーは対象なしとして扱わず、処理を止める。人間に復旧を求めるときは対象ファイルと読み取り理由を示して復旧指示を尋ねる。
-3. targetが意図せず消えている場合だけ、`activate-pr-monitor.js` で現在のIssueを再設定する。Review Managerだけを再起動する場合は `start-review-manager.js` の規約に従い、PR監視全体を重複起動しない。
+3. targetが意図せず消えている場合だけ、`activate-pr-monitor.js` で現在のIssueを再設定する。Review Managerだけを再起動する場合は `start-review-manager.js` の規約に従い、monitorを重複起動しない。
 
 ## Issue終了時
 
@@ -103,7 +105,7 @@ node "{{SCRIPTS_PATH}}/worker-status.js" close-pane --workspace $WORKSPACE
 node "{{SCRIPTS_PATH}}/restart-residents.js" --workspace "$WORKSPACE" --restart-status-pane
 ```
 
-## inbox監視の重複復旧
+## 旧形式の受信監視の重複復旧
 
 endpointを持たない旧形式の `msg-poll.js` が複数ある場合だけ、まず次を `--dry-run` で実行して事実を確認する。
 
