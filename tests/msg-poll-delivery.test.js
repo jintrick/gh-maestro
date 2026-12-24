@@ -66,10 +66,11 @@ const WORKERS = {
 
 function start(dir, {
   comments = [], claim = { claimed: true, release() {} }, extraArgs = [], waitForLegacy = () => 'gone',
+  repoView = () => ({ status: 0, stdout: 'test/repo\n' }),
 } = {}) {
   const fetches = [];
   const launches = [];
-  msgPoll._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+  msgPoll._setGhRepoView(repoView);
   msgPoll._setGhApiComments((repo, issue) => {
     fetches.push(issue);
     return { status: 0, stdout: JSON.stringify(comments) };
@@ -218,5 +219,71 @@ test('配送を行う起動では、受信監視の lease を確保する前に�
     monitor.close();
 
     assert.deepEqual(seen, [false]);
+  });
+});
+
+test('plugin monitor はリポジトリを解決できなくても終了せず、通知は1回で、解決後に受信を始める', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    let attempts = 0;
+    const monitor = start(dir, {
+      comments: [comment(3, 'orchestrator', '2026-07-25T00:00:03Z', 'issue-5-coder-a')],
+      repoView: () => (++attempts < 3
+        ? { status: 1, stderr: 'no-remote' }
+        : { status: 0, stdout: 'test/repo\n' }),
+    });
+    monitor.scan();
+    assert.deepEqual(monitor.fetches, []);
+    const lines = monitor.scan();
+    monitor.close();
+
+    assert.equal(lines.filter((line) => line.startsWith('RESIDENT_NOTIFICATION:') && line.includes('no-remote')).length, 1);
+    assert.equal(lines.filter((line) => line === 'NEW_MESSAGE:5:3').length, 1);
+  });
+});
+
+test('plugin monitor は gh の出力が空なら配送を作らず、解決できたリポジトリ名で配送する', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    let attempts = 0;
+    const monitor = start(dir, {
+      comments: [comment(3, 'issue-5-coder-a', '2026-07-25T00:00:03Z')],
+      repoView: () => ({ status: 0, stdout: ++attempts < 3 ? '\n' : 'test/repo\n' }),
+    });
+    const checkedRepos = [];
+    closedPrGuard._setListFn((repo) => {
+      checkedRepos.push(repo);
+      return { status: 0, stdout: '[]', stderr: '' };
+    });
+    monitor.scan();
+    assert.deepEqual(monitor.fetches, []);
+    const lines = monitor.scan();
+    monitor.close();
+
+    assert.equal(lines.filter((line) => line.startsWith('RESIDENT_NOTIFICATION:') && line.includes('リポジトリ名が空です')).length, 1);
+    assert.equal(monitor.launches.length, 1);
+    assert.deepEqual(checkedRepos, ['test/repo']);
+  });
+});
+
+test('plugin monitor 以外の起動は、リポジトリを解決できなければ終了コード1', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    msgPoll._setGhRepoView(() => ({ status: 1, stderr: 'no-remote' }));
+    assert.equal(msgPoll.main(['orchestrator', '--workspace', dir, '--once']).code, 1);
+  });
+});
+
+test('plugin monitor は排他の準備が例外を投げたら、理由を通知して終了する', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    msgPoll._setParentLiveness({ ...fakeLiveness, prepareSelf: () => { throw new Error('endpoint-broken'); } });
+    try {
+      const result = msgPoll.main(['orchestrator', '--workspace', dir, '--plugin-monitor']);
+      assert.equal(result.code, 1);
+      assert.equal(result.lines.filter((line) => line.startsWith('RESIDENT_NOTIFICATION:') && line.includes('endpoint-broken')).length, 1);
+    } finally {
+      msgPoll._setParentLiveness(fakeLiveness);
+    }
   });
 });

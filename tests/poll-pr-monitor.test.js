@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
-const { runPrMonitor, spawnTarget, stopTarget } = require('../scripts/poll-pr-monitor');
+const { runPrMonitor, spawnTarget, stopTarget, takeOverPrMonitor } = require('../scripts/poll-pr-monitor');
 const { validateReviewCursors } = require('../scripts/poll-reviews');
 const { recoverOrphanedSlowRuns } = require('../scripts/poll-pr');
 const { listUnprocessedResidentAuditEvents } = require('../scripts/shared/resident-audit');
@@ -34,7 +34,8 @@ test('旧監視の停止後、PIDのないslow予約を回収して監視する'
   const file = path.join(dir, '.gh-maestro', 'poll-slow-test-41.json');
   fs.writeFileSync(file, JSON.stringify({ runs: { [head]: { status: 'running', testedHead: head, startedAt: '2026-01-01T00:00:00.000Z' } } }));
   const output = [];
-  await runPrMonitor({ workspace: dir, pluginMonitor: true }, {
+  takeOverPrMonitor(dir);
+  await runPrMonitor({ workspace: dir }, {
     maxIterations: 3,
     readTargetFn: () => ({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: true }),
     sleepFn: () => new Promise((resolve) => setImmediate(resolve)),
@@ -65,16 +66,29 @@ for (const [description, entry] of [
     fs.writeFileSync(file, original);
     assert.throws(() => recoverOrphanedSlowRuns(dir, { liveness: checker, writeStdoutFn: () => {} }));
     assert.equal(fs.readFileSync(file, 'utf8'), original);
-    let reads = 0;
-    await assert.rejects(runPrMonitor({ workspace: dir, pluginMonitor: true }, {
-      liveness: checker, maxIterations: 1, readTargetFn: () => { reads++; return null; }, writeStderrFn: () => {},
-    }));
-    assert.equal(reads, 0);
+    assert.throws(() => takeOverPrMonitor(dir, { liveness: checker }),
+      (error) => error.message.includes(pr) && error.message.includes(head));
     assert.equal(fs.readFileSync(file, 'utf8'), original);
-    assert.ok(listUnprocessedResidentAuditEvents(dir).some(({ event }) =>
-      event.detail?.body?.includes(pr) && event.detail?.body?.includes(head)));
   });
 }
+
+test('旧PR監視の生死を判定できないときは何も止めず、引き継がない', (t) => {
+  const dir = workspace(t);
+  const kills = [];
+  assert.throws(() => takeOverPrMonitor(dir, {
+    liveness: { observeResource: () => ({ state: 'unknown' }) },
+    killProcessTreeFn: (pid) => kills.push(pid),
+  }));
+  assert.deepEqual(kills, []);
+});
+
+test('旧PR監視の停止に失敗したら引き継がない', (t) => {
+  const dir = workspace(t);
+  assert.throws(() => takeOverPrMonitor(dir, {
+    liveness: { observeResource: () => ({ state: 'alive', ref: 'ref', manifest: { pid: 4242 } }) },
+    killProcessTreeFn: () => { throw new Error('descendant alive'); },
+  }), /descendant alive/);
+});
 
 test('破損した既読記録を保持し監視開始を拒否する', (t) => {
   const dir = workspace(t);
@@ -174,7 +188,7 @@ test('既定のレビュー監視でpushを検出するとslowとCIが新HEADを
   const slowHeads = [];
   const output = [];
   let cycle = 0;
-  const active = spawnTarget({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'g', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: (line) => output.push(line),
     runPollPrDeps: {
@@ -409,7 +423,7 @@ test('停止後に完了したslowから旧対象の通知を出さない', asyn
   const output = [];
   let finishSlow;
   let finishReview;
-  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: (line) => output.push(line),
     writeStderrFn: () => {},
@@ -444,7 +458,7 @@ async function targetWithSlowChild(dir, checker) {
   const ref = checker.captureProcess(child.pid, { workspace: dir, kind: 'slow-test', name: '41:head' });
   let finishSlow;
   let finishReview;
-  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, {
+  const active = spawnTarget({ generation: 'old', issue: '1', noReviewManager: true, noReviewEvents: false }, dir, 'example/repo', {
     resolveRepoFn: () => ({ ok: true, repo: 'example/repo' }),
     writeStdoutFn: () => {},
     runPollPrDeps: {
@@ -475,6 +489,24 @@ test('登録されたslow子を対象終了で停止する', async (t) => {
     fixture.finishSlow();
   } });
   assert.deepEqual(killed, [fixture.child.pid]);
+});
+
+test('同期処理が期限を跨いで子の終了と重なっても停止失敗にしない', async (t) => {
+  const dir = workspace(t);
+  const checker = createTestLiveness({ probePid: () => 'alive' });
+  const fixture = await targetWithSlowChild(dir, checker);
+  fixture.finishReview(0);
+  await stopTarget(fixture.active, { liveness: checker, platform: 'linux', childExitWaitMs: 1,
+    killProcessTreeFn: () => {
+      // 終了イベントは次の check フェーズに届き、その前に期限が切れる。
+      setImmediate(() => {
+        fixture.child.exitCode = 0;
+        fixture.child.emit('exit', 0);
+        fixture.child.emit('close', 0);
+        fixture.finishSlow();
+      });
+      process.nextTick(() => { const until = Date.now() + 20; while (Date.now() < until); });
+    } });
 });
 
 test('Unixでは登録されたslow子のexitをイベントループを動かして待つ', async (t) => {
@@ -603,10 +635,77 @@ test('監視開始時と停止後の両方で回収が失敗しても停止を�
   assert.ok(lines.includes('PR_DETECTED:42\n'));
 });
 
-test('poll-pr-monitor の引数エラーは CLI 境界で拒否される', () => {
-  const result = spawnSync(process.execPath, [
-    path.join(__dirname, '..', 'scripts', 'poll-pr-monitor.js'), '--unknown',
-  ], { encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /未知のフラグ/);
+const retryTarget = (generation, issue) => ({ generation, issue, baseBranch: null, noReviewManager: true, noReviewEvents: true });
+
+// 1周を10秒として時刻を進め、周回ごとの対象と解決結果を差し替える。
+async function runRepoRetry(t, { iterations, targetAt = () => retryTarget('g', '7'), resolveAt, abortAfter }) {
+  const dir = workspace(t);
+  const output = [];
+  const attempts = [];
+  const issues = [];
+  const controller = new AbortController();
+  let iteration = 0;
+  await runPrMonitor({ workspace: dir, signal: controller.signal }, {
+    maxIterations: iterations,
+    nowFn: () => iteration * 10000,
+    readTargetFn: () => targetAt(iteration),
+    sleepFn: async () => {
+      iteration++;
+      if (iteration === abortAfter) controller.abort();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    resolveRepoFn: () => { attempts.push(iteration); return resolveAt(attempts.length); },
+    writeStdoutFn: (line) => output.push(line), writeStderrFn: () => {},
+    recoverOrphanedSlowRunsFn: () => [],
+    runPollPrDeps: {
+      findPrFn: () => { issues.push(targetAt(iteration)?.issue); return '42'; },
+      getPrStateFn: () => 'MERGED', recordMergeAndSnapshotFn: () => {}, isSlowLayerDeclaredFn: () => false,
+    },
+    monitorReviewsFn: async () => 0,
+  });
+  const notices = listUnprocessedResidentAuditEvents(dir).filter((item) => item.event.type === 'notification');
+  return { output, attempts, issues, notices };
+}
+const unresolved = { ok: false, error: 'no-remote' };
+const resolvedRepo = { ok: true, repo: 'example/repo' };
+
+test('リポジトリを解決できない対象は30秒ごとに試し直し、通知は1回で、解決後に一度だけ監視する', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 12, resolveAt: (n) => (n < 3 ? unresolved : resolvedRepo) });
+  assert.deepEqual(result.attempts, [0, 3, 6]);
+  assert.equal(result.notices.length, 1);
+  assert.equal(result.notices[0].event.detail.issue, '7');
+  assert.match(result.notices[0].event.detail.body, /no-remote/);
+  assert.equal(result.output.filter((line) => line === 'PR_DETECTED:42\n').length, 1);
+});
+
+test('リポジトリ解決が例外を投げても、次の試行で監視を始める', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 6, resolveAt: (n) => {
+    if (n === 1) throw new Error('spawn-failed');
+    return resolvedRepo;
+  } });
+  assert.match(result.notices[0].event.detail.body, /spawn-failed/);
+  assert.ok(result.output.includes('PR_DETECTED:42\n'));
+});
+
+test('開始待ちの間に対象が切り替わると、待たずに新しい対象だけを始める', async (t) => {
+  const result = await runRepoRetry(t, {
+    iterations: 4,
+    targetAt: (i) => (i < 1 ? retryTarget('old', '7') : retryTarget('new', '8')),
+    resolveAt: (n) => (n === 1 ? unresolved : resolvedRepo),
+  });
+  assert.deepEqual(result.attempts, [0, 1]);
+  assert.deepEqual(result.issues, ['8']);
+});
+
+test('開始待ちの間に対象が消えると、解決を試みない', async (t) => {
+  const result = await runRepoRetry(t, {
+    iterations: 8, targetAt: (i) => (i < 1 ? retryTarget('g', '7') : null), resolveAt: () => unresolved,
+  });
+  assert.deepEqual(result.attempts, [0]);
+});
+
+test('開始待ちの間に停止すると、PRを探さずに終わる', async (t) => {
+  const result = await runRepoRetry(t, { iterations: 100, abortAfter: 2, resolveAt: () => unresolved });
+  assert.deepEqual(result.attempts, [0]);
+  assert.deepEqual(result.issues, []);
 });

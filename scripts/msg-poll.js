@@ -23,12 +23,14 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
+const { resolveRepo } = require('./shared/repo');
 const { validateField } = require('./shared/validate');
 const { isRetryableGhFailure, graphqlListComments } = require('./shared/gh-fallback');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { MARKER_RE, parseMarker } = require('./shared/message-marker');
 const { addSeconds, addRequirement, filterSince, fetchSnapshot } = require('./shared/issue-comment-snapshot');
 const { createDeliveryEngine, DEFAULT_HANG_THRESHOLD_MS } = require('./shared/worker-delivery');
+const { runPluginMonitor } = require('./shared/plugin-monitor');
 const { waitForLegacyDelivery, tryClaimDelivery } = require('./shared/delivery-handover');
 const { readWorkersRaw } = require('./shared/workers-registry');
 const { isTrustedCommentAuthor } = require('./shared/comment-author-trust');
@@ -80,7 +82,8 @@ Options:
                           lease判定を無効化せず、引き継げなければ exit 1 する。既定では
                           多重起動を検知して exit 1 する）。
   --plugin-monitor       Claude Code plugin monitor から起動されたことをregistryへ記録する。
-                          orchestrator の継続モードでこれを指定したときだけ、ワーカーへの配送も行う。
+                          orchestrator の継続モードでこれを指定したときだけ、ワーカーへの配送と
+                          PR監視も同じプロセスで行う。
   --hang-threshold-sec <sec>
                           ワーカーのログ更新がこの秒数を超えて止まったらハングの疑いを通知する
                           （正の整数。既定: ${DEFAULT_HANG_THRESHOLD_MS / 1000}）。配送を行う起動でだけ指定できる。
@@ -95,6 +98,21 @@ Options:
   古い独立の worker-supervisor.js が稼働中なら、その終了を待ってから引き継ぐ。期限内に
   終了しない・生死を判定できない場合は強制停止せず、配送せずに受信だけを行い、
   セッションの起動し直しが必要であることを通知する。
+
+PR監視（orchestrator plugin monitor のみ）:
+  activate-pr-monitor.js が設定した対象の PR・レビュー・コメント・CI を監視し、slow 層と
+  Review Manager を起動する。出力は PR_DETECTED / SLOW_TEST_STARTED / SLOW_TEST_RESULT などの行。
+  起動時に残っている旧 PR 監視（poll-pr-monitor.js / poll-pr.js / poll-reviews.js）を止めて
+  引き継ぐ。引き継げない（停止を確認できない、既読の記録が壊れているなど）ときや監視が例外で
+  終わったときは、PR監視だけを止め、RESIDENT_NOTIFICATION（source: poll-pr-monitor.js）で理由を
+  通知する。受信と配送は続き、PR監視はセッションを起動し直すまで再開しない。
+  受信の巡回が例外を投げても RESIDENT_NOTIFICATION（source: msg-poll.js）を出して続ける。
+  GitHub への照会は同期呼び出しのため、片方の照会中はもう片方が待つ。
+  workers.json が壊れている間も PR 監視は続く。リポジトリを解決できないときは終了せず、
+  受信・配送・PR監視のどれも、解決できしだい自動で始める。PR監視は対象を始めるときに
+  30秒間隔で解決し直し、理由を RESIDENT_NOTIFICATION（source: poll-pr-monitor.js）で
+  通知する。監視の排他（role lease）を取得できないときは
+  monitor 全体が終了する。終了時（SIGINT / SIGTERM）は PR 監視を止めてから lease を解放する。
 
 Output (stdout):
   新着メッセージを1行ずつ出力:
@@ -381,9 +399,12 @@ function main(argsOverride, opts = {}) {
   const role = msgPollRole(self);
   let residentLease = null;
   let residentIdentity = null;
+  // plugin monitor の起動失敗は、stderr だけでは orchestrator に届かない。
+  const notifyStartupFailure = (message) => {
+    if (deliveryEnabled) writeOut(formatResidentNotification('msg-poll.js', message));
+  };
   if (!onceMode) {
     // leaseとPID registryへ同じOS資源参照を保存する。
-    residentIdentity = _parentLiveness.prepareSelf({ workspace, kind: 'resident', name: role });
     const handoffTargets = () => {
       const workerNameForRegistry = self !== 'orchestrator' ? self : null;
       return findRunningInstances(workspace, {
@@ -391,6 +412,7 @@ function main(argsOverride, opts = {}) {
       });
     };
     try {
+      residentIdentity = _parentLiveness.prepareSelf({ workspace, kind: 'resident', name: role });
       const res = acquireResidentLease({
         workspace,
         role,
@@ -402,9 +424,11 @@ function main(argsOverride, opts = {}) {
         beforeClaim: deliveryEnabled
           ? () => _waitForLegacyDelivery({ workspace })
           : null,
+        stopOwnerTree: deliveryEnabled,
       });
       if (!res.acquired) {
         // 引き継ぎ期限超過（--force で既存所有者が終了しなかった）
+        notifyStartupFailure(`⚠️ 監視の排他を取得できないため monitor を終了します（${res.reason}${res.ownerPid ? `、pid ${res.ownerPid}` : ''}）。`);
         writeErr(
           `msg-poll: role "${role}" を引き継げませんでした（${res.reason}）` +
           (res.ownerPid ? `。既存プロセス pid=${res.ownerPid} が終了しません` : '') +
@@ -416,7 +440,8 @@ function main(argsOverride, opts = {}) {
       }
       residentLease = res;
     } catch (e) {
-      writeErr(`msg-poll: 重複起動を検出しました。${e.message}`);
+      notifyStartupFailure(`⚠️ 監視の排他を取得できないため monitor を終了します: ${e.message}`);
+      writeErr(`msg-poll: 監視の排他を取得できません。${e.message}`);
       return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode, intervalMs, residentLease: null };
     }
   }
@@ -424,12 +449,37 @@ function main(argsOverride, opts = {}) {
   // ── リポジトリ解決 ──────────────────────────────────────────────────
 
   const ghOpts = { cwd: workspace };
-  const repoResult = _ghRepoView(ghOpts);
-  if (repoResult.status !== 0) {
-    writeErr(`msg-poll: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+  let repo = null;
+  let reportedRepoError = null;
+  // 解決できたら repo を確定して true。失敗の理由は writeErr する。
+  const resolveRepository = () => {
+    // 配送は空のリポジトリ名で作ると作り直されないため、PR監視と同じ判定を使う。
+    if (deliveryEnabled) {
+      const resolved = resolveRepo({ workspace }, { ghRepoViewFn: _ghRepoView });
+      if (resolved.ok) {
+        repo = resolved.repo;
+        return true;
+      }
+      const reason = `リポジトリを解決できません: ${resolved.error}`;
+      writeErr(`msg-poll: ${reason}`);
+      // plugin monitor は PR 監視も動かすので終了せず、次の巡回で解決し直す。
+      if (reportedRepoError !== reason) {
+        writeOut(formatResidentNotification('msg-poll.js', `⚠️ ${reason}。解決できるまで受信と配送を始めません。`));
+        reportedRepoError = reason;
+      }
+      return false;
+    }
+    const repoResult = _ghRepoView(ghOpts);
+    if (repoResult.status !== 0) {
+      writeErr(`msg-poll: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+      return false;
+    }
+    repo = repoResult.stdout.trim();
+    return true;
+  };
+  if (!resolveRepository() && !deliveryEnabled) {
     return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0, residentLease };
   }
-  const repo = repoResult.stdout.trim();
 
   // ── カーソル読み込み ─────────────────────────────────────────────────
 
@@ -449,16 +499,19 @@ function main(argsOverride, opts = {}) {
       process.stderr.write(entry);
     }
   };
-  const delivery = deliveryEnabled
-    ? createDeliveryEngine({
+  // 配送の処理は repo が確定してから作る。
+  let delivery = null;
+  const ensureDelivery = () => {
+    if (!deliveryEnabled || delivery) return;
+    delivery = createDeliveryEngine({
       workspace,
       repo,
       homedir: process.env.HOME || process.env.USERPROFILE || '',
       hangThresholdMs,
       writeOut: deliveryLog,
       writeErr: deliveryLog,
-    })
-    : null;
+    });
+  };
   let deliveryClaim = null;
   let deliveryBlockedNotified = false;
   const claimDelivery = () => {
@@ -573,6 +626,9 @@ function main(argsOverride, opts = {}) {
         return;
       }
     }
+
+    if (!repo && !resolveRepository()) return;
+    ensureDelivery();
 
     // ── 配送の準備（コメントの取得より前に生死を調べる） ────────────────
     let plan = null;
@@ -872,6 +928,8 @@ function main(argsOverride, opts = {}) {
     residentIdentity,
     issueArg,
     releaseDelivery,
+    deliveryEnabled,
+    previousStopError: residentLease?.ownerTreeStopError ?? null,
   };
 }
 
@@ -947,7 +1005,10 @@ if (require.main === module) {
 
   if (result.code !== 0) {
     releaseResidentLease();
-    for (const l of result.lines) process.stdout.write(l + '\n');
+    // 継続モード・--wait モードの行は出力済み。
+    if (!isContinuous && !isWait) {
+      for (const l of result.lines) process.stdout.write(l + '\n');
+    }
     process.exit(result.code);
   }
 
@@ -1019,20 +1080,42 @@ if (require.main === module) {
 
   // 継続モード: streamOutput が true なので scanOnce の出力は直接 stdout へ出る
   let intervalHandle = null;
+  let pluginMonitor = null;
+  let stopping = false;
 
-  function cleanup() {
-    if (intervalHandle) clearInterval(intervalHandle);
+  function finishCleanup() {
     lifecycleCleanup(result.workspace);
     releaseResidentLease();
     process.exit(0);
   }
 
+  function cleanup() {
+    if (stopping) return;
+    stopping = true;
+    if (intervalHandle) clearInterval(intervalHandle);
+    if (!pluginMonitor) return finishCleanup();
+    // lease は最後に放す。PR監視の停止中に、次の monitor が PR 監視を始めないようにする。
+    pluginMonitor.stop()
+      .catch((e) => process.stderr.write(`msg-poll: PR監視の停止に失敗しました: ${e.message}\n`))
+      .then(finishCleanup);
+  }
+
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
 
-  sc();
-  intervalHandle = setInterval(sc, result.intervalMs);
-  // interval は unref しない — イベントループを維持する
+  if (result.deliveryEnabled) {
+    pluginMonitor = runPluginMonitor({
+      workspace: result.workspace,
+      scan: sc,
+      intervalMs: result.intervalMs,
+      writeOut: (line) => process.stdout.write(line + '\n'),
+      previousStopError: result.previousStopError,
+    });
+  } else {
+    sc();
+    intervalHandle = setInterval(sc, result.intervalMs);
+    // interval は unref しない — イベントループを維持する
+  }
 }
 
 // ── テスト用 export ──────────────────────────────────────────────────────

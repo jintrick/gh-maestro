@@ -23,4 +23,4 @@ node "{{SCRIPTS_PATH}}/activate-pr-monitor.js" \
   --issue <ISSUE> --workspace "$WORKSPACE" --base-branch "$BASE_BRANCH"
 ~~~
 
-activate-pr-monitor.jsはpr-monitor-target.jsonを原子的に更新し、固定のpoll-pr-monitor.jsがtargetを検出して同じプロセス内で監視する。target切替では旧世代のslow子プロセスを停止してから新世代を1回だけ開始する。Issue終了時はfinalize-issue.jsが一致するtargetを消す。PR_MONITOR_TARGET_SET通知でIssue・generation・workspaceを確認する。
+activate-pr-monitor.jsはpr-monitor-target.jsonを原子的に更新し、plugin monitorがtargetを検出して同じプロセス内で監視する。target切替では旧世代のslow子プロセスを停止してから新世代を1回だけ開始する。Issue終了時はfinalize-issue.jsが一致するtargetを消す。PR_MONITOR_TARGET_SET通知でIssue・generation・workspaceを確認する。

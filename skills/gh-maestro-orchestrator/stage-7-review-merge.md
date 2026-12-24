@@ -17,15 +17,9 @@ signals:
 
 PR検出後、plugin monitorから届くレビュー・テスト・CI・PR状態の通知を処理する。新しいMonitorやポーリングプロセスをここで起動してはならない。通知名ごとの一次対応は「イベントの受け口」に集約する。監視中の事象は記録し、対応する復旧手順へ進む。人間の判断が必要な場合だけ、その判断に要る状況を添えて尋ねる。マージ判断に関わる未解決事項は7-[5/6]で提示する。
 
-`poll-pr-monitor.js`はレビュー観点を一切選ばない。通常経路ではPR検出時にReview Managerを全観点で起動する。軽量PR（`--no-review-manager` と `--no-review-events` の併用）では起動しない。**観点を絞り込むかどうかの判断はorchestratorの責務ではなく、Review Manager自身が実際のPR diffを見た上で行う**（詳細は`skills/gh-maestro-reviewer/SKILL.md`参照）。
+PR監視はレビュー観点を一切選ばない。通常経路ではPR検出時にReview Managerを全観点で起動する。軽量PR（`--no-review-manager` と `--no-review-events` の併用）では起動しない。**観点を絞り込むかどうかの判断はorchestratorの責務ではなく、Review Manager自身が実際のPR diffを見た上で行う**（詳細は`skills/gh-maestro-reviewer/SKILL.md`参照）。
 
-通常経路のPR検出後、`poll-pr-monitor.js` は対象PRのHEADと対応するcoder/senior-coder worktreeを照合して `slow` 層を非同期起動する。pushを検出するたび、その新しいHEADに対してもslowを非同期予約する。Review Managerを起動しない通常監視の復旧経路やrevert用PRでもこの動作を維持する。軽量PR（`--no-review-manager` と `--no-review-events` の併用）では初回検出・push後ともslow層を起動しない。テスト層の宣言（`.gh-maestro/config.json` の `test.layers`）に `slow` が無いプロジェクトでも、slow層を起動しない。このときテスト申告は宣言された層だけで決まる。申告の合成では宣言に無い層の既存行を持ち越さず、`query-test-status.js` の `allLayersPresent` / `allLayersComplete` も宣言された層と照らす（scope=full の層を一部のテストファイルに絞って実行した申告では `allLayersComplete` は偽になる）。レビュー監視の起動・通知をslow完了まで同期的に待たせてはならない。同じPR/HEAD/layerはstate予約で二重実行しない。slow層の `test.layers.slow.dynamicConcurrency` が宣言されている場合、起動時にCPU数とメインworkspaceのPID registryから同一性を確認できた `review-job` 数を取得し、`max(minimum, CPU数 - cpuReserve - review-job数 * reviewJobCost)` でテスト並列数を決める。どちらかの入力を読めない場合は宣言された下限で実行し、並列数・CPU数・review-job数・取得できなかった入力を層別成果物へ残す。PR worktree上の実行もメインworkspaceのreview-job数を参照する。slow結果は同じworktreeの単一層別成果物へ保存され、完了時にテスト申告コメントを更新する。同一コミットの既存申告があれば、full層・lint/typecheckなど slow の成果物に無い記録を残して層単位で合成し（`結果` 行は全層から再計算）、層のどれかが fail なら RED になる。`SLOW_TEST_RESULT` とテスト申告の層別結果にも計算値と入力状態を含める。対象HEADの照合不能、worktree不在、子プロセス異常終了は `unavailable` として実行ログ識別子を残し、自動再試行・自動診断を行わない。
-
-```sh
-node "{{SCRIPTS_PATH}}/poll-pr-monitor.js" --plugin-monitor --workspace "$WORKSPACE"
-```
-
-上のコマンドはpluginが固定で起動する実体であり、通常の対話型セッションで手動実行しない。
+通常経路のPR検出後、PR監視は対象PRのHEADと対応するcoder/senior-coder worktreeを照合して `slow` 層を非同期起動する。pushを検出するたび、その新しいHEADに対してもslowを非同期予約する。Review Managerを起動しない通常監視の復旧経路やrevert用PRでもこの動作を維持する。軽量PR（`--no-review-manager` と `--no-review-events` の併用）では初回検出・push後ともslow層を起動しない。テスト層の宣言（`.gh-maestro/config.json` の `test.layers`）に `slow` が無いプロジェクトでも、slow層を起動しない。このときテスト申告は宣言された層だけで決まる。申告の合成では宣言に無い層の既存行を持ち越さず、`query-test-status.js` の `allLayersPresent` / `allLayersComplete` も宣言された層と照らす（scope=full の層を一部のテストファイルに絞って実行した申告では `allLayersComplete` は偽になる）。レビュー監視の起動・通知をslow完了まで同期的に待たせてはならない。同じPR/HEAD/layerはstate予約で二重実行しない。slow層の `test.layers.slow.dynamicConcurrency` が宣言されている場合、起動時にCPU数とメインworkspaceのPID registryから同一性を確認できた `review-job` 数を取得し、`max(minimum, CPU数 - cpuReserve - review-job数 * reviewJobCost)` でテスト並列数を決める。どちらかの入力を読めない場合は宣言された下限で実行し、並列数・CPU数・review-job数・取得できなかった入力を層別成果物へ残す。PR worktree上の実行もメインworkspaceのreview-job数を参照する。slow結果は同じworktreeの単一層別成果物へ保存され、完了時にテスト申告コメントを更新する。同一コミットの既存申告があれば、full層・lint/typecheckなど slow の成果物に無い記録を残して層単位で合成し（`結果` 行は全層から再計算）、層のどれかが fail なら RED になる。`SLOW_TEST_RESULT` とテスト申告の層別結果にも計算値と入力状態を含める。対象HEADの照合不能、worktree不在、子プロセス異常終了は `unavailable` として実行ログ識別子を残し、自動再試行・自動診断を行わない。
 
 Review Managerの完了、通常経路のslow層結果、GitHub checks、テスト申告を利用可能なHEADと照合する。通知が揃わない場合は受け取った事実を保持し、自動再実行・自動診断を行わない。必要な結果を確認するまでコーダーのrollbackやworktree削除へ進まない。軽量PRではslow層とGitHub checksを待たない。
 
@@ -74,7 +68,7 @@ PRに新しいレビューコメントが届くたびに、orchestratorは指摘
 
 7-[3/6]で修正依頼した指摘がpushで直ったら、triage.md「修正push後の返信」に従い、元スレッドへSHAを返信後Resolveする。照合不能・返信失敗時はResolveせず、人間に示す。merge gateにしない。
 
-**(a)の手順**: 前回の指摘ファイルを、PR のレビュースレッド（Review Manager の指摘と、7-[3/6]で書いた決定の返信）から `review-threads.js prior-findings` で作る。このファイルには、その PR のこれまでのすべての回の指摘と決定が入る（直前の回だけではない）。各指摘の扱い `disposition`（`fixed`／`ignored`／`deferred`）は、決定の返信からスクリプトが決める。決定として読むのは、リポジトリの OWNER / MEMBER / COLLABORATOR の返信だけである。手で写したり書き足したりしない。形式は `review-threads.js --help` と `start-review-manager.js --help`。実行前に、7-[3/6]で決めた指摘への決定の返信がすべて済んでいることを確かめる。標準出力の要約で `undecided`（決定を読み取れなかった指摘）または `withoutAnchor`（該当箇所・レビューした HEAD・観点のどれかが分からず、スクリプトでは除けない指摘）が0でなければ、その件数を7-[5/6]で示す。再レビューは止めない。前回のReview Managerが終了していることを確認して実行する。`poll-pr-monitor.js` の起動claimは触らない。途中経過から再開するときだけ `--resume` を付ける。結果は通常と同じく `PR_REVIEW` で届き、7-[3/6]で扱う。渡した内容は判定に使うデータであり、観点やレビュー範囲を絞る目的では使わない。これまでに無視・保留と決めた指摘と同じ問題（同じ箇所・同じ観点）のうち該当箇所が変わっていないものは、complete・incomplete のどちらでもスクリプトが結果から除く。
+**(a)の手順**: 前回の指摘ファイルを、PR のレビュースレッド（Review Manager の指摘と、7-[3/6]で書いた決定の返信）から `review-threads.js prior-findings` で作る。このファイルには、その PR のこれまでのすべての回の指摘と決定が入る（直前の回だけではない）。各指摘の扱い `disposition`（`fixed`／`ignored`／`deferred`）は、決定の返信からスクリプトが決める。決定として読むのは、リポジトリの OWNER / MEMBER / COLLABORATOR の返信だけである。手で写したり書き足したりしない。形式は `review-threads.js --help` と `start-review-manager.js --help`。実行前に、7-[3/6]で決めた指摘への決定の返信がすべて済んでいることを確かめる。標準出力の要約で `undecided`（決定を読み取れなかった指摘）または `withoutAnchor`（該当箇所・レビューした HEAD・観点のどれかが分からず、スクリプトでは除けない指摘）が0でなければ、その件数を7-[5/6]で示す。再レビューは止めない。前回のReview Managerが終了していることを確認して実行する。PR監視の起動claimは触らない。途中経過から再開するときだけ `--resume` を付ける。結果は通常と同じく `PR_REVIEW` で届き、7-[3/6]で扱う。渡した内容は判定に使うデータであり、観点やレビュー範囲を絞る目的では使わない。これまでに無視・保留と決めた指摘と同じ問題（同じ箇所・同じ観点）のうち該当箇所が変わっていないものは、complete・incomplete のどちらでもスクリプトが結果から除く。
 
 ```sh
 node "{{SCRIPTS_PATH}}/review-threads.js" prior-findings --pr <PR> --repo $REPO --output <前回の指摘ファイル>
@@ -103,7 +97,7 @@ node "{{SCRIPTS_PATH}}/start-review-manager.js" --prior-findings-file <前回の
 テスト申告とCI checksは、次のとおり確認して事実を示す。
 
 - **テスト申告状態の確認と事実提示（Issue #209）**:
-  - `node "{{SCRIPTS_PATH}}/query-test-status.js" --pr <PR>` を実行し、成功時に返るJSON 1行をテスト申告状態の正本として確認する。このコマンドは現在のPRコメントとHEADをGitHubから取得するため、`poll-pr-monitor.js` の内部状態ファイルや「新しいコメントがあるか」の推測を使わない。
+  - `node "{{SCRIPTS_PATH}}/query-test-status.js" --pr <PR>` を実行し、成功時に返るJSON 1行をテスト申告状態の正本として確認する。このコマンドは現在のPRコメントとHEADをGitHubから取得するため、PR監視の内部状態ファイルや「新しいコメントがあるか」の推測を使わない。
   - `status`・`lint`・`typecheck` の値の意味は `query-test-status.js --help` に従う。`STALE` はSHA不一致、`NONE` は申告なしまたは照合不能である。`PARTIAL` は fail は無いが宣言された full 層の全件記録が無い、または一部に絞って実行された状態であり、`GREEN` と読み替えない。`unavailable`/`missing` を状態のない GREEN と読み替えない。lint と型チェックの結果は機械停止条件ではなく、止めるかは orchestrator と人間が判断する。
   - コマンドが非0終了した場合は、状態を `NONE` と取り違えず、テスト申告状態を照会できなかった事実を提示する。
 - **GitHub CI checksの確認と事実提示**:

@@ -1,7 +1,7 @@
-#!/usr/bin/env node
 'use strict';
 
-// plugin monitor が監視対象を読み、PRとレビューを同じプロセスで監視する。
+// 監視対象を読み、PRとレビューを監視する内部モジュール。orchestrator の plugin monitor
+// （msg-poll.js）が、受信監視と同じプロセスで動かす。
 // 同じ generation を再試行せず、対象切替時はその世代の作業を停止する。
 
 const fs = require('fs');
@@ -10,21 +10,15 @@ const { runPollPr, listRunningSlowRuns, isUnstartedSlowRun } = require('./poll-p
 const { runPollReviews, pollReviewsStateFiles, validateReviewCursors } = require('./poll-reviews');
 const { recordResidentNotification } = require('./shared/resident-audit');
 const { killProcessTree } = require('./shared/kill-tree');
-const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { readPrMonitorTarget } = require('./shared/pr-monitor-target');
 const { recoverOrphanedSlowRuns } = require('./poll-pr');
 const processLiveness = require('./shared/process-liveness');
-const {
-  findRunningInstances,
-  registerProcess,
-  unregisterProcess,
-} = require('./process-lifecycle');
-const {
-  acquireResidentLease,
-  POLL_PR_MONITOR_ROLE,
-} = require('./shared/worker-lease');
+const { findRunningInstances } = require('./process-lifecycle');
+const { POLL_PR_MONITOR_ROLE } = require('./shared/worker-lease');
 
 const DEFAULT_INTERVAL_MS = 1000;
+// PR の検出を照会する間隔と同じ。ループの間隔で照会すると、同期照会が受信監視を止め続ける。
+const REPO_RETRY_MS = 30 * 1000;
 
 function stopLegacyPrMonitors(workspace, checker = processLiveness) {
   for (const script of ['poll-pr.js', 'poll-reviews.js']) {
@@ -44,16 +38,34 @@ function stopLegacyPrMonitors(workspace, checker = processLiveness) {
   }
 }
 
-const USAGE = `poll-pr-monitor.js — plugin monitor の固定コマンド（通常は直接起動しない）
+/**
+ * 残っている旧PR監視を止め、PR監視を始められる状態かを確かめる。
+ * 独立プロセスだった旧 poll-pr-monitor.js は、その役割の endpoint で見つける。
+ * 停止を確認できない、生死を判定できない、既読の記録が壊れている場合は例外を投げる。
+ *
+ * @param {string} workspace
+ * @param {{liveness?:object, killProcessTreeFn?:Function}} [deps]
+ */
+function takeOverPrMonitor(workspace, deps = {}) {
+  const checker = deps.liveness || processLiveness;
+  const kill = deps.killProcessTreeFn || killProcessTree;
+  const observed = checker.observeResource({ workspace, kind: 'resident', name: POLL_PR_MONITOR_ROLE });
+  if (observed.state === 'unknown') throw new Error('旧PR監視の生死を判定できません');
+  if (observed.state === 'alive') {
+    const pid = observed.manifest?.pid;
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+      throw new Error('旧PR監視の所有PIDが停止対象として不正です');
+    }
+    kill(pid, { sameGroupTreeOnly: true });
+    if (checker.waitUntilDead(observed.ref) !== 'dead') {
+      throw new Error(`旧PR監視 PID ${pid} の停止を確認できません`);
+    }
+  }
+  stopLegacyPrMonitors(workspace, checker);
+  validateReviewCursors(workspace);
+}
 
-Usage: node poll-pr-monitor.js --plugin-monitor --workspace <path>
-
-Options:
-  --plugin-monitor      plugin monitor からの起動を明示する
-  --workspace <path>    ワークスペースパス
-  --help, -h            このヘルプを表示する`;
-
-function spawnTarget(target, workspace, deps = {}) {
+function spawnTarget(target, workspace, repo, deps = {}) {
   const controller = new AbortController();
   const writeOut = deps.writeStdoutFn || ((chunk) => process.stdout.write(chunk));
   const writeErr = deps.writeStderrFn || ((chunk) => process.stderr.write(chunk));
@@ -81,11 +93,9 @@ function spawnTarget(target, workspace, deps = {}) {
   };
   state.promise = Promise.resolve().then(async () => {
     validateReviewCursors(workspace);
-    const resolved = (deps.resolveRepoFn || resolveRepo)({ workspace });
-    if (!resolved.ok) throw new Error(resolved.error);
     return runPollPr({
       issue: target.issue,
-      repo: resolved.repo,
+      repo,
       workspace,
       baseBranch: target.baseBranch,
       noReviewManager: target.noReviewManager,
@@ -106,7 +116,7 @@ function spawnTarget(target, workspace, deps = {}) {
         const result = await runPollReviews({
             pr, workspace: reviewWorkspace, intervalSec: Number(interval), noReviewEvents: options.noReviewEvents,
           }, {
-            repo: resolved.repo,
+            repo,
             sleepFn: sleep,
             signal: controller.signal,
             writeStdoutFn: emit,
@@ -135,7 +145,10 @@ function spawnTarget(target, workspace, deps = {}) {
 function waitForChildExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    // 同じプロセスの同期照会が期限を跨ぐと、終了済みでも期限切れのタイマーが先に動く。
+    // イベントを1回処理させてから判定する。
+    const timer = setTimeout(() => setImmediate(
+      () => finish(child.exitCode !== null || child.signalCode !== null)), timeoutMs);
     function finish(exited) {
       clearTimeout(timer);
       child.removeListener('exit', onExit);
@@ -185,60 +198,33 @@ async function stopTarget(active, deps = {}) {
   await active.promise;
 }
 
-async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, pluginMonitor = false } = {}, deps = {}) {
+/**
+ * PR監視のループ。signal が中断されるまで監視対象を読み続け、終了時に対象を停止して回収する。
+ * 呼び出し元は先に takeOverPrMonitor() を成功させておく。
+ */
+async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, signal } = {}, deps = {}) {
   if (typeof workspace !== 'string' || workspace === '') throw new Error('poll-pr-monitor: workspace が必要です');
   const readTargetFn = deps.readTargetFn || readPrMonitorTarget;
-  const sleepFn = deps.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const sleepFn = deps.sleepFn || ((ms) => new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(finish, ms);
+    function finish() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    }
+    signal?.addEventListener('abort', finish, { once: true });
+  }));
   const recoverFn = deps.recoverOrphanedSlowRunsFn || recoverOrphanedSlowRuns;
   const writeStdoutFn = deps.writeStdoutFn || ((chunk) => process.stdout.write(chunk));
   const writeStderrFn = deps.writeStderrFn || ((chunk) => process.stderr.write(chunk));
   const maxIterations = deps.maxIterations === undefined ? Infinity : deps.maxIterations;
-  const checker = deps.liveness || processLiveness;
-  let residentLease = null;
-  let residentIdentity = null;
-  let registered = false;
-  if (pluginMonitor) {
-    residentIdentity = checker.prepareSelf({ workspace, kind: 'resident', name: POLL_PR_MONITOR_ROLE });
-    try {
-      const targets = () => findRunningInstances(workspace, {
-        script: 'poll-pr-monitor.js', workerName: null, failOnReadError: true,
-      });
-      residentLease = acquireResidentLease({
-        workspace,
-        role: POLL_PR_MONITOR_ROLE,
-        handoff: true,
-        takeover: true,
-        strictTreeStop: true,
-        beforeClaim: () => {
-          stopLegacyPrMonitors(workspace, checker);
-          validateReviewCursors(workspace);
-        },
-        handoffStopTargets: targets,
-        processRef: residentIdentity,
-      });
-      if (!residentLease.acquired) {
-        throw new Error(`role "${POLL_PR_MONITOR_ROLE}" を引き継げませんでした (${residentLease.reason})`);
-      }
-      registerProcess(workspace, {
-        processRef: residentIdentity,
-        script: 'poll-pr-monitor.js',
-        args: process.argv.slice(2),
-        pluginMonitor: true,
-      });
-      registered = true;
-    } catch (error) {
-      if (residentLease && typeof residentLease.release === 'function') residentLease.release();
-      try {
-        recordResidentNotification({ workspace, source: 'poll-pr-monitor.js', body: `PR監視の引き継ぎに失敗しました: ${error.message}` });
-      } catch (auditError) {
-        writeStderrFn(`poll-pr-monitor: 引き継ぎ失敗の通知を記録できません: ${auditError.message}\n`);
-      }
-      throw error;
-    }
-  }
+  const resolveRepoFn = deps.resolveRepoFn || resolveRepo;
+  const nowFn = deps.nowFn || Date.now;
   let active = null;
+  // リポジトリを解決できず、まだ始めていない対象。完了扱いにはしない。
+  let waiting = null;
   let finishedGeneration = null;
-  let stopping = false;
   let recoveryPending = false;
   let recoveredThisIteration = false;
   let iterations = 0;
@@ -256,6 +242,30 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, plugi
     }
   };
   function silentOutput() {}
+  // 解決できなければ null を返し、REPO_RETRY_MS が経つまで照会しない。
+  const resolveTargetRepo = (target) => {
+    if (waiting?.generation !== target.generation) {
+      waiting = { generation: target.generation, retryAt: 0, reportedReason: null };
+    }
+    if (nowFn() < waiting.retryAt) return null;
+    let resolved;
+    try {
+      resolved = resolveRepoFn({ workspace });
+    } catch (error) {
+      resolved = { ok: false, error: error.message };
+    }
+    if (resolved.ok) {
+      waiting = null;
+      return resolved.repo;
+    }
+    waiting.retryAt = nowFn() + REPO_RETRY_MS;
+    if (waiting.reportedReason !== resolved.error) {
+      recordResidentNotification({ workspace, source: 'poll-pr-monitor.js', issue: target.issue,
+        body: `リポジトリを解決できないためPR監視を始められません。解決できしだい自動で始めます: ${resolved.error}` });
+      waiting.reportedReason = resolved.error;
+    }
+    return null;
+  };
   const stopActive = async (preserveReviewManager = false) => {
     if (!active) return;
     const old = active;
@@ -275,16 +285,14 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, plugi
     recover(silentOutput);
   };
 
-  const onSignal = () => { stopping = true; };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
   try {
-    while (!stopping && iterations < maxIterations) {
+    while (!signal?.aborted && iterations < maxIterations) {
       iterations += 1;
       recoveredThisIteration = false;
 
       const target = readTargetFn(workspace);
       if (!target) {
+        waiting = null;
         await stopActive();
         if (recoveryPending && !recoveredThisIteration) recover(silentOutput);
         await sleepFn(intervalMs);
@@ -314,80 +322,28 @@ async function runPrMonitor({ workspace, intervalMs = DEFAULT_INTERVAL_MS, plugi
         recover();
       }
       if (!active && finishedGeneration !== target.generation) {
-        try {
-          active = spawnTarget(target, workspace, { ...deps, writeStdoutFn, writeStderrFn });
-        } catch (error) {
-          writeStderrFn(`poll-pr-monitor: PR監視の開始に失敗しました: ${error.message}\n`);
-          finishedGeneration = target.generation;
+        const repo = resolveTargetRepo(target);
+        if (repo) {
+          try {
+            active = spawnTarget(target, workspace, repo, { ...deps, writeStdoutFn, writeStderrFn });
+          } catch (error) {
+            writeStderrFn(`poll-pr-monitor: PR監視の開始に失敗しました: ${error.message}\n`);
+            finishedGeneration = target.generation;
+          }
         }
       }
       if (!active && recoveryPending && !recoveredThisIteration) recover(silentOutput);
       await sleepFn(intervalMs);
     }
   } finally {
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
-    try {
-      if (active) await stopActive();
-    } finally {
-      if (registered && residentIdentity) {
-        try {
-          unregisterProcess(workspace, process.pid, {
-            resourceKey: checker.writeRef({}, residentIdentity).resourceKey,
-            instanceId: checker.writeRef({}, residentIdentity).instanceId,
-            script: 'poll-pr-monitor.js',
-          });
-        } catch {}
-      }
-      if (residentLease && typeof residentLease.release === 'function') residentLease.release();
-    }
+    if (active) await stopActive();
   }
-  return { exitCode: 0, reason: stopping ? 'stopped' : 'test-limit' };
-}
-
-function parseCli(argv) {
-  try {
-    const parsed = parseFlags(argv, {
-      flags: { '--workspace': {} },
-      booleans: ['--plugin-monitor', '--help', '-h'],
-      positionals: { min: 0, max: 0 },
-    });
-    return { values: parsed.values, rest: parsed.rest, errors: [] };
-  } catch (error) {
-    if (error.name !== 'ArgsValidationError') throw error;
-    return error.helpRequested ? { help: true, errors: [] } : { errors: error.errors };
-  }
-}
-
-function run(argv = process.argv.slice(2), deps = {}) {
-  const parsed = parseCli(argv);
-  if (parsed.help || parsed.values?.['--help'] || parsed.values?.['-h']) {
-    (deps.writeOut || console.log)(USAGE);
-    return Promise.resolve(0);
-  }
-  if (parsed.errors && parsed.errors.length > 0) {
-    for (const error of parsed.errors) (deps.writeErr || console.error)(`poll-pr-monitor: ${error.message}`);
-    (deps.writeErr || console.error)(USAGE);
-    return Promise.resolve(1);
-  }
-  const workspace = (deps.resolveWorkspaceFn || resolveWorkspace)(parsed.values['--workspace']);
-  if (!workspace) {
-    (deps.writeErr || console.error)('poll-pr-monitor: ワークスペースを解決できません。--workspace を指定してください');
-    return Promise.resolve(1);
-  }
-  return runPrMonitor({ workspace, pluginMonitor: parsed.values['--plugin-monitor'] === true }, deps).then(() => 0).catch((error) => {
-    (deps.writeErr || console.error)(`poll-pr-monitor: ${error.message}`);
-    return 1;
-  });
+  return { exitCode: 0, reason: signal?.aborted ? 'stopped' : 'test-limit' };
 }
 
 module.exports = {
-  USAGE,
-  parseCli,
+  takeOverPrMonitor,
   spawnTarget,
   stopTarget,
   runPrMonitor,
-  run,
 };
-
-if (require.main === module) run().then((code) => { process.exitCode = code; });

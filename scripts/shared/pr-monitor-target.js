@@ -1,6 +1,6 @@
 'use strict';
 
-// pr-monitor-target.js — plugin monitor と Issue 単位の poll-pr を結ぶ制御レコード。
+// pr-monitor-target.js — plugin monitor の PR 監視へ対象 Issue を渡す制御レコード。
 //
 // plugin monitor のコマンドは固定で引数を受け取れないため、監視対象 Issue は
 // workspace ごとの runtime に置く。このファイルは可変状態の正本であり、managed root

@@ -16,6 +16,7 @@ const {
   captureResidentEntries,
   formatResidentResult,
   restartResidents,
+  sessionRestartReason,
   restartStatusPane,
   formatStatusPaneResult,
   stopResidentEntry,
@@ -157,6 +158,7 @@ test('restartResidents: plugin monitor管理の常駐は停止・再起動しな
     assert.equal(byScript.get('poll-pr.js').status, 'session-restart-required');
     assert.equal(byScript.get('poll-reviews.js').status, 'session-restart-required');
     assert.ok(!harness.unregistered.some((pid) => [102, 103, 104].includes(pid)));
+    assert.match(sessionRestartReason(result.results), /msg-poll\.js/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -251,15 +253,31 @@ test('restartResidents: 旧PR監視は維持し、セッション再起動を要
     const result = restartResidents(workspace, { scriptsPath: workspace, hooks: harness.hooks });
 
     assert.deepEqual(result.errors, []);
-    assert.deepEqual(result.results.map((item) => item.status), [
-      'monitor-required', 'session-restart-required', 'session-restart-required',
-    ]);
-    assert.equal(result.results[0].commands.length, 1);
-    assert.equal(result.results[1].commands, undefined);
-    assert.equal(result.results[2].commands, undefined);
+    const byScript = new Map(result.results.map((item) => [item.script, item]));
+    assert.equal(byScript.get('msg-poll.js').status, 'monitor-required');
+    assert.equal(byScript.get('msg-poll.js').commands.length, 1);
+    for (const script of ['poll-pr.js', 'poll-reviews.js']) {
+      assert.equal(byScript.get(script).status, 'session-restart-required');
+      assert.equal(byScript.get(script).commands, undefined);
+    }
     assert.equal(harness.live.has(103), true);
     assert.equal(harness.live.has(104), true);
     assert.ok(!harness.unregistered.includes(104));
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('restart-residents CLI: 旧 poll-pr-monitor.js は停止せず起動し直しを要求する', () => {
+  const workspace = makeWorkspace();
+  try {
+    const old = [{ ...residentEntries(workspace)[2], script: 'poll-pr-monitor.js', args: ['--plugin-monitor'] }];
+    const harness = makeHarness(workspace, { entries: old });
+    const result = main(['--workspace', workspace], { hooks: harness.hooks });
+
+    assert.equal(result.code, 0);
+    assert.ok(result.lines.some((line) => line.startsWith('SESSION_RESTART_REQUIRED workspace=')));
+    assert.equal(harness.live.has(103), true);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }

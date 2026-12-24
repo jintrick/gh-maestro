@@ -70,6 +70,7 @@ afterEach(() => {
   currentProbePid = () => 'alive';
   installTestLiveness(defaultLiveness);
   lease._setKillProcessTree(() => { throw new Error('_killProcessTree は未注入のまま呼ばれた'); });
+  lease._setKillProcess(() => { throw new Error('_killProcess は未注入のまま呼ばれた'); });
   lease._setSleep(() => {});
 });
 
@@ -1019,22 +1020,33 @@ test('acquireResidentLease: plugin takeover は生存中の同役割monitorを�
   }
 });
 
-test('PR監視の引き継ぎは旧ツリーの停止失敗後に旧endpointが消えても開始しない', () => {
+test('stopOwnerTree は旧所有者のツリーの停止に失敗しても所有者だけを止めて取得し、理由を返す', () => {
   const store = tempStore();
   const workspace = store._tmpDir;
   let oldAlive = true;
   const checker = createTestLiveness({ probePid: (pid) => pid === process.pid ? 'alive' : oldAlive ? 'alive' : 'dead' });
   try {
     installTestLiveness(checker);
-    const role = lease.POLL_PR_MONITOR_ROLE;
+    const role = lease.msgPollRole('orchestrator');
     const oldRef = checker.captureProcess(4242, { workspace, kind: 'resident', name: role, instanceId: 'old-monitor' });
-    const residentStore = lease.createResidentLeaseStore(workspace);
-    residentStore.write(lease.roleLeaseKey(role), checker.writeRef({ workerName: role, phase: 'active', createdAt: new Date().toISOString() }, oldRef));
-    lease._setKillProcessTree(() => { oldAlive = false; throw new Error('descendant alive'); });
+    lease.createResidentLeaseStore(workspace).write(lease.roleLeaseKey(role),
+      checker.writeRef({ workerName: role, phase: 'active', createdAt: new Date().toISOString() }, oldRef));
+    const treeStops = [];
+    const ownerStops = [];
+    lease._setKillProcessTree((pid, options) => { treeStops.push([pid, options]); throw new Error('descendant alive'); });
+    lease._setKillProcess((pid) => { ownerStops.push(pid); oldAlive = false; });
     lease._setSleep(() => {});
     const processRef = checker.prepareSelf({ workspace, kind: 'resident', name: role });
-    assert.throws(() => lease.acquireResidentLease({ workspace, role, handoff: true, takeover: true, strictTreeStop: true, processRef }), /descendant alive/);
-    assert.equal(residentStore.read(lease.roleLeaseKey(role)).pid, 4242);
+
+    const result = lease.acquireResidentLease({
+      workspace, role, handoff: true, takeover: true, stopOwnerTree: true, processRef,
+    });
+
+    assert.equal(result.acquired, true);
+    assert.deepEqual(treeStops, [[4242, { sameGroupTreeOnly: true }]]);
+    assert.deepEqual(ownerStops, [4242]);
+    assert.match(result.ownerTreeStopError, /descendant alive/);
+    result.release();
   } finally {
     cleanupStore(store);
   }

@@ -284,14 +284,25 @@ test('startReviewManager: 別の起動処理が起動予約 endpoint を保持�
   const workspace = freshWorkspace('startup-endpoint-busy');
   const busy = new Error('busy');
   busy.code = 'LIVENESS_ENDPOINT_BUSY';
-  const original = sharedLiveness.captureSelf;
-  sharedLiveness.captureSelf = () => { throw busy; };
+  const original = sharedLiveness.claim;
+  sharedLiveness.claim = () => { throw busy; };
   try {
     assert.equal(mod.startReviewManager('13', 'o/r', workspace, '55'), 'REVIEW_MANAGER_ALREADY_RUNNING');
   } finally {
-    sharedLiveness.captureSelf = original;
+    sharedLiveness.claim = original;
   }
   assert.equal(spawnCalls.length, 0);
+});
+
+test('startReviewManager: 起動後に引数なしの captureSelf() を呼んでも起動予約を握り直さない', () => {
+  const mod = loadModule();
+  const workspace = freshWorkspace('startup-not-default-ref');
+  const startupEndpoint = { workspace, kind: 'review-manager-startup', name: '15' };
+
+  assert.equal(mod.startReviewManager('15', 'o/r', workspace, '55'), 'REVIEW_MANAGER_STARTED');
+  sharedLiveness.captureSelf();
+
+  assert.equal(sharedLiveness.observeResource(startupEndpoint).state, 'dead');
 });
 
 test('startReviewManager: shim がendpointを確立できない場合は子を止め、stale検出用の起動予約を残す', () => {

@@ -27,9 +27,9 @@ gh-maestro は **GitHub Issue のコメント** をメッセージバスとし�
 
 ### orchestrator は Claude Code 専用
 
-orchestrator の手順は Claude Code の **plugin monitors**（対話型セッションのバックグラウンドスクリプトの出力を通知として受け取る）を前提に組み立てられている。インストール時に `plugin/.claude-plugin/plugin.json`、`plugin/monitors/monitors.json`、監視用スクリプトが `~/.claude/skills/gh-maestro/` にskills-dir pluginとして配置され、通常起動した次のClaude Codeセッションから自動発見される。`/gh-maestro` 起動時に inbox監視（`msg-poll.js`）と固定PR監視役（`poll-pr-monitor.js`）が起動する。通常のMonitorツールは既定5分・最大30分で終了するため、これらへ `persistent` を設定したり手動で張り直したりしない。Monitor を持たないエージェントでは orchestrator を務められない。
+orchestrator の手順は Claude Code の **plugin monitors**（対話型セッションのバックグラウンドスクリプトの出力を通知として受け取る）を前提に組み立てられている。インストール時に `plugin/.claude-plugin/plugin.json`、`plugin/monitors/monitors.json`、監視用スクリプトが `~/.claude/skills/gh-maestro/` にskills-dir pluginとして配置され、通常起動した次のClaude Codeセッションから自動発見される。`/gh-maestro` 起動時に、受信監視・ワーカーへの配送・PR監視を行う monitor が1つ（`msg-poll.js` の1プロセス）起動する。通常のMonitorツールは既定5分・最大30分で終了するため、これらへ `persistent` を設定したり手動で張り直したりしない。Monitor を持たないエージェントでは orchestrator を務められない。
 
-worker は Monitor を必要としない。orchestrator からの追加指示は、orchestrator の inbox監視（`msg-poll.js`）がプロセスの再開（resume）として配送するため、worker 側はポーリングを一切行わない。したがって worker には agy / codex / reasonix を自由に割り当てられる（`skillAgentMap` 参照）。
+worker は Monitor を必要としない。orchestrator からの追加指示は、orchestrator の monitor（`msg-poll.js`）がプロセスの再開（resume）として配送するため、worker 側はポーリングを一切行わない。したがって worker には agy / codex / reasonix を自由に割り当てられる（`skillAgentMap` 参照）。
 
 ## インストール
 
@@ -90,7 +90,7 @@ PRが作成されると、ローカルでAIレビュワー `reviewer`（Review M
 
 ### 動作の仕組み
 
-plugin monitor が固定コマンドの `poll-pr-monitor.js` を起動し、runtimeの `pr-monitor-target.json` に設定されたIssueを同じプロセス内で監視する。PRを検出すると、`start-review-manager.js` がバックグラウンドで起動し、以下の処理を実行する。
+plugin monitor は、runtimeの `pr-monitor-target.json` に設定されたIssueを監視する。PRを検出すると、`start-review-manager.js` がバックグラウンドで起動し、以下の処理を実行する。
 
 1. `run-review-manager.js` が各観点のサブエージェント（Reviewer）を並列で実行
 2. 各Reviewerが観点別ディレクトリ（`correctness/`・`maintainability/`・`resilience-security/`・`test-quality/`）の基準ファイルに沿ってレビューを実行
@@ -102,9 +102,9 @@ PR・レビューの監視プロセスは、放置しても溜まらないよう
 
 | プロセス | 役割 | 終了条件 |
 |---|---|---|
-| `poll-pr-monitor.js` | targetのPR・レビュー・コメント・CIを同じプロセス内で監視する | セッション終了、target削除、監視終了 |
+| `msg-poll.js`（plugin monitor） | 受信監視、ワーカーへの配送、targetのPR・レビュー・コメント・CIの監視を1プロセスで行う | セッション終了 |
 
-plugin monitor はセッション終了時に停止する。強制終了で残った場合は、次のセッションで同じ役割の monitor が停止を確認して引き継ぐ。
+plugin monitor はセッション終了時に停止する。強制終了で残った場合は、次のセッションの monitor が停止を確認して引き継ぐ。
 
 稼働中のプロセスはruntime rootのPID registryに登録され、`reset-session.js` がまとめて掃除できる。PR監視対象を変更するときは、Issue番号を固定monitorの引数へ追加せず、次でtargetを更新する:
 
