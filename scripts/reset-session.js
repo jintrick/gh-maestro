@@ -11,6 +11,7 @@ const {
   execSync,
   REAL_SPAWN_DISABLED_ERROR_CODE,
 } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -910,9 +911,9 @@ if (require.main === module) {
   // ═══════════════════════════════════════════════════════════════════
 
   log('msg-state の既読ベースラインを再構築します...');
-  const repoResult = spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { cwd: workspace, encoding: 'utf8' });
-  const resetRepo = repoResult.status === 0 ? repoResult.stdout.trim() : '';
+  // 特定できないときは既読ベースラインの再構築だけを飛ばす（処理全体は止めない）。
+  const repoResult = resolveRepo({ cwd: workspace }, { ghRepoViewFn: (opts) => ghRepoView(opts, spawnSync) });
+  const resetRepo = repoResult.ok ? repoResult.repo : '';
 
   if (stateReadFailed) {
     warn('管理状態が判定不能なため msg-state のベースライン再構築をスキップします（破損からの自動回復は行いません）。');

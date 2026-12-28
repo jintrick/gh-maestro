@@ -64,3 +64,23 @@ test('resolveRepo はworkspace・gh取得・空repoの失敗を区別する', ()
   });
   assert.deepEqual(empty, { ok: false, error: 'リポジトリ名が空です' });
 });
+
+test('resolveRepo は cwd 指定時に workspace を解決せず、その cwd で gh を呼ぶ', () => {
+  const calls = [];
+  const result = resolveRepo({ cwd: 'some-dir' }, {
+    resolveWorkspaceFn: () => assert.fail('cwd 指定時に workspace を解決した'),
+    ghRepoViewFn: (options) => { calls.push(options); return { status: 0, stdout: 'owner/project\n' }; },
+  });
+
+  assert.deepEqual(result, { ok: true, repo: 'owner/project', workspacePath: null });
+  assert.deepEqual(calls, [{ cwd: 'some-dir' }]);
+});
+
+test('resolveRepo は gh を起動できないとき（error あり・status null）失敗にする', () => {
+  const result = resolveRepo({ cwd: 'some-dir' }, {
+    ghRepoViewFn: () => ({ status: null, error: new Error('spawn gh ENOENT') }),
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.error, /spawn gh ENOENT/);
+});

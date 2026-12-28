@@ -530,6 +530,25 @@ test('runPollReviews: ghタイムアウトを接続失敗として通知する',
   assert.ok(output.some((line) => line.startsWith('POLL_ERROR:')));
 });
 
+test('runPollReviews: リポジトリを特定できなければ、状態を作らずGitHubも照会せず終了する', async () => {
+  const tmpDir = tempDirScope.mkdtemp('poll-reviews-no-repo-');
+  const ghCalls = [];
+  const stderrLines = [];
+  const res = await runPollReviews({ pr: 100, workspace: tmpDir, maxCycles: 1 }, {
+    spawnSyncFn: () => ({ status: 0, stdout: '\n', stderr: '' }),
+    ghCaptureFn: (args) => { ghCalls.push(args); return ''; },
+    writeStdoutFn: () => {},
+    writeStderrFn: (text) => stderrLines.push(text),
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.reason, 'repo_unresolved');
+  assert.equal(ghCalls.length, 0);
+  assert.equal(pollReviewsStateFiles(tmpDir, 100).files.some((file) => require('node:fs').existsSync(file)), false);
+  assert.ok(stderrLines.length > 0);
+});
+
 test('runPollReviews: 中断済みならGitHubを照会せず終了する', async () => {
   const tmpDir = tempDirScope.mkdtemp('poll-reviews-parent-eof-');
   const ghCalls = [];

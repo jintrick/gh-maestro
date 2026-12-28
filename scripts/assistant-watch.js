@@ -28,6 +28,7 @@ const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 // parseMarker は副作用の無い純粋なパース関数（gh呼び出し・state永続化・
 // プロセスレジストリ登録は一切含まない）なので、上記の「msg-poll.js を流用しない」制約とは
 // 矛盾しない。DRYのため共有モジュールを再利用する。
@@ -74,10 +75,7 @@ state ファイルが存在しない・壊れている場合、msg-poll.js と�
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', timeout: GH_TIMEOUT_MS, ...opts });
-};
+let _ghRepoView = (opts = {}) => ghRepoView(opts, spawnSync);
 
 let _ghIssueComments = (repo, issue, opts = {}) => {
   return listComments(repo, issue, { ...opts, per_page: 100 });
@@ -415,12 +413,12 @@ async function main(argsOverride) {
   const ghOpts = { cwd: workspace };
   let repo = parsed.repoArg;
   if (!repo) {
-    const repoResult = _ghRepoView(ghOpts);
-    if (repoResult.status !== 0) {
-      err.push(`assistant-watch: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+    const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn: _ghRepoView });
+    if (!resolved.ok) {
+      err.push(`assistant-watch: リポジトリを解決できません: ${resolved.error}`);
       return { code: 1, lines: out, errLines: err };
     }
-    repo = repoResult.stdout.trim();
+    repo = resolved.repo;
   }
 
   const issue = parsed.issueArg;

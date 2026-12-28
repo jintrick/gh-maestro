@@ -23,7 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
-const { resolveRepo } = require('./shared/repo');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const { validateField } = require('./shared/validate');
 const { isRetryableGhFailure, graphqlListComments } = require('./shared/gh-fallback');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
@@ -149,10 +149,7 @@ gh 呼び出し失敗（ネットワーク断・rate limit 等）はそのサイ
 
 const GH_TIMEOUT_MS = 30000;
 
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', timeout: GH_TIMEOUT_MS, ...opts });
-};
+let _ghRepoView = (opts = {}) => ghRepoView(opts, spawnSync);
 
 let _ghApiComments = (repo, issue, since, opts = {}) => {
   const callOpts = { ...opts, per_page: 100 };
@@ -469,12 +466,12 @@ function main(argsOverride, opts = {}) {
       }
       return false;
     }
-    const repoResult = _ghRepoView(ghOpts);
-    if (repoResult.status !== 0) {
-      writeErr(`msg-poll: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+    const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn: _ghRepoView });
+    if (!resolved.ok) {
+      writeErr(`msg-poll: リポジトリを解決できません: ${resolved.error}`);
       return false;
     }
-    repo = repoResult.stdout.trim();
+    repo = resolved.repo;
     return true;
   };
   if (!resolveRepository() && !deliveryEnabled) {

@@ -3,6 +3,7 @@
 'use strict';
 
 const { spawnSync } = require('child_process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 
 const USAGE = `post-review.js — レビュー結果(JSON)を GitHub PR レビューとして投稿する
 
@@ -31,13 +32,12 @@ if (!pr || !file) {
   process.exit(1);
 }
 
-const repo = spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-  { encoding: 'utf8' }).stdout.trim();
-
-if (!repo) {
-  console.error('Error: could not determine repo from gh repo view');
+const resolved = resolveRepo({ cwd: process.cwd() }, { ghRepoViewFn: (opts) => ghRepoView(opts, spawnSync) });
+if (!resolved.ok) {
+  console.error(`Error: could not determine repo from gh repo view: ${resolved.error}`);
   process.exit(1);
 }
+const repo = resolved.repo;
 
 const result = spawnSync('gh', ['api', `repos/${repo}/pulls/${pr}/reviews`, '--input', file],
   { encoding: 'utf8', stdio: 'inherit' });

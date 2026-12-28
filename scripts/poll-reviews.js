@@ -3,6 +3,7 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const fs = require('fs');
 const path = require('path');
 const { resolveWorkspaceTestConfig } = require('./shared/resolve-config');
@@ -233,7 +234,18 @@ async function runPollReviews(params, deps = {}) {
     return r.stdout;
   });
 
-  const repo = deps.repo || (ghCapture(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']) || '').trim();
+  // リポジトリを特定できないなら、状態ファイルを作らず GitHub も照会せずに終了する（空の名前で続けない）。
+  let repo = deps.repo;
+  if (!repo) {
+    const resolved = resolveRepo({ cwd: process.cwd() }, {
+      ghRepoViewFn: (opts) => ghRepoView(opts, deps.spawnSyncFn || spawnSync),
+    });
+    if (!resolved.ok) {
+      writeStderrFn(`poll-reviews: リポジトリを解決できません: ${resolved.error}\n`);
+      return { exitCode: 1, reason: 'repo_unresolved' };
+    }
+    repo = resolved.repo;
+  }
 
   const {
     stateDir,

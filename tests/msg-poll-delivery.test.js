@@ -274,6 +274,17 @@ test('plugin monitor 以外の起動は、リポジトリを解決できなけ�
   });
 });
 
+test('plugin monitor 以外の起動は、gh の出力が空なら終了コード1で、コメントを取りに行かない', () => {
+  withDir((dir) => {
+    setup(dir, { workers: WORKERS });
+    let commentCalls = 0;
+    msgPoll._setGhRepoView(() => ({ status: 0, stdout: '\n', stderr: '' }));
+    msgPoll._setGhApiComments(() => { commentCalls += 1; return { status: 0, stdout: '[]', stderr: '' }; });
+    assert.equal(msgPoll.main(['orchestrator', '--workspace', dir, '--once']).code, 1);
+    assert.equal(commentCalls, 0);
+  });
+});
+
 test('plugin monitor は排他の準備が例外を投げたら、理由を通知して終了する', () => {
   withDir((dir) => {
     setup(dir, { workers: WORKERS });

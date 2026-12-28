@@ -24,6 +24,7 @@ const { resolveTextInput, StdinTTYError } = require('./shared/text-input');
 const { listComments, createComment, updateComment, parseCommentsResponse } = require('./shared/gh-comments');
 const { PLAN_MARKER, isPlanComment } = require('./shared/plan-comment');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 
 const USAGE = `publish-plan.js — Issue の pin 済み計画コメントを管理する
 
@@ -50,10 +51,7 @@ Output (stdout):
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', ...opts });
-};
+let _ghRepoView = (opts = {}) => ghRepoView(opts, spawnSync);
 
 let _ghListComments = (issue, repo, opts = {}) => {
   // publish-plan.js は (issue, repo) 順の独自インターフェース（後方互換）。
@@ -111,14 +109,11 @@ function publishPlan({ issue, body, workspace }, deps = {}) {
 
   // ── リポジトリ解決 ──────────────────────────────────────────────────────
 
-  const repoResult = ghRepoViewFn(ghOpts);
-  if (repoResult.status !== 0) {
-    return { ok: false, error: `リポジトリを解決できません: ${repoResult.stderr || '(empty)'}` };
+  const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn });
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
   }
-  const repo = repoResult.stdout.trim();
-  if (!repo) {
-    return { ok: false, error: 'リポジトリを解決できません（空のレスポンス）' };
-  }
+  const repo = resolved.repo;
 
   // ── コメント一覧を取得し pin 済み計画コメントを検索 ─────────────────────
 

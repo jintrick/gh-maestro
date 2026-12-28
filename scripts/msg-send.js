@@ -21,6 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const { toWinPath } = require('./shared/win-path');
 const { resolveTextInput, StdinTTYError } = require('./shared/text-input');
 const { markCommentResult, readRegistry } = require('./shared/execution-registry');
@@ -137,10 +138,7 @@ workspace 解決順: --workspace 引数 > GH_MAESTRO_WORKSPACE env > CWD から�
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', ...opts });
-};
+let _ghRepoView = (opts = {}) => ghRepoView(opts, spawnSync);
 
 // テスト実行中（node --test）の実投稿を構造的に防ぐガード。
 // node --test は NODE_TEST_CONTEXT をテストファイルへ自動設定し、そこから spawn された
@@ -608,16 +606,12 @@ function main(argsOverride, envOverride, ioOverride) {
   // ── リポジトリ解決 ──────────────────────────────────────────────────────
 
   const ghOpts = { cwd: workspace };
-  const repoResult = _ghRepoView(ghOpts);
-  if (repoResult.status !== 0) {
-    writeErr(`msg-send: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+  const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn: _ghRepoView });
+  if (!resolved.ok) {
+    writeErr(`msg-send: リポジトリを解決できません: ${resolved.error}`);
     return { code: 1, lines: out, errLines: err };
   }
-  const repo = repoResult.stdout.trim();
-  if (!repo) {
-    writeErr('msg-send: リポジトリを解決できません（空のレスポンス）。');
-    return { code: 1, lines: out, errLines: err };
-  }
+  const repo = resolved.repo;
 
   // クローズ済みPRのブランチへ指示を送ると、配送側で止めてもこのコメント自体は残り、
   // 送信者は「送れた」と誤認する。GitHub投稿の直前に送信側で確定的に止める。

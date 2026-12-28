@@ -11,6 +11,7 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { isRetryableGhFailure, graphqlCommentBody } = require('./shared/gh-fallback');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
@@ -51,10 +52,8 @@ workspace 解決順: --workspace 引数 > GH_MAESTRO_WORKSPACE env > CWD から�
 const defaultSpawnSync = spawnSync;
 let _spawnSync = defaultSpawnSync;
 
-const defaultGhRepoView = (opts = {}) => {
-  return _spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', ...opts });
-};
+// 差し替え済みの _spawnSync を都度渡す（_setSpawnSync 後の呼び出しにも効くようにする）。
+const defaultGhRepoView = (opts = {}) => ghRepoView(opts, _spawnSync);
 
 let _ghRepoView = defaultGhRepoView;
 
@@ -251,16 +250,12 @@ function main(argsOverride) {
   // ── リポジトリ解決 ──────────────────────────────────────────────────
 
   const ghOpts = { cwd: workspace };
-  const repoResult = _ghRepoView(ghOpts);
-  if (repoResult.status !== 0) {
-    writeErr(`msg-read: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}`);
+  const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn: _ghRepoView });
+  if (!resolved.ok) {
+    writeErr(`msg-read: リポジトリを解決できません: ${resolved.error}`);
     return { code: 1, lines: out, errLines: err };
   }
-  const repo = repoResult.stdout.trim();
-  if (!repo) {
-    writeErr('msg-read: リポジトリを解決できません（空のレスポンス）');
-    return { code: 1, lines: out, errLines: err };
-  }
+  const repo = resolved.repo;
 
   // ── 読み出し処理 ─────────────────────────────────────────────────────
 
