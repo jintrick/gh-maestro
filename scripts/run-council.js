@@ -22,6 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo: resolveSharedRepo, ghRepoView } = require('./shared/repo');
 const { buildAgentExecArgs } = require('./shared/agent-launch');
 const { resolveAgentConfig, resolveCouncilConfig, validateNonInteractiveTokens } = require('./shared/resolve-config');
 const { parseFlags, resolveWorkspace } = require('./shared/workspace');
@@ -457,13 +458,10 @@ async function runPhase({ state, statePath, phaseName, eligible, makeManifest, w
  * @returns {string|null}  `owner/name`
  */
 function resolveRepo(workspace) {
-  const r = spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], {
-    cwd: workspace,
-    encoding: 'utf8',
+  const resolved = resolveSharedRepo({ cwd: workspace }, {
+    ghRepoViewFn: (opts) => ghRepoView(opts, spawnSync),
   });
-  if (r.error || r.status !== 0) return null;
-  const repo = String(r.stdout || '').trim();
-  return repo || null;
+  return resolved.ok ? resolved.repo : null;
 }
 
 /**

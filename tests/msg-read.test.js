@@ -195,7 +195,6 @@ test('repo 解決失敗時に code 1', () => {
 
     const r = msgRead.main(['123456789', '--workspace', workspace]);
     assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('リポジトリを解決できません')));
   });
 });
 

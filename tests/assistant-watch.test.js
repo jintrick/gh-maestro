@@ -129,6 +129,17 @@ describe('main: 引数検証', () => {
       assert.ok(r.errLines.some((l) => l.includes('リポジトリ')));
     });
   });
+
+  test('gh repo view の出力が空ならエラーにし、Issueのコメントを取りに行かない', async () => {
+    await withTempDir(async (workspace) => {
+      let commentCalls = 0;
+      watch._setGhRepoView(() => ({ status: 0, stdout: '\n', stderr: '' }));
+      watch._setGhIssueComments(() => { commentCalls += 1; return { status: 0, stdout: '[]', stderr: '' }; });
+      const r = await watch.main(['--issue', '5', '--workspace', workspace]);
+      assert.equal(r.code, 1);
+      assert.equal(commentCalls, 0);
+    });
+  });
 });
 
 // ── main(): 初回実行はベースライン確立のみ（イベント化しない） ────────────

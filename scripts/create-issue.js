@@ -8,6 +8,7 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const fs = require('fs');
 const path = require('path');
 const { toWinPath } = require('./shared/win-path');
@@ -56,8 +57,8 @@ function defaultGhCreate({ title, bodyFile, titleOnly, repo }) {
 }
 
 function defaultResolveRepoForFallback() {
-  const repoView = spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { encoding: 'utf8' });
-  return repoView.status === 0 ? repoView.stdout.trim() : null;
+  const resolved = resolveRepo({ cwd: process.cwd() }, { ghRepoViewFn: (opts) => ghRepoView(opts, spawnSync) });
+  return resolved.ok ? resolved.repo : null;
 }
 
 /**

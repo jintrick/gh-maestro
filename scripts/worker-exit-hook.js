@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const { listComments, parseCommentsResponse } = require('./shared/gh-comments');
 const { listPrsByBranch, parsePrListResponse } = require('./shared/gh-pr');
 const { compactWorkerLog } = require('./shared/strip-thinking-token-lines');
@@ -46,10 +47,7 @@ const { inspectReviewManagerResult } = require('./shared/review-manager-generati
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
-let _ghRepoView = (opts = {}) => {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-    { encoding: 'utf8', timeout: 30000, ...opts });
-};
+let _ghRepoView = (opts = {}) => ghRepoView(opts, spawnSync);
 
 let _ghApiComments = (repo, issue, since, opts = {}) => {
   const callOpts = { ...opts, per_page: 100 };
@@ -219,13 +217,12 @@ function verifyReplyAndRelayIfMissing({ workspace, workerName, captureLogPath, s
   }
   const issue = issueMatch[1];
 
-  const repoResult = _ghRepoView({ cwd: workspace });
-  if (repoResult.status !== 0) {
-    process.stderr.write(`worker-exit-hook: リポジトリを解決できません: ${repoResult.stderr || '(empty)'}\n`);
+  const resolved = resolveRepo({ cwd: workspace }, { ghRepoViewFn: _ghRepoView });
+  if (!resolved.ok) {
+    process.stderr.write(`worker-exit-hook: リポジトリを解決できません: ${resolved.error}\n`);
     return;
   }
-  const repo = repoResult.stdout.trim();
-  if (!repo) return;
+  const repo = resolved.repo;
 
   const commentsResult = _ghApiComments(repo, issue, sinceTimestamp, { cwd: workspace });
   if (commentsResult.status !== 0) {

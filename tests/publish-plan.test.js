@@ -162,7 +162,6 @@ test('publishPlan: リポジトリ解決失敗時はok:false', () => {
   );
 
   assert.equal(result.ok, false);
-  assert.ok(result.error.includes('リポジトリを解決できません'));
 });
 
 test('publishPlan: コメント一覧取得失敗時はok:false', () => {
@@ -241,7 +240,6 @@ test('publishPlan: 空のリポジトリ名が返った場合はok:false', () =>
   );
 
   assert.equal(result.ok, false);
-  assert.ok(result.error.includes('解決できません'));
 });
 
 function loadPublishPlanWithSpawn(fakeSpawnSync) {

@@ -24,6 +24,7 @@
 
 const fs = require('fs');
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo, ghRepoView } = require('./shared/repo');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
 const { resolveGitHead } = require('./shared/git-head');
 const { getCurrentBranch } = require('./shared/git-branch');
@@ -195,14 +196,11 @@ function pushAndDeclare({ issue, workspace, worktree, env = process.env, declara
   }
 
   // リポジトリ特定
-  const repoRes = spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { cwd: ws, encoding: 'utf8' });
-  if (repoRes.error || repoRes.status !== 0) {
-    return { exitCode: 2, stdout: '', stderr: `リポジトリを特定できません: ${errText(repoRes)}` };
+  const resolvedRepo = resolveRepo({ cwd: ws }, { ghRepoViewFn: (opts) => ghRepoView(opts, spawnSync) });
+  if (!resolvedRepo.ok) {
+    return { exitCode: 2, stdout: '', stderr: `リポジトリを特定できません: ${resolvedRepo.error}` };
   }
-  const repo = String(repoRes.stdout || '').trim();
-  if (!repo) {
-    return { exitCode: 2, stdout: '', stderr: 'リポジトリ名が空です' };
-  }
+  const repo = resolvedRepo.repo;
 
   // Issueタイトル（コミットメッセージ・新規PRタイトルに使う。決定論的な取得でモデル推論を挟まない）
   const titleRes = spawnSync('gh', ['issue', 'view', String(issueNum), '--json', 'title', '--jq', '.title'], { cwd: ws, encoding: 'utf8' });

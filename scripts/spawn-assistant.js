@@ -17,6 +17,7 @@
 'use strict';
 
 const { spawnSync } = require('./shared/child-process');
+const { resolveRepo: resolveSharedRepo, ghRepoView } = require('./shared/repo');
 const { existsSync } = require('fs');
 const { join } = require('path');
 const { resolveAgentConfig } = require('./shared/resolve-config');
@@ -63,14 +64,14 @@ function toUnix(p) {
  */
 function resolveRepo(workspace, explicitRepo, ghRepoViewFn) {
   if (explicitRepo) return explicitRepo;
-  const r = ghRepoViewFn(workspace);
-  if (r.status !== 0) return null;
-  const out = (r.stdout || '').toString().trim();
-  return out || null;
+  const resolved = resolveSharedRepo({ cwd: workspace }, {
+    ghRepoViewFn: (opts) => ghRepoViewFn(opts.cwd),
+  });
+  return resolved.ok ? resolved.repo : null;
 }
 
 function defaultGhRepoView(workspace) {
-  return spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { cwd: workspace, encoding: 'utf8' });
+  return ghRepoView({ cwd: workspace }, spawnSync);
 }
 
 /**
