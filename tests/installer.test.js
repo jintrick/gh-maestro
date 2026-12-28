@@ -667,7 +667,6 @@ test('インストーラー成果物検証: 全エージェント宛先・共有
       'shared/git-worktree.js',
       'shared/kill-tree.js',
       'shared/link-node-modules.js',
-      'shared/resolve-agent.js',
       'shared/run-council-jobs.js',
       'shared/unlink-junctions.js',
       'shared/win-path.js',

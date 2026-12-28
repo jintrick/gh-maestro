@@ -2,10 +2,7 @@
   "name": "gh-maestro",
   "version": "1.1.0",
   "description": "GitHub-based AI agent orchestration daemon",
-  "main": "src/daemon.js",
   "scripts": {
-    "start": "node src/daemon.js",
-    "start:pm2": "pm2 start ecosystem.config.js",
     "test": "node scripts/run-tests.js full",
     "test:slow": "node scripts/run-tests.js slow",
     "lint": "node scripts/run-lint.js"
