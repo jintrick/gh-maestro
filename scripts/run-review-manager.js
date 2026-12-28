@@ -63,7 +63,7 @@ const USAGE = `run-review-manager.js — Review Managerをheadless起動してPR
 
 Usage: node run-review-manager.js [--resume] [--prior-findings-file <path>] <PR> <REPO> <WORKSPACE> <ISSUE>
 
-  --resume  同じHEADの途中計画と完了済みジョブを再利用する。
+  --resume  同じHEADの途中計画と完了済みジョブを再利用する。未完了ジョブの試行回数は0から数え直す。
   --prior-findings-file <path>
             これまでのすべての回の指摘とその扱い（fixed/ignored/deferred）のJSON
             （review-threads.js prior-findings が作る。正本 scripts/prior-findings-schema.json）。指定時だけ、両フェーズの
@@ -1495,6 +1495,9 @@ async function superviseReviewManager({
   // ── フェーズA: RM が計画（manifest書き出し） ──────────────────────────────────
   if (prior) {
     prior.state.manifest.reviewGenerationStartTime = startedAt;
+    // 試行回数の上限は1回の起動の中での繰り返しを止めるためのもの。--resume は orchestrator が
+    // 明示した再開なので数え直す。引き継ぐと、利用上限で止まったレビューを再開できない（Issue #870）。
+    prior.state.attempts = 0;
     checkpoint.save(prior.file, prior.state, validateManifest);
     fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
     fs.writeFileSync(manifestPath, JSON.stringify(prior.state.manifest, null, 2));

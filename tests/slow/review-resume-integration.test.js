@@ -8,7 +8,7 @@ const { spawnSync } = require('child_process');
 const { createTempDirScope } = require('../../scripts/shared/temp-directory');
 const checkpoint = require('../../scripts/shared/review-checkpoint');
 const processLiveness = require('../../scripts/shared/process-liveness');
-const { validateManifest, ALL_LEAF_IDS, TRUNK_TO_LEAVES } = require('../../scripts/run-review-jobs');
+const { validateManifest, ALL_LEAF_IDS, TRUNK_TO_LEAVES, MAX_REVIEW_ATTEMPTS } = require('../../scripts/run-review-jobs');
 const { buildReviewManagerLaunchSpec } = require('../../scripts/shared/worker-factory');
 const { createFakeGh } = require('../helpers/fake-gh');
 
@@ -47,6 +47,7 @@ async function cleanupTempScope(scope) {
   }
 }
 async function scenario(mode) {
+  const reusesCheckpoint = mode === 'resume' || mode === 'resume-after-limit';
   // Git worktree handles may remain briefly busy after the manager endpoint closes on Windows.
   const scope = createTempDirScope({ retryDelay: 1000 });
   const base = scope.mkdtemp('rm-resume-integration-');
@@ -91,8 +92,11 @@ async function scenario(mode) {
     const original = plan(mode === 'head-change' ? 'different-head' : head, head);
     fs.writeFileSync(path.join(fixture, 'plan.json'), JSON.stringify(plan(head)));
     const saved = checkpoint.create(ws, 11, original, validateManifest);
-    saved.state.attempts = 1;
+    saved.state.attempts = mode === 'resume-after-limit' ? MAX_REVIEW_ATTEMPTS : 1;
     saved.state.results.first = { jobId: 'first', status: 'success', leaf_ids: original.jobs[0].leaf_ids, attempt: 1, findings: [] };
+    if (mode === 'resume-after-limit') {
+      saved.state.results.second = { jobId: 'second', status: 'failed', leaf_ids: original.jobs[1].leaf_ids, attempt: 1, error: 'usage limit' };
+    }
     checkpoint.save(saved.file, saved.state, validateManifest);
     const oldWorktree = path.join(ws, '.gh-maestro/worktrees/review-pr-11');
     fs.mkdirSync(oldWorktree, { recursive: true }); fs.writeFileSync(path.join(oldWorktree, 'old-marker'), 'old');
@@ -111,9 +115,9 @@ async function scenario(mode) {
     assert.equal(fs.existsSync(path.join(oldWorktree, 'old-marker')), false);
     assert.deepEqual(results.jobs.map(j => j.jobId), ['first', 'second']);
     assert.ok(results.jobs.every(j => j.status === 'success'));
-    assert.equal(events.filter(e => e.kind === 'phase1').length, mode === 'resume' ? 0 : 1);
+    assert.equal(events.filter(e => e.kind === 'phase1').length, reusesCheckpoint ? 0 : 1);
     const jobs = events.filter(e => e.kind === 'job').map(e => e.id);
-    assert.deepEqual(jobs.sort(), mode === 'resume' ? ['second'] : ['first', 'second']);
+    assert.deepEqual(jobs.sort(), reusesCheckpoint ? ['second'] : ['first', 'second']);
     await waitUntil(() => !fs.existsSync(runningPath), 'manager exit');
     await waitUntil(() => checker.observe(managerRef) === 'dead', 'Review Manager process exit');
     // The headless shim owns the workspace cwd and the open log fd until its exit hook
@@ -128,6 +132,6 @@ async function scenario(mode) {
     safeToCleanup = true;
   } finally { if (safeToCleanup) await cleanupTempScope(scope); }
 }
-for (const mode of ['resume', 'fresh', 'head-change']) {
+for (const mode of ['resume', 'resume-after-limit', 'fresh', 'head-change']) {
   test(`start-review-manager ${mode} carries review state through worktree recreation`, { timeout: 120000 }, async () => scenario(mode));
 }

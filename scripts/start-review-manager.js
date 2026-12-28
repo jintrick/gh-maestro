@@ -26,6 +26,7 @@ const USAGE = `start-review-manager.js — PRに対してReview Managerを起動
 Usage: node start-review-manager.js [--resume] [--prior-findings-file <path>] <PR> <REPO> <WORKSPACE> <ISSUE>
 
   --resume  同じHEADの途中計画と完了済みジョブを再利用する。記録なし・HEAD変更時は新規開始。
+            未完了ジョブの試行回数は0から数え直す（上限まで失敗したレビューも再開できる）。
             省略時は既存記録を残し、計画と全ジョブを新しく実行する。
   --prior-findings-file <path>
             再レビュー用。その PR のこれまでのすべての回の指摘とそれぞれの扱い
