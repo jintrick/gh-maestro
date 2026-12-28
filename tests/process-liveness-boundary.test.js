@@ -15,7 +15,9 @@ function violations(source, allowStopBarrier = false) {
     if (allowStopBarrier && node.type === 'Identifier' && node.name === 'hasNotExited' && functionName !== 'hasNotExited' && functionName !== 'waitForPidsToExit') found.push(`${node.loc.start.line}: teardown probe outside barrier`);
     if (node.type === 'Identifier' && [...forbidden].some(name => node.name.toLowerCase().includes(name.toLowerCase()))) found.push(`${node.loc.start.line}: ${node.name}`);
     if (node.type === 'TemplateElement' && /CreationDate|\/proc\/.*stat/i.test(node.value.raw)) found.push(`${node.loc.start.line}: direct start-time lookup`);
-    if (node.type === 'Literal' && typeof node.value === 'string' && /CreationDate|\/proc\/.*stat/i.test(node.value)) found.push(`${node.loc.start.line}: direct start-time lookup`);
+    // 停止対象の列挙だけは、番号の使い回しによる親子の取り違えを除くために起動時刻を読む（生死の判定ではない）。
+    if (node.type === 'Literal' && typeof node.value === 'string' && /CreationDate|\/proc\/.*stat/i.test(node.value)
+        && !(allowStopBarrier && functionName === 'processTreePidsWindows')) found.push(`${node.loc.start.line}: direct start-time lookup`);
     if (node.type === 'MemberExpression' && node.computed && node.property.type === 'Literal' && forbidden.has(node.property.value)) found.push(`${node.loc.start.line}: ${node.property.value}`);
     if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression'
         && node.callee.object.type === 'Identifier' && node.callee.object.name === 'process'
@@ -45,6 +47,9 @@ test('境界検査は直接呼び出し、別名、ブラケット参照を検�
   assert.ok(violations("lifecycle['verifyProcessIdentity'](pid, record)").length);
   assert.ok(violations('const lookup = getProcessStartTime; lookup(pid)').length);
   assert.ok(violations('`powershell CreationDate`').length);
+  assert.ok(violations("function processTreePidsWindows() { return 'CreationDate'; }").length);
+  assert.ok(violations("function unrelated() { return 'CreationDate'; }", true).length);
+  assert.deepEqual(violations("function processTreePidsWindows() { return 'CreationDate'; }", true), []);
   assert.deepEqual(violations("process.kill(pid, 'SIGTERM')"), []);
   assert.deepEqual(violations('function hasNotExited(pid) { process.kill(pid, 0); }', true), []);
   assert.ok(violations('function unrelated(pid) { process.kill(pid, 0); }', true).length);

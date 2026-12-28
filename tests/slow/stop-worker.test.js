@@ -140,7 +140,10 @@ test('killProcessTree: Windowsでtaskkillが自然終了を報告しても全PID
   const calls = [];
   const spawnSyncFn = (command, args) => {
     calls.push({ command, args });
-    if (command === 'powershell') return { status: 0, stdout: '[7101,7102]', stderr: '' };
+    if (command === 'powershell') return { status: 0, stdout: JSON.stringify([
+      { pid: 7101, parentPid: 1, startedAt: '639000000000000500' },
+      { pid: 7102, parentPid: 7101, startedAt: '639000000000000600' },
+    ]), stderr: '' };
     if (command === 'taskkill') return { status: 1, stdout: '', stderr: 'process already exited' };
     throw new Error(`unexpected command: ${command}`);
   };
@@ -160,7 +163,10 @@ test('killProcessTree: Windowsでtaskkillが自然終了を報告しても全PID
 
 test('killProcessTree: Windowsでtaskkill成功後も子PIDが残れば期限超過として例外になる', () => {
   const spawnSyncFn = (command) => {
-    if (command === 'powershell') return { status: 0, stdout: '[7201,7202]', stderr: '' };
+    if (command === 'powershell') return { status: 0, stdout: JSON.stringify([
+      { pid: 7201, parentPid: 1, startedAt: '639000000000000500' },
+      { pid: 7202, parentPid: 7201, startedAt: '639000000000000600' },
+    ]), stderr: '' };
     if (command === 'taskkill') return { status: 0, stdout: '', stderr: 'taskkill warning' };
     throw new Error(`unexpected command: ${command}`);
   };

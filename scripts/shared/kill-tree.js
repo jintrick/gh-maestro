@@ -23,22 +23,19 @@ function validPid(pid) {
   return Number.isInteger(pid) && pid > 0;
 }
 
+/**
+ * 停止するツリーのPIDを列挙する。
+ *
+ * Windows は終了したプロセスの番号を使い回すため、ParentProcessId の一致だけでは、とうに
+ * 終了した別の親から起動したプロセスを子と取り違える（Issue #871）。親より前に起動した
+ * プロセスは子ではありえないので除く。起動時刻を比べられないものは子として残し、停止を
+ * 確認できなければエラーにする。taskkill /T も親より前に起動したプロセスは止めない（実測）。
+ */
 function processTreePidsWindows(rootPid, spawnSyncFn = spawnSync) {
-  const command = [
-    `$root = ${rootPid}`,
-    '$processes = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)',
-    '$pending = [System.Collections.Generic.Queue[int]]::new()',
-    '$seen = [System.Collections.Generic.HashSet[int]]::new()',
-    '$pending.Enqueue($root)',
-    'while ($pending.Count -gt 0) {',
-    '  $current = $pending.Dequeue()',
-    '  if (-not $seen.Add($current)) { continue }',
-    '  foreach ($item in $processes) {',
-    '    if ([int]$item.ParentProcessId -eq $current) { $pending.Enqueue([int]$item.ProcessId) }',
-    '  }',
-    '}',
-    '$seen | ConvertTo-Json -Compress',
-  ].join('; ');
+  // Ticks は Number で正確に表せない大きさなので文字列で受け取る。
+  const command = 'ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | ForEach-Object { '
+    + '[pscustomobject]@{ pid = [long]$_.ProcessId; parentPid = [long]$_.ParentProcessId; '
+    + 'startedAt = if ($_.CreationDate) { [string]$_.CreationDate.ToUniversalTime().Ticks } else { $null } } })';
 
   let result;
   try {
@@ -65,10 +62,32 @@ function processTreePidsWindows(rootPid, spawnSyncFn = spawnSync) {
     throw new Error(`Windowsプロセスツリーの列挙結果を解析できません: ${error.message}`, { cause: error });
   }
 
-  const values = Array.isArray(parsed) ? parsed : [parsed];
-  const pids = [...new Set(values.map((value) => Number(value)).filter(validPid))];
-  if (!pids.includes(rootPid)) pids.unshift(rootPid);
-  return pids;
+  if (!Array.isArray(parsed)) throw new Error('Windowsプロセスツリーの列挙結果が配列ではありません');
+  const startedAt = new Map();
+  const childrenOf = new Map();
+  for (const row of parsed) {
+    const validStart = row?.startedAt === null || /^\d+$/.test(row?.startedAt);
+    if (!row || !Number.isInteger(row.pid) || !Number.isInteger(row.parentPid) || !validStart) {
+      throw new Error(`Windowsプロセスツリーの列挙結果に不正な行があります: ${JSON.stringify(row)}`);
+    }
+    startedAt.set(row.pid, row.startedAt === null ? null : BigInt(row.startedAt));
+    if (!childrenOf.has(row.parentPid)) childrenOf.set(row.parentPid, []);
+    childrenOf.get(row.parentPid).push(row.pid);
+  }
+
+  const startedBefore = (pid, parentPid) => {
+    const own = startedAt.get(pid) ?? null;
+    const parent = startedAt.get(parentPid) ?? null;
+    return own !== null && parent !== null && own < parent;
+  };
+  const tree = new Set([rootPid]);
+  // Set は反復中に追加した要素も巡回する。
+  for (const parentPid of tree) {
+    for (const pid of childrenOf.get(parentPid) || []) {
+      if (validPid(pid) && !startedBefore(pid, parentPid)) tree.add(pid);
+    }
+  }
+  return [...tree];
 }
 
 function processTreePidsUnix(rootPid, spawnSyncFn = spawnSync, sameGroupTreeOnly = false) {
