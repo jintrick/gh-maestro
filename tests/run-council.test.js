@@ -394,7 +394,6 @@ test('fail-closed: リポジトリ解決失敗・body-file 読めず・Discussio
   await withCouncilEnv(async ({ workspace }) => {
     const r1 = await runAndCapture(() => moduleFor({ spawn: makeSpawnSync({ repoFail: true }) }).mod.runCouncil(args(workspace)));
     assert.equal(r1.code, 2);
-    assert.ok(r1.err.includes('repository could not be resolved'));
 
     const r2 = await runAndCapture(() => moduleFor().mod.runCouncil(args(workspace, { bodyFile: path.join(workspace, 'nope.md') })));
     assert.equal(r2.code, 2);

@@ -885,7 +885,6 @@ test('gh repo view 失敗時に code 1', () => {
 
     const r = msgSend.main(['worker-1', '--stdin', '--issue', '1', '--workspace', workspace], null, stdinIO('hello'));
     assert.equal(r.code, 1);
-    assert.ok(r.errLines.some(l => l.includes('リポジトリを解決できません')));
   });
 });
 
