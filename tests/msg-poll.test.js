@@ -729,6 +729,46 @@ test('orchestrator モード: 未処理の lock-denied/handoff-wait 監査イベ
   });
 });
 
+test('orchestrator モード: 壊れた監査イベントは残し、理由を1回だけ通知し、後続の正常なイベントは処理する', () => {
+  withTempDir(workspace => {
+    initOrchestratorState(workspace);
+    msgPoll._setGhRepoView(() => ({ status: 0, stdout: 'test/repo\n' }));
+    msgPoll._setGhApiComments(() => ({ status: 0, stdout: JSON.stringify([]) }));
+
+    const residentAudit = require('../scripts/shared/resident-audit');
+    const dir = residentAudit.auditDir(workspace);
+    fs.mkdirSync(dir, { recursive: true });
+    // 名前順で正常なイベントより前に並ぶ壊れたファイル。
+    const broken = path.join(dir, '0000-broken.json');
+    fs.writeFileSync(broken, '{broken', 'utf8');
+    const badRole = path.join(dir, '0001-bad-role.json');
+    const badRoleContent = JSON.stringify({ type: 'lock-denied', role: [], detail: {} });
+    fs.writeFileSync(badRole, badRoleContent, 'utf8');
+    residentAudit.recordResidentAuditEvent({ workspace, type: 'lock-denied', role: 'worker-supervisor', detail: { ownerPid: 444 } });
+
+    const r = runMain(['orchestrator', '--workspace', workspace, '--wait', '30']);
+    assert.equal(r.code, 0);
+    r.scanOnce();
+    r.scanOnce();
+
+    assert.ok(r.lines.includes('LOCK_DENIED:worker-supervisor:444'), '正常なイベントは出力される');
+    // 通知本文は JSON 文字列なので、パスの区切り文字はエスケープされる。本文を読んで照合する。
+    const bodies = r.lines
+      .filter((l) => l.startsWith('RESIDENT_NOTIFICATION:'))
+      .map((l) => JSON.parse(l.slice('RESIDENT_NOTIFICATION:'.length)).body);
+    let parseError;
+    try { JSON.parse('{broken'); } catch (error) { parseError = error.message; }
+    for (const [file, reason] of [[broken, parseError], [badRole, 'role']]) {
+      const notices = bodies.filter((body) => body.includes(file));
+      assert.equal(notices.length, 1, '壊れたファイルの通知は1回だけ');
+      assert.ok(notices[0].includes(reason), '理由を示す');
+      assert.equal(r.errLines.filter((l) => l.includes(file)).length, 1, 'stderr も1回だけ');
+    }
+    assert.equal(fs.readFileSync(badRole, 'utf8'), badRoleContent);
+    assert.equal(fs.readFileSync(broken, 'utf8'), '{broken');
+  });
+});
+
 test('orchestrator モード: 監査イベントは ownerPid が無ければ role のみ出力する', () => {
   withTempDir(workspace => {
     initOrchestratorState(workspace);
@@ -787,7 +827,7 @@ test('orchestrator モード: 未知の監査イベントは誤ってHANDOFF_WAI
     assert.equal(r.code, 0);
     r.scanOnce();
 
-    assert.ok(r.errLines.some(line => line.includes('未知の監査イベント種別')));
+    assert.ok(r.errLines.some(line => line.includes(file) && line.includes('future')));
     assert.equal(fs.existsSync(file), true);
     assert.ok(!r.lines.some(line => line.includes('HANDOFF_WAIT')));
   });

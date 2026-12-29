@@ -21,7 +21,7 @@
 
 const { resolveWorkerName } = require('./shared/workers-registry');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
-const { CONTRACT_TYPES, writeContract, clearContract } = require('./shared/response-contract');
+const { CONTRACT_TYPES, SUPPORTED_ARTIFACTS, writeContract, clearContract } = require('./shared/response-contract');
 const { readModelPhase, writeModelPhase } = require('./shared/model-phase');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
 const { prepareScriptGuidance } = require('./shared/orchestrator-guidance');
@@ -140,7 +140,7 @@ function main(argsOverride, deps = {}) {
   }
 
   // artifact のバリデーション
-  if (artifact && artifact !== 'pr') {
+  if (artifact && !SUPPORTED_ARTIFACTS.includes(artifact)) {
     writeErr(`set-response-contract: 未知の成果物種別です: "${artifact}"。現在対応しているのは "pr" のみです。`);
     return { code: 1, lines: out, errLines: err };
   }

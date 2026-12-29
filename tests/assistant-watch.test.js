@@ -511,3 +511,86 @@ describe('CLI', () => {
 
 });
 
+
+// ── main(): 状態ファイルが壊れているとき（既読判定を既定値で埋めず、ファイルを変えずに止まる） ──
+
+describe('main: 状態ファイルが壊れているとき', () => {
+  const pr = { merged: false, reviewSeenRunning: false, reviewReported: false };
+  const stateWithout = (field) => {
+    const record = { ...pr };
+    delete record[field];
+    return JSON.stringify({ lastCommentId: 1, prs: { 7: record } });
+  };
+  let parseError;
+  try { JSON.parse('{broken'); } catch (error) { parseError = error.message; }
+  const brokenStates = {
+    'JSON構文エラー': ['{broken', parseError],
+    '配列': ['[1,2]', 'オブジェクト'],
+    'lastCommentId が文字列': [JSON.stringify({ lastCommentId: '7', prs: {} }), 'lastCommentId'],
+    'prs の欠落': [JSON.stringify({ lastCommentId: 7 }), 'prs'],
+    'merged の欠落': [stateWithout('merged'), 'merged'],
+    'reviewSeenRunning の欠落': [stateWithout('reviewSeenRunning'), 'reviewSeenRunning'],
+    'reviewReported の欠落': [stateWithout('reviewReported'), 'reviewReported'],
+    'merged が文字列': [JSON.stringify({ lastCommentId: 1, prs: { 7: { ...pr, merged: 'x' } } }), 'merged'],
+  };
+
+  // GitHub への照会を数えながら起動する。
+  async function runWithBrokenState(workspace) {
+    let ghCalls = 0;
+    const count = () => { ghCalls += 1; return { status: 0, stdout: '[]', stderr: '' }; };
+    stubOk({ ghRepoView: count, ghIssueComments: count, ghFindPr: count, ghPrView: count });
+    const r = await watch.main(['--issue', '5', '--workspace', workspace, '--wait', '1']);
+    return { r, ghCalls };
+  }
+
+  for (const [kind, [content, reason]] of Object.entries(brokenStates)) {
+    test(`起動時に${kind}なら、終了コード1・パスと理由を示し、ファイルを変えない`, async () => {
+      await withTempDir(async (workspace) => {
+        const statePath = watch.statePath(workspace, '5');
+        fs.mkdirSync(path.dirname(statePath), { recursive: true });
+        fs.writeFileSync(statePath, content, 'utf8');
+
+        const { r, ghCalls } = await runWithBrokenState(workspace);
+        assert.equal(r.code, 1);
+        assert.ok(r.errLines.some((l) => l.includes(statePath) && l.includes(reason)), r.errLines.join('\n'));
+        assert.equal(fs.readFileSync(statePath, 'utf8'), content);
+        assert.deepEqual(r.lines, []);
+        assert.equal(ghCalls, 0);
+      });
+    });
+  }
+
+  test('起動時に状態ファイルが読めない（同名のディレクトリ）なら、終了コード1で止まる', async () => {
+    await withTempDir(async (workspace) => {
+      const statePath = watch.statePath(workspace, '5');
+      fs.mkdirSync(statePath, { recursive: true });
+      const { r, ghCalls } = await runWithBrokenState(workspace);
+      assert.equal(r.code, 1);
+      assert.ok(r.errLines.some((l) => l.includes(statePath) && l.includes('EISDIR')), r.errLines.join('\n'));
+      assert.equal(ghCalls, 0);
+    });
+  });
+
+  test('待機中に状態ファイルが壊れたら、検出済みのイベントを出し、保存せず終了コード1で止まる', async () => {
+    await withTempDir(async (workspace) => {
+      watch.writeState(workspace, '5', { lastCommentId: 0, prs: {} });
+      const statePath = watch.statePath(workspace, '5');
+      stubOk({
+        ghIssueComments: () => {
+          // スキャンの最中に別の書き手が状態ファイルを壊した状況を再現する。
+          fs.writeFileSync(statePath, '{broken', 'utf8');
+          return {
+            status: 0,
+            stdout: JSON.stringify([commentEntry({ id: 1, from: 'issue-5-fix' })]),
+          };
+        },
+      });
+
+      const r = await watch.main(['--issue', '5', '--workspace', workspace, '--wait', '1']);
+      assert.equal(r.code, 1);
+      assert.ok(r.errLines.some((l) => l.includes(statePath)));
+      assert.ok(r.lines.some((l) => l.startsWith('EVENT ') && l.includes('issue-5-fix')));
+      assert.equal(fs.readFileSync(statePath, 'utf8'), '{broken');
+    });
+  });
+});

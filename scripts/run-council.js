@@ -36,6 +36,9 @@ const {
 } = require('./shared/council-worktree');
 const { runPhaseJobs } = require('./shared/run-council-jobs');
 const { atomicWriteJson } = require('./shared/atomic-write');
+const { readRecordIfExists } = require('./shared/json-file');
+const { _validateAgainstSchema } = require('./shared/json-schema');
+const councilSchemas = require('./council-schemas.json');
 const { finalizeCouncil, buildStoppedState } = require('./shared/finalize-council');
 const { acquireLeaseLock, releaseLeaseLock } = require('./shared/worker-lease');
 const {
@@ -76,7 +79,7 @@ function printUsage(stream) {
   stream.write('Exit codes:\n');
   stream.write('  0  完了（少なくとも1名成功で全フェーズ完走＋要約投稿済み・worktree片付け済み）\n');
   stream.write('  1  usage エラー\n');
-  stream.write('  2  事前確認・config 不正（fail-closed。GitHub への書き込みなし）\n');
+  stream.write('  2  事前確認・config 不正・調査結果ファイルの破損（fail-closed。GitHub への書き込みなし）\n');
   stream.write('  3  フェーズ停止（そのフェーズで1名も成功せず全滅。state に永続化済み）\n');
 }
 
@@ -205,22 +208,23 @@ function releaseCouncilSessionLock(workspace, session) {
 
 /**
  * 調査結果ファイル（council-<session>.investigation.json）を読み込む。
- * 存在しなければ null。JSON が壊れている場合は警告して null（調査は任意入力であり、
- * 壊れた optional ファイルで council 全体を止めない。context_appendix が state に
- * 永続化済みなら、その後のフェーズはそちらで整合が保たれる）。
+ * 存在しなければ null。壊れている・読めない・書き出し側のスキーマに合わないときは、
+ * 調査結果が抜けたまま議論を進めると費用が無駄になるため、パスと理由を付けて throw する。
  * @param {string} workspace
  * @param {string} session
  * @returns {object|null}  { findings, sources }
+ * @throws {Error} 読み取り失敗・JSON構文エラー・スキーマ違反
  */
 function loadInvestigation(workspace, session) {
   const invPath = councilInvestigationPath(workspace, session);
-  if (!fs.existsSync(invPath)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(invPath, 'utf8'));
-  } catch {
-    process.stderr.write(`Warning: investigation file is corrupt, treating as absent: ${invPath}\n`);
-    return null;
+  const record = readRecordIfExists(invPath, '調査結果');
+  if (!record.found) return null;
+  const parsed = record.value;
+  const errors = _validateAgainstSchema(parsed, councilSchemas.investigation, 'investigation');
+  if (errors.length > 0) {
+    throw new Error(`調査結果の形式が不正です: ${invPath}: ${errors.join('; ')}`);
   }
+  return parsed;
 }
 
 /**
@@ -638,6 +642,16 @@ async function runCouncilLocked({ opts, workspace, homedir, session, statePath }
     return 2;
   }
 
+  // ── 調査結果の読み込み（壊れていれば、state を変える前・GitHub へ書き込む前に止める） ──
+  // 投稿済みの再開でも検証する（破損を見過ごしたまま、エージェントの起動と投稿を続けないため）。
+  let loadedInvestigation;
+  try {
+    loadedInvestigation = loadInvestigation(workspace, session);
+  } catch (e) {
+    process.stderr.write(`Error: ${e.message}。調査結果ファイルは変更していません（fail-closed）。\n`);
+    return 2;
+  }
+
   // ── 全滅停止（status=stopped）からの --resume: 停止フェーズを全参加者で再試行 ──
   // 停止時は停止フェーズの全参加者が absentees に記録されるため、通常の resume
   // （成功・欠席済みを除外）では pending が空になり再試行が機能しない。
@@ -784,7 +798,7 @@ async function runCouncilLocked({ opts, workspace, homedir, session, statePath }
   // ── 調査結果ファイルの自動検知 → Discussion 初回コメント投稿 → context_appendix 展開 ──
   // 計画: 調査結果は Discussion が SSOT。orchestrator の要約・再編纂はしない。
   // resume 時は state に永続化済みの appendix を再利用し、未投稿分だけを投稿する。
-  const investigation = state.investigationPosted ? null : loadInvestigation(workspace, session);
+  const investigation = state.investigationPosted ? null : loadedInvestigation;
   const contextAppendix = state.contextAppendix || buildContextAppendix({ investigation, contextFileText });
   if (investigation && !state.investigationPosted) {
     const url = addDiscussionComment(discussionId, investigationCommentBody(investigation));
