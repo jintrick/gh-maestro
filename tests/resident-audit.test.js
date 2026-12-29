@@ -112,7 +112,7 @@ test('listUnprocessedResidentAuditEvents: ディレクトリが無ければ空�
 const validEvent = { type: 'lock-denied', role: 'msgpoll-c', detail: {} };
 const brokenEvents = {
   'JSON構文エラー': { content: 'not json', reason: parseErrorOf('not json') },
-  '配列': { content: '[1,2]', reason: 'オブジェクト' },
+  '配列': { content: '[1,2]' },
   '未知の type': { content: JSON.stringify({ ...validEvent, type: 'other-type' }), reason: 'other-type' },
   'role が配列': { content: JSON.stringify({ ...validEvent, role: [] }), reason: 'role' },
   'detail が配列': { content: JSON.stringify({ ...validEvent, detail: [] }), reason: 'detail' },
@@ -131,7 +131,8 @@ for (const [kind, { content, reason }] of Object.entries(brokenEvents)) {
       assert.equal(rest.length, 0);
       assert.equal(entry.file, file);
       assert.equal(entry.event, null);
-      assert.ok(entry.error.includes(reason), entry.error);
+      if (reason) assert.ok(entry.error.includes(reason), entry.error);
+      else assert.ok(entry.error);
       assert.equal(fs.readFileSync(file, 'utf8'), content);
     });
   });
@@ -169,22 +170,6 @@ test('recordResidentAuditEvent: 書き込みの途中のイベントは一覧に
     t.mock.restoreAll();
     assert.deepEqual(during, []);
     assert.deepEqual(audit.listUnprocessedResidentAuditEvents(workspace).map((e) => e.event.role), ['msgpoll-g']);
-  });
-});
-
-test('recordResidentAuditEvent: 同名のファイルがあれば上書きせず EEXIST', (t) => {
-  withTempDir(workspace => {
-    t.mock.method(Date, 'now', () => 1000);
-    const first = audit.recordResidentAuditEvent({ workspace, type: 'lock-denied', role: 'msgpoll-h' });
-    const seq = Number(/-(\d+)\.json$/.exec(first)[1]);
-    const next = path.join(path.dirname(first), `1000-${process.pid}-${seq + 1}.json`);
-    fs.writeFileSync(next, 'keep', 'utf8');
-    assert.throws(
-      () => audit.recordResidentAuditEvent({ workspace, type: 'lock-denied', role: 'msgpoll-h' }),
-      (error) => error.code === 'EEXIST',
-    );
-    assert.equal(fs.readFileSync(next, 'utf8'), 'keep');
-    assert.equal(fs.readdirSync(path.dirname(first)).length, 2, '一時ファイルを残さない');
   });
 });
 

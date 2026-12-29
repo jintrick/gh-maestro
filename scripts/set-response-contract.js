@@ -21,7 +21,7 @@
 
 const { resolveWorkerName } = require('./shared/workers-registry');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
-const { CONTRACT_TYPES, SUPPORTED_ARTIFACTS, writeContract, clearContract } = require('./shared/response-contract');
+const { CONTRACT_TYPES, SUPPORTED_ARTIFACTS, writeContract, readContract, clearContract } = require('./shared/response-contract');
 const { readModelPhase, writeModelPhase } = require('./shared/model-phase');
 const { recordCycleEvent } = require('./shared/cycle-metrics');
 const { prepareScriptGuidance } = require('./shared/orchestrator-guidance');
@@ -56,6 +56,10 @@ Description:
   msg-send.js で承認指示を送る前にこのスクリプトで応答契約を設定する。
   coder / senior-coder の artifact-or-message 契約では、応答契約とは別の計画中／実装中の記録を実装中にする。
   記録が壊れている・読めない、または書き込めない場合は非ゼロ終了し、記録も契約も変えない。
+  既存の contract.json が壊れている・読めない場合は、どちらの --type でも、パスと理由を示して
+  非ゼロ終了し、contract.json も計画中／実装中の記録も変えない。
+  配送カーソルの内容が入った contract.json は契約なしとして扱う（artifact-or-message では
+  契約で置き換え、message-required ではファイルを残す）。
   契約は worker-delivery.js が resume 時に読み取り、設定された完了シグナル
   （メッセージ送信 または PR作成）に基づいて代理送信の要否を判定する。`;
 
@@ -155,9 +159,19 @@ function main(argsOverride, deps = {}) {
     return { code: 1, lines: out, errLines: err };
   }
 
+  // 変更の前に既存の契約を読む。壊れた契約を黙って上書き・削除しないため。
+  let existing;
+  try {
+    existing = readContract(workspace, workerName);
+  } catch (error) {
+    writeErr(`set-response-contract: 既存の応答契約を確認できません: ${error.message}`);
+    return { code: 1, lines: out, errLines: err };
+  }
+
   // message-required は契約の削除と同じ
   if (type === CONTRACT_TYPES.MESSAGE_REQUIRED) {
-    clearContract(workspace, workerName);
+    // 契約が無いと読めたファイル（移行で紛れた配送カーソル）は消さない
+    if (existing) clearContract(workspace, workerName);
     writeOut(`CONTRACT_CLEARED:${workerName}`);
     if (guidance) writeOut(guidance);
     return { code: 0, lines: out, errLines: err };

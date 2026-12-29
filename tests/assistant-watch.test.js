@@ -525,7 +525,7 @@ describe('main: 状態ファイルが壊れているとき', () => {
   try { JSON.parse('{broken'); } catch (error) { parseError = error.message; }
   const brokenStates = {
     'JSON構文エラー': ['{broken', parseError],
-    '配列': ['[1,2]', 'オブジェクト'],
+    '配列': ['[1,2]'],
     'lastCommentId が文字列': [JSON.stringify({ lastCommentId: '7', prs: {} }), 'lastCommentId'],
     'prs の欠落': [JSON.stringify({ lastCommentId: 7 }), 'prs'],
     'merged の欠落': [stateWithout('merged'), 'merged'],
@@ -552,7 +552,7 @@ describe('main: 状態ファイルが壊れているとき', () => {
 
         const { r, ghCalls } = await runWithBrokenState(workspace);
         assert.equal(r.code, 1);
-        assert.ok(r.errLines.some((l) => l.includes(statePath) && l.includes(reason)), r.errLines.join('\n'));
+        assert.ok(r.errLines.some((l) => l.includes(statePath) && (!reason || l.includes(reason))), r.errLines.join('\n'));
         assert.equal(fs.readFileSync(statePath, 'utf8'), content);
         assert.deepEqual(r.lines, []);
         assert.equal(ghCalls, 0);

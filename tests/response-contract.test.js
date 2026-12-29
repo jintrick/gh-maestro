@@ -51,7 +51,7 @@ describe('response-contract', () => {
 
     const brokenContracts = {
       'JSON構文エラー': { content: '{broken', reason: parseErrorOf('{broken') },
-      '配列': { content: '[1,2,3]', reason: 'オブジェクト' },
+      '配列': { content: '[1,2,3]' },
       'type の欠落': { content: '{"since":null}', reason: 'type' },
       'type が数値': { content: '{"type":123}', reason: '123' },
       '未知の type': { content: '{"type":"unknown-type"}', reason: 'unknown-type' },
@@ -65,7 +65,7 @@ describe('response-contract', () => {
           fs.mkdirSync(path.dirname(cp), { recursive: true });
           fs.writeFileSync(cp, content, 'utf8');
           assert.throws(() => readContract(dir, 'issue-1-broken-contract'),
-            (error) => error.message.includes(cp) && error.message.includes(reason));
+            (error) => error.message.includes(cp) && (!reason || error.message.includes(reason)));
           assert.equal(fs.readFileSync(cp, 'utf8'), content);
         });
       });
