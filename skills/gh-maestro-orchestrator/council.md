@@ -56,7 +56,7 @@ Usage: node "{{SCRIPTS_PATH}}/run-council.js" [--session <id>] [--group <group>]
 |---|---|
 | 0 | 完了（少なくとも1名成功で全フェーズ完走・要約投稿済み・worktree片付け済み） |
 | 1 | usage エラー |
-| 2 | 事前確認・config 不正（fail-closed。GitHub への書き込みなし） |
+| 2 | 事前確認・config 不正・調査結果ファイルの破損（fail-closed。GitHub への書き込みなし。調査結果ファイルは変えない） |
 | 3 | フェーズ停止（そのフェーズで1名も成功せず全滅。state に永続化済み） |
 
 **停止時エスカレーション:** exit 3 は「そのフェーズで1名も成功しなかった」ことを意味し、失敗理由が state に永続化される。これは自動再実行されない。orchestrator は Discussion URL と失敗理由を人間に伝え、`--resume` で再開するか人間と判断する。完走・停止のどちらでも worktree は片付け済みである（片付け失敗時のみ `COUNCIL_WT_REMOVED_FAILED` が出て exit 3 になり、手動片付けを促す）。

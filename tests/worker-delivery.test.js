@@ -3945,6 +3945,28 @@ describe('配送を見送る条件', () => {
     });
   });
 
+  test('応答契約が壊れたワーカーは起動せず、契約を残して一度通知する。他のワーカーへは配送する', () => {
+    supervisor._setGhApiComments(mockGhApiComments(toBoth));
+    const notices = [];
+    supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers });
+      const { contractPath } = require('../scripts/shared/response-contract');
+      const cp = contractPath(dir, 'issue-5-broken');
+      fs.mkdirSync(path.dirname(cp), { recursive: true });
+      fs.writeFileSync(cp, '{broken', 'utf8');
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.deepEqual(r.lines.filter((l) => l.startsWith('DELIVERED:')), ['DELIVERED:issue-5-fix:101']);
+      assert.equal(lastSpawnCalls.length, 1, '壊れた契約のワーカーは起動していない');
+      assert.equal(notices.filter((body) => body.includes(cp)).length, 1, 'パスを含む通知は1回');
+      assert.equal(fs.readFileSync(cp, 'utf8'), '{broken', '壊れた契約は消さない');
+    });
+  });
+
   // 起動記録を壊して、起動したかどうかを判定できない状態を作る。
   const undetermined = {
     '中継が失敗した': { relayFails: true },

@@ -511,3 +511,51 @@ describe('CLI', () => {
 
 });
 
+
+// ── main(): 状態ファイルが壊れているとき（既読判定を既定値で埋めず、ファイルを変えずに止まる） ──
+
+describe('main: 状態ファイルが壊れているとき', () => {
+  const brokenStates = {
+    'JSON構文エラー': '{broken',
+    'オブジェクトでない': JSON.stringify([1, 2]),
+    'lastCommentId が数値でない': JSON.stringify({ lastCommentId: '7', prs: {} }),
+  };
+  for (const [kind, content] of Object.entries(brokenStates)) {
+    test(`起動時に${kind}なら、終了コード1・パスを示し、ファイルを変えない`, async () => {
+      await withTempDir(async (workspace) => {
+        stubOk();
+        const statePath = watch.statePath(workspace, '5');
+        fs.mkdirSync(path.dirname(statePath), { recursive: true });
+        fs.writeFileSync(statePath, content, 'utf8');
+
+        const r = await watch.main(['--issue', '5', '--workspace', workspace, '--wait', '1']);
+        assert.equal(r.code, 1);
+        assert.ok(r.errLines.some((l) => l.includes(statePath)), '対象のパスを示す');
+        assert.equal(fs.readFileSync(statePath, 'utf8'), content, '状態ファイルは変えない');
+        assert.deepEqual(r.lines, []);
+      });
+    });
+  }
+
+  test('待機中に状態ファイルが壊れたら、保存せず終了コード1で止まる（ファイルは壊れた内容のまま）', async () => {
+    await withTempDir(async (workspace) => {
+      watch.writeState(workspace, '5', { lastCommentId: 0, prs: {} });
+      const statePath = watch.statePath(workspace, '5');
+      stubOk({
+        ghIssueComments: () => {
+          // スキャンの最中に別の書き手が状態ファイルを壊した状況を再現する。
+          fs.writeFileSync(statePath, '{broken', 'utf8');
+          return {
+            status: 0,
+            stdout: JSON.stringify([commentEntry({ id: 1, from: 'issue-5-fix' })]),
+          };
+        },
+      });
+
+      const r = await watch.main(['--issue', '5', '--workspace', workspace, '--wait', '1']);
+      assert.equal(r.code, 1);
+      assert.ok(r.errLines.some((l) => l.includes(statePath)));
+      assert.equal(fs.readFileSync(statePath, 'utf8'), '{broken', '壊れた内容を上書きしない');
+    });
+  });
+});

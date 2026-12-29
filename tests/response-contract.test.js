@@ -44,30 +44,40 @@ describe('response-contract', () => {
       });
     });
 
-    test('type が文字列でない場合は null を返す（堅牢性）', () => {
+    test('type が文字列でない契約は、パスを含む例外にする（契約なしとして扱わない）', () => {
       withTempDir((dir) => {
         const cp = contractPath(dir, 'issue-1-bad-contract');
         fs.mkdirSync(path.dirname(cp), { recursive: true });
         fs.writeFileSync(cp, JSON.stringify({ type: 123 }), 'utf8');
-        assert.equal(readContract(dir, 'issue-1-bad-contract'), null);
+        assert.throws(() => readContract(dir, 'issue-1-bad-contract'), (error) => error.message.includes(cp));
+        assert.equal(fs.readFileSync(cp, 'utf8'), JSON.stringify({ type: 123 }), '壊れた契約は消さない');
       });
     });
 
-    test('壊れたJSONファイルは null を返す（堅牢性）', () => {
+    test('壊れたJSONファイルは、パスを含む例外にする', () => {
       withTempDir((dir) => {
         const cp = contractPath(dir, 'issue-1-corrupt-contract');
         fs.mkdirSync(path.dirname(cp), { recursive: true });
         fs.writeFileSync(cp, 'not valid json {{{', 'utf8');
-        assert.equal(readContract(dir, 'issue-1-corrupt-contract'), null);
+        assert.throws(() => readContract(dir, 'issue-1-corrupt-contract'), (error) => error.message.includes(cp));
+        assert.equal(fs.readFileSync(cp, 'utf8'), 'not valid json {{{');
       });
     });
 
-    test('配列が入っている場合は null を返す（堅牢性）', () => {
+    test('配列が入っている契約は、パスを含む例外にする', () => {
       withTempDir((dir) => {
         const cp = contractPath(dir, 'issue-1-array-contract');
         fs.mkdirSync(path.dirname(cp), { recursive: true });
         fs.writeFileSync(cp, JSON.stringify([1, 2, 3]), 'utf8');
-        assert.equal(readContract(dir, 'issue-1-array-contract'), null);
+        assert.throws(() => readContract(dir, 'issue-1-array-contract'), (error) => error.message.includes(cp));
+      });
+    });
+
+    test('契約ファイルが読めない（ディレクトリになっている）ときは、null ではなく例外にする', () => {
+      withTempDir((dir) => {
+        const cp = contractPath(dir, 'issue-1-dir-contract');
+        fs.mkdirSync(cp, { recursive: true });
+        assert.throws(() => readContract(dir, 'issue-1-dir-contract'), (error) => error.message.includes(cp));
       });
     });
 

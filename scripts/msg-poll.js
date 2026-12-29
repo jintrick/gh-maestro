@@ -535,6 +535,16 @@ function main(argsOverride, opts = {}) {
   };
   // workers.json の破損は、内容が変わるか直るまで1回だけ知らせる。
   let reportedWorkersError = null;
+  // 読めない監査イベントは、ファイルごとに理由が変わるまで1回だけ知らせる（巡回のたびに繰り返さない）。
+  const reportedAuditFailures = new Map(); // file -> reason
+  const reportBrokenAuditEvent = (file, reason) => {
+    writeErr(`msg-poll: 監査イベントを読めません: ${file}: ${reason}`);
+    if (reportedAuditFailures.get(file) === reason) return;
+    if (residentLease !== null) {
+      writeOut(formatResidentNotification('msg-poll', `⚠️ 監査イベントのファイルが壊れています: ${file}: ${reason}。ファイルは残し、残りのイベントの処理を続けます。`));
+    }
+    reportedAuditFailures.set(file, reason);
+  };
 
   /**
    * 1回のスキャン。
@@ -583,25 +593,39 @@ function main(argsOverride, opts = {}) {
       // 崩壊し、orchestrator の inbox 監視が静かに停止する。捕捉して stderr に出し、
       // このサイクルをスキップして継続する（次サイクルで再試行される）。
       try {
-        const events = listUnprocessedResidentAuditEvents(workspace);
-        for (const { file, event } of events) {
-          let line;
-          if (event.type === 'lock-denied' || event.type === 'handoff-wait') {
-            const eventType = event.type === 'lock-denied' ? 'LOCK_DENIED' : 'HANDOFF_WAIT';
-            const ownerPid = event.detail && event.detail.ownerPid != null ? `:${event.detail.ownerPid}` : '';
-            const reason = eventType === 'LOCK_DENIED' && event.detail && event.detail.reason
-              ? `:${event.detail.reason}`
-              : '';
-            line = `${eventType}:${event.role}${ownerPid}${reason}`;
-          } else if (event.type === 'notification'
-            && event.detail && typeof event.detail.body === 'string'
-            && typeof event.role === 'string' && event.role) {
-            line = formatResidentNotification(event.role, event.detail.body);
-          } else {
-            throw new Error(`未知の監査イベント種別です: ${event.type}`);
+        const entries = listUnprocessedResidentAuditEvents(workspace);
+        const brokenFiles = new Set();
+        for (const { file, event, error } of entries) {
+          let problem = error;
+          let line = null;
+          if (!problem) {
+            if (event.type === 'lock-denied' || event.type === 'handoff-wait') {
+              const eventType = event.type === 'lock-denied' ? 'LOCK_DENIED' : 'HANDOFF_WAIT';
+              const ownerPid = event.detail && event.detail.ownerPid != null ? `:${event.detail.ownerPid}` : '';
+              const reason = eventType === 'LOCK_DENIED' && event.detail && event.detail.reason
+                ? `:${event.detail.reason}`
+                : '';
+              line = `${eventType}:${event.role}${ownerPid}${reason}`;
+            } else if (event.type === 'notification'
+              && event.detail && typeof event.detail.body === 'string'
+              && typeof event.role === 'string' && event.role) {
+              line = formatResidentNotification(event.role, event.detail.body);
+            } else {
+              problem = `未知の監査イベント種別です: ${event.type}`;
+            }
+          }
+          if (problem) {
+            // 読めないイベントは削除せず残す。残りのイベントは続けて処理する。
+            brokenFiles.add(file);
+            reportBrokenAuditEvent(file, problem);
+            continue;
           }
           writeOut(line);
           removeResidentAuditEvent(workspace, file);
+        }
+        // 直ったファイル・消えたファイルは次に壊れたとき改めて通知できるよう外す。
+        for (const file of [...reportedAuditFailures.keys()]) {
+          if (!brokenFiles.has(file)) reportedAuditFailures.delete(file);
         }
       } catch (e) {
         writeErr(`msg-poll: 監査イベントの処理に失敗しました（次サイクルで再試行）: ${e.message}`);

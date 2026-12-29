@@ -1002,18 +1002,36 @@ test('調査結果・context が無い場合は appendix 無しで完走', async
   });
 });
 
-test('壊れた調査結果ファイルは欠落扱いで続行（exit 0・警告のみ）', async () => {
+test('壊れた調査結果ファイルは、GitHub へ書き込まず・ジョブを起動せず exit 2 で止まる', async () => {
   await withCouncilEnv(async ({ workspace }) => {
     const invPath = path.join(workspace, '.gh-maestro', `council-${AUTO_SESSION}.investigation.json`);
     fs.mkdirSync(path.dirname(invPath), { recursive: true });
     fs.writeFileSync(invPath, '{ not json', 'utf8');
     const spawn = makeSpawnSync();
     const jobs = makePhaseJobs(scenario({ opinion: [{ pid: 'agent-a' }], vote: [{ pid: 'agent-a' }] }));
-    const { mod } = loadModule({ spawn: spawn, resolveConfig: makeResolveConfig({ agents: ['agent-a'] }), phaseJobs: jobs });
+    const { mod, gqlCalls } = loadModule({ spawn: spawn, resolveConfig: makeResolveConfig({ agents: ['agent-a'] }), phaseJobs: jobs });
     const r = await runAndCapture(() => mod.runCouncil(args(workspace)));
-    assert.equal(r.code, 0);
-    assert.ok(r.err.includes('corrupt'), '警告を stderr に出す');
-    assert.ok(r.out.includes('COUNCIL_INVEST_POSTED false'));
+    assert.equal(r.code, 2);
+    assert.ok(r.err.includes(invPath), '対象のパスを示す');
+    assert.equal(gqlCalls.length, 0, 'GitHub へ書き込まない（Discussion も作らない）');
+    assert.equal(jobs.calls.length, 0, 'エージェントを起動しない');
+    assert.equal(fs.readFileSync(invPath, 'utf8'), '{ not json', '調査結果ファイルは変えない');
+  });
+});
+
+test('スキーマに合わない調査結果ファイルも、exit 2 で止まる', async () => {
+  await withCouncilEnv(async ({ workspace }) => {
+    const invPath = path.join(workspace, '.gh-maestro', `council-${AUTO_SESSION}.investigation.json`);
+    fs.mkdirSync(path.dirname(invPath), { recursive: true });
+    fs.writeFileSync(invPath, JSON.stringify({ findings: 'X' }), 'utf8');
+    const spawn = makeSpawnSync();
+    const jobs = makePhaseJobs(scenario({ opinion: [{ pid: 'agent-a' }], vote: [{ pid: 'agent-a' }] }));
+    const { mod, gqlCalls } = loadModule({ spawn: spawn, resolveConfig: makeResolveConfig({ agents: ['agent-a'] }), phaseJobs: jobs });
+    const r = await runAndCapture(() => mod.runCouncil(args(workspace)));
+    assert.equal(r.code, 2);
+    assert.ok(r.err.includes('調査結果の形式が不正'));
+    assert.equal(gqlCalls.length, 0);
+    assert.equal(jobs.calls.length, 0);
   });
 });
 

@@ -104,16 +104,48 @@ test('listUnprocessedResidentAuditEvents: ディレクトリが無ければ空�
   });
 });
 
-test('listUnprocessedResidentAuditEvents: 破損JSONは読み飛ばし、削除もしない', () => {
+test('listUnprocessedResidentAuditEvents: 破損JSONは理由付きで返し、削除もしない', () => {
   withTempDir(workspace => {
     const dir = audit.auditDir(workspace);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'corrupt.json'), 'not json', 'utf8');
+    const corrupt = path.join(dir, 'corrupt.json');
+    fs.writeFileSync(corrupt, 'not json', 'utf8');
     audit.recordResidentAuditEvent({ workspace, type: 'lock-denied', role: 'msgpoll-c', detail: {} });
-    const events = audit.listUnprocessedResidentAuditEvents(workspace);
-    assert.equal(events.length, 1);
-    assert.equal(events[0].event.role, 'msgpoll-c');
-    assert.equal(fs.existsSync(path.join(dir, 'corrupt.json')), true);
+    const entries = audit.listUnprocessedResidentAuditEvents(workspace);
+    assert.equal(entries.length, 2);
+    const broken = entries.find((e) => e.file === corrupt);
+    assert.ok(broken, '破損ファイルも一覧に含まれる');
+    assert.equal(broken.event, null);
+    assert.match(broken.error, /JSON構文エラー/);
+    const good = entries.find((e) => e.file !== corrupt);
+    assert.equal(good.event.role, 'msgpoll-c');
+    assert.equal(good.error, null);
+    assert.equal(fs.existsSync(corrupt), true, '破損ファイルは削除しない');
+  });
+});
+
+test('listUnprocessedResidentAuditEvents: JSONオブジェクトでない内容は理由付きで返す', () => {
+  withTempDir(workspace => {
+    const dir = audit.auditDir(workspace);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'array.json'), '[1,2]', 'utf8');
+    const entries = audit.listUnprocessedResidentAuditEvents(workspace);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].event, null);
+    assert.match(entries[0].error, /オブジェクトではありません/);
+  });
+});
+
+test('recordResidentAuditEvent: 記録後は完成した内容の1件だけが見え、途中の一時ファイルは残らない', () => {
+  withTempDir(workspace => {
+    const file = audit.recordResidentAuditEvent({ workspace, type: 'lock-denied', role: 'msgpoll-e', detail: { ownerPid: 7 } });
+    const dir = audit.auditDir(workspace);
+    assert.deepEqual(fs.readdirSync(dir), [path.basename(file)]);
+    const entries = audit.listUnprocessedResidentAuditEvents(workspace);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].error, null);
+    assert.equal(entries[0].event.role, 'msgpoll-e');
+    assert.equal(entries[0].event.detail.ownerPid, 7);
   });
 });
 

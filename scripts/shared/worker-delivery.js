@@ -490,7 +490,14 @@ function tryResumeAndDeliver({ workerName, agentId, skill, issue, message, works
   //   - 生存確認まで成功（本関数末尾）
   //   - 5回のリトライを尽くした配送断念（runOnce の pending 再試行パス）
   // リトライ中（一時的な失敗でバックオフ中）は契約をそのまま残す。
-  const contract = _readContract(workspace, workerName);
+  // 契約が壊れているときは、契約なしとして起動すると応答の義務が黙って消えるため起動しない。
+  // 契約ファイルは消さず、この配送だけを止める（他のワーカーへの配送は続く）。
+  let contract;
+  try {
+    contract = _readContract(workspace, workerName);
+  } catch (error) {
+    return { success: false, method: 'contract-unreadable', stopsDelivery: true, error: error.message };
+  }
   let contractArg = '';
   if (contract && contract.type === 'artifact-or-message') {
     contractArg = JSON.stringify({ ...contract, sinceTimestamp });
@@ -1222,7 +1229,18 @@ function createDeliveryEngine({
         && (entry.skill === 'gh-maestro-coder' || entry.skill === 'gh-maestro-senior-coder')) {
       markPlanningAfterPlanRevisionDelivered({ workspace, workerName, issue });
     }
-    if (pending.contract && JSON.stringify(_readContract(workspace, workerName)) === JSON.stringify(pending.contract)) {
+    // 契約が読めないときは消さない（壊れた記録を消して証拠を失わないため）。後始末は完了させ、
+    // 以後の配送はこのワーカーだけ止まる（契約の読み取りが同じ理由で止める）。
+    let currentContract;
+    let contractReadError = null;
+    try {
+      currentContract = _readContract(workspace, workerName);
+    } catch (error) {
+      contractReadError = error;
+    }
+    if (contractReadError) {
+      reportFailure(`contract:${workerName}`, issue, `ワーカー "${workerName}" の応答契約を読めないため、契約は残します: ${contractReadError.message}`);
+    } else if (pending.contract && JSON.stringify(currentContract) === JSON.stringify(pending.contract)) {
       _clearContract(workspace, workerName);
     }
 
@@ -1463,7 +1481,10 @@ function createDeliveryEngine({
         recordWorkerLiveness(workerName, entry, issue, deliveryResult.workerState);
         if (deliveryResult.method === 'cursor-unwritable') continue;
         // inFlightDelivery を残す。次の巡回の settleInFlight が確定させる。
-        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
+        if (deliveryResult.stopsDelivery) {
+          persistCursor(workerName, issue, cursor);
+          throw deliveryStopError(deliveryResult.error);
+        }
         writeOut(`RETRYING:${workerName}:${commentId}:${pending.retries + 1}`);
 
         if (deliveryResult.success) {
@@ -1499,10 +1520,13 @@ function createDeliveryEngine({
             }
             // 5回のリトライを尽くした配送断念は確定的な終着点 → 契約を消費する。
             // これにより、別の新着メッセージで次回resumeされるときに不要な契約が残留しない。
+            // 壊れた契約は消さない（証拠を残す）。読めた契約だけ消費する。
             try {
+              _readContract(workspace, workerName);
               _clearContract(workspace, workerName);
-            } catch {
-              // クリア失敗は無視（次回のresumeでreadContractが最新契約を読むため）
+            } catch (error) {
+              // 読めない・消せない場合は残す。次回の配送で契約の読み取りが止めて通知する
+              writeErr(`worker-delivery: ${workerName} の応答契約を消費できませんでした（残します）: ${error.message}`);
             }
           }
         }
@@ -1784,7 +1808,10 @@ function createDeliveryEngine({
           deferred = true;
           continue;
         }
-        if (deliveryResult.stopsDelivery) throw deliveryStopError(deliveryResult.error);
+        if (deliveryResult.stopsDelivery) {
+          persistCursor(workerName, issue, cursor);
+          throw deliveryStopError(deliveryResult.error);
+        }
 
         cursor.seenIds.push(candidate.cid);
 

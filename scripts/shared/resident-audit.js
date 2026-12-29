@@ -21,6 +21,8 @@
 const path = require('path');
 const fs = require('fs');
 const { workspaceRuntimeDir, assertValidWorkspace, assertDisjointRoots } = require('./storage-layout');
+const { atomicCreateJson } = require('./atomic-write');
+const { JsonFileError, readJsonFile } = require('./json-file');
 
 /** 記録するイベント種別（取得側が未知種別を誤って受理しないよう固定値で宣言する）。 */
 const EVENT_TYPES = Object.freeze(['lock-denied', 'handoff-wait', 'notification']);
@@ -73,18 +75,20 @@ function recordResidentAuditEvent({ workspace, type, role, detail }) {
     createdAt: new Date().toISOString(),
     detail: detail || {},
   };
-  // 'wx'（新規作成のみ）で記録し、ファイル名衝突があれば fail closed で例外にする。
-  fs.writeFileSync(file, JSON.stringify(event, null, 2), { encoding: 'utf8', flag: 'wx' });
+  // 書きかけの内容を読まれないよう、staging → hard link で公開する（新規作成のみ。
+  // 既存ファイルは上書きせず EEXIST で fail closed にする）。
+  atomicCreateJson(file, event);
   return file;
 }
 
 /**
  * 未処理の監査イベントを一覧で返す（処理済み化は呼び出し側が removeResidentAuditEvent で行う）。
  *
- * 破損・読めないファイルは読み飛ばす（読めないイベントを勝手に削除・処理済み扱いにしない）。
+ * 破損・読めないファイルは削除せず、`error` に理由を付けて返す（`event` は null）。
+ * 呼び出し側が理由を通知し、ファイルは残す。列挙後に消えたファイルは含めない。
  *
  * @param {string} workspace
- * @returns {Array<{ file: string, event: object }>} ファイル名順（生成順）
+ * @returns {Array<{ file: string, event: object|null, error: string|null }>} ファイル名順（生成順）
  */
 function listUnprocessedResidentAuditEvents(workspace) {
   const dir = auditDir(workspace);
@@ -95,22 +99,31 @@ function listUnprocessedResidentAuditEvents(workspace) {
     if (e.code === 'ENOENT') return [];
     throw e;
   }
-  const events = [];
+  const entries = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(dir, name);
+    let event;
     try {
-      const raw = fs.readFileSync(file, 'utf8');
-      const event = JSON.parse(raw);
-      if (event === null || typeof event !== 'object' || Array.isArray(event)) continue;
-      events.push({ file, event });
-    } catch {
-      // 破損ファイルは残す（後続の人間調査に使える）。読み飛ばすだけ。
+      event = readJsonFile(file);
+    } catch (error) {
+      // 列挙の後で消えたファイルは未処理ではない。
+      if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') continue;
+      // 壊れたファイルは消さず、理由を付けて返す（呼び出し側が通知する）。
+      const reason = error instanceof JsonFileError && error.kind === 'parse'
+        ? `JSON構文エラー: ${error.message}`
+        : `読み取り失敗: ${error.message}`;
+      entries.push({ file, event: null, error: reason });
       continue;
     }
+    if (event === null || typeof event !== 'object' || Array.isArray(event)) {
+      entries.push({ file, event: null, error: 'JSONオブジェクトではありません' });
+      continue;
+    }
+    entries.push({ file, event, error: null });
   }
-  events.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
-  return events;
+  entries.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return entries;
 }
 
 /**

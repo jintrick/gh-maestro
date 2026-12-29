@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ARTIFACTS, legacyWorkerOwner, recordPath } = require('./record-paths');
+const { JsonFileError, readJsonFile } = require('./json-file');
 
 // ── 定数 ──────────────────────────────────────────────────────────────────
 
@@ -76,25 +77,31 @@ function writeContract(workspace, workerName, contract) {
 
 /**
  * 契約ファイルを読み込む。
- * ファイルが存在しない・壊れている場合は null を返す。
+ * ファイルが無いときだけ null を返す（契約なし）。壊れている・読めないときは、
+ * 契約なしとして扱うと応答の義務が黙って消えるため、パスと理由を付けて throw する。
  * 有効期限チェックは行わない。
  *
  * @param {string} workspace
  * @param {string} workerName
  * @returns {object|null}
+ * @throws {Error} 読み取り失敗・JSON構文エラー・オブジェクトでない・type が文字列でない
  */
 function readContract(workspace, workerName) {
   const cp = contractPath(workspace, workerName);
+  let parsed;
   try {
-    if (!fs.existsSync(cp)) return null;
-    const raw = fs.readFileSync(cp, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    if (!parsed.type || typeof parsed.type !== 'string') return null;
-    return parsed;
-  } catch {
-    return null;
+    parsed = readJsonFile(cp);
+  } catch (error) {
+    if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') return null;
+    throw new Error(`応答契約を読めません: ${cp}: ${error.message}`, { cause: error });
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`応答契約の形式が不正です（オブジェクトではありません）: ${cp}`);
+  }
+  if (typeof parsed.type !== 'string' || parsed.type.length === 0) {
+    throw new Error(`応答契約の形式が不正です（type が空でない文字列ではありません）: ${cp}`);
+  }
+  return parsed;
 }
 
 /**

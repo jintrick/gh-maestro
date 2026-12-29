@@ -18,7 +18,7 @@
 // 理由と経緯: docs/adr/0070-coder-model-phase-single-record.md
 
 const { atomicWriteJson } = require('./atomic-write');
-const { JsonFileError, readJsonFile } = require('./json-file');
+const { readRecordIfExists } = require('./json-file');
 const { _validateAgainstSchema } = require('./json-schema');
 const { ARTIFACTS, legacyWorkerOwner, recordPath } = require('./record-paths');
 
@@ -83,25 +83,6 @@ function validateRecord(value, schema, schemaLabel, filePath, workerName, owner)
   }
   if (value.issue !== Number(owner.ownerId) || value.workerName !== workerName) {
     throw new Error(`${schemaLabel} の記録の所有者が一致しません: ${filePath}`);
-  }
-}
-
-/**
- * JSON の記録を読む。不在はファイルが無い（ENOENT）ときだけで、{ found: false } を返す。
- * ファイルがあれば中身が JSON の null でも { found: true, value } を返し、検証は呼び出し側で行う
- * （null を不在と取り違えて旧形式の読み替えへ進まないため）。
- * 構文エラー・ENOENT 以外の読み取り失敗は、パスを含めて例外にする（不在へ縮退させない）。
- *
- * @returns {{ found: false } | { found: true, value: unknown }}
- */
-function readRecordIfExists(filePath, label) {
-  try {
-    return { found: true, value: readJsonFile(filePath) };
-  } catch (error) {
-    if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') {
-      return { found: false };
-    }
-    throw new Error(`${label} の記録を読み取れません: ${filePath}: ${error.message}`, { cause: error });
   }
 }
 

@@ -24,6 +24,7 @@
 const fs = require('fs');
 const path = require('path');
 const { atomicWriteJson } = require('./shared/atomic-write');
+const { JsonFileError, readJsonFile } = require('./shared/json-file');
 const { createWriteFailureMonitor } = require('./shared/write-failure-warning');
 const { spawnSync } = require('./shared/child-process');
 const { resolveWorkspace, parseFlags } = require('./shared/workspace');
@@ -68,10 +69,11 @@ Output (stdout):
 存在確認のみを行う。コメント投稿・ワーカー起動・Review Manager起動等は一切行わない。
 
 カーソル（最後に確認したコメントID・既知PRごとの状態）は
-<workspace>/.gh-maestro/assistant-watch/<issue>.json に永続化する。
-state ファイルが存在しない・壊れている場合、msg-poll.js とは異なり「過去イベントの
-再通知」はしない（このスクリプトは通知フィードであり、取りこぼしが致命的なinboxでは
-ないため）。現在の状態を基準として静かにベースラインを確立し、以後の変化だけを報告する。`;
+<workspace>/.gh-maestro/records/issue/<issue>/assistant-watch.json に永続化する。
+state ファイルが存在しない場合は、現在の状態を基準として静かにベースラインを確立し、
+以後の変化だけを報告する（過去イベントの再通知はしない）。
+state ファイルが壊れている・読めない場合は、パスと理由を stderr に出して終了コード1で止まる。
+その場合ファイルは変更しない（削除・初期化・上書きをしない）。直すのは人間の判断で行う。`;
 
 // ── gh 呼び出し（テストで注入可能） ────────────────────────────────────────
 
@@ -137,34 +139,60 @@ function statePath(workspace, issue) {
 }
 
 /**
- * @returns {{ lastCommentId: number, prs: Record<string, { merged: boolean, reviewSeenRunning: boolean, reviewReported: boolean }> } | null}
- *   壊れている・存在しない場合は null（呼び出し側がベースラインを確立する）。
+ * 状態ファイルの形が、この実装が書く形と合うかを確かめる。合わなければ理由を返す。
+ * @returns {string|null} 合わなければ理由、合えば null
  */
-function readState(workspace, issue) {
-  try {
-    const sp = statePath(workspace, issue);
-    if (!fs.existsSync(sp)) return null;
-    const parsed = JSON.parse(fs.readFileSync(sp, 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    const prs = {};
-    if (parsed.prs && typeof parsed.prs === 'object') {
-      for (const [k, v] of Object.entries(parsed.prs)) {
-        if (v && typeof v === 'object') {
-          prs[k] = {
-            merged: !!v.merged,
-            reviewSeenRunning: !!v.reviewSeenRunning,
-            reviewReported: !!v.reviewReported,
-          };
-        }
+function invalidStateReason(parsed) {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'JSONオブジェクトではありません';
+  }
+  if (typeof parsed.lastCommentId !== 'number' || !Number.isFinite(parsed.lastCommentId)) {
+    return 'lastCommentId が有限の数値ではありません';
+  }
+  if (parsed.prs === null || typeof parsed.prs !== 'object' || Array.isArray(parsed.prs)) {
+    return 'prs がオブジェクトではありません';
+  }
+  for (const [key, value] of Object.entries(parsed.prs)) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return `prs.${key} がオブジェクトではありません`;
+    }
+    for (const field of ['merged', 'reviewSeenRunning', 'reviewReported']) {
+      if (field in value && typeof value[field] !== 'boolean') {
+        return `prs.${key}.${field} が真偽値ではありません`;
       }
     }
-    return {
-      lastCommentId: typeof parsed.lastCommentId === 'number' ? parsed.lastCommentId : 0,
-      prs,
-    };
-  } catch {
-    return null;
   }
+  return null;
+}
+
+/**
+ * 状態ファイルを読む。
+ * ファイルが無いときだけ null を返す（呼び出し側がベースラインを確立する）。壊れている・
+ * 読めないときは、欠けた値を既定値で埋めて続けると既読の判定が狂うため、パスと理由を付けて throw する。
+ *
+ * @returns {{ lastCommentId: number, prs: Record<string, { merged: boolean, reviewSeenRunning: boolean, reviewReported: boolean }> } | null}
+ * @throws {Error} 読み取り失敗・JSON構文エラー・形が合わない
+ */
+function readState(workspace, issue) {
+  const sp = statePath(workspace, issue);
+  let parsed;
+  try {
+    parsed = readJsonFile(sp);
+  } catch (error) {
+    if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') return null;
+    throw new Error(`状態ファイルを読めません: ${sp}: ${error.message}`, { cause: error });
+  }
+  const reason = invalidStateReason(parsed);
+  if (reason) throw new Error(`状態ファイルが壊れています: ${sp}: ${reason}`);
+  const prs = {};
+  for (const [k, v] of Object.entries(parsed.prs)) {
+    prs[k] = {
+      merged: v.merged === true,
+      reviewSeenRunning: v.reviewSeenRunning === true,
+      reviewReported: v.reviewReported === true,
+    };
+  }
+  return { lastCommentId: parsed.lastCommentId, prs };
 }
 
 function writeState(workspace, issue, state) {
@@ -423,7 +451,14 @@ async function main(argsOverride) {
 
   const issue = parsed.issueArg;
   const ghDir = path.join(workspace, '.gh-maestro');
-  const existingState = readState(workspace, issue);
+  let existingState;
+  try {
+    existingState = readState(workspace, issue);
+  } catch (e) {
+    // 壊れた状態を既定値で埋めると既読の判定が狂う。ファイルは変えずに止める。
+    err.push(`assistant-watch: ${e.message}。状態ファイルは変更していません。`);
+    return { code: 1, lines: out, errLines: err };
+  }
   const isFirstEverRun = existingState === null;
   const state = existingState || { lastCommentId: 0, prs: {} };
 
@@ -455,6 +490,15 @@ async function main(argsOverride) {
   while (true) {
     const { events, errors } = scanOnce({ workspace, ghDir, repo, issue, state, isBaseline, ghOpts });
     for (const e of errors) err.push(`assistant-watch: ${e}`);
+
+    // 待機中に状態ファイルが壊れたときは、上書きせずに止める。検出済みのイベントは出す。
+    try {
+      readState(workspace, issue);
+    } catch (e) {
+      err.push(`assistant-watch: ${e.message}。状態ファイルは変更していません。`);
+      for (const ev of events) out.push(`EVENT ${JSON.stringify(ev)}`);
+      return { code: 1, lines: out, errLines: err };
+    }
 
     // 状態の永続化は他プロセスが state ファイルを掴んでいる等で EPERM 失敗しうる
     // （Issue #250）。例外はここで捕捉してプロセスを止めず、次サイクルで再試行する。
