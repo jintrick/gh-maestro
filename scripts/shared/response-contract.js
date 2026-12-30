@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ARTIFACTS, legacyWorkerOwner, recordPath } = require('./record-paths');
+const { readRecordIfExists } = require('./json-file');
 
 // ── 定数 ──────────────────────────────────────────────────────────────────
 
@@ -26,6 +27,9 @@ const CONTRACT_TYPES = Object.freeze({
   MESSAGE_REQUIRED: 'message-required',
   ARTIFACT_OR_MESSAGE: 'artifact-or-message',
 });
+
+/** artifact-or-message の artifact に指定できる値（worker-exit-hook.js が充足を判定できるもの）。 */
+const SUPPORTED_ARTIFACTS = Object.freeze(['pr']);
 
 // ── パス計算 ──────────────────────────────────────────────────────────────
 
@@ -74,27 +78,58 @@ function writeContract(workspace, workerName, contract) {
   fs.renameSync(tmp, cp);
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 過去の migrate-records.js の不具合で、配送カーソルの内容が contract.json へ移されたファイルか。
+ * 契約ではないので契約なしとして扱う（壊れているとみなすと、そのワーカーへの配送が止まる）。
+ */
+function isMisplacedCursor(value) {
+  return value.type === undefined
+    && Array.isArray(value.seenIds)
+    && Array.isArray(value.deliveredIds)
+    && isPlainObject(value.pendingDeliveries);
+}
+
+/**
+ * 契約の内容がどの契約型の形にも合わなければ理由を返す。
+ * @returns {string|null}
+ */
+function invalidContractReason(value) {
+  if (!Object.values(CONTRACT_TYPES).includes(value.type)) {
+    return `type が未知の値か欠けています: ${JSON.stringify(value.type)}`;
+  }
+  if (value.type === CONTRACT_TYPES.ARTIFACT_OR_MESSAGE && !SUPPORTED_ARTIFACTS.includes(value.artifact)) {
+    return `artifact が未知の値か欠けています: ${JSON.stringify(value.artifact)}`;
+  }
+  return null;
+}
+
 /**
  * 契約ファイルを読み込む。
- * ファイルが存在しない・壊れている場合は null を返す。
- * 有効期限チェックは行わない。
+ * null を返すのは、ファイルが無いときと、中身が移行の不具合で紛れた配送カーソルのときだけ
+ * （どちらも契約なし。ファイルは変えない）。壊れている・読めないときは、契約なしとして扱うと
+ * 応答の義務が黙って消えるため、パスと理由を付けて throw する。有効期限チェックは行わない。
  *
  * @param {string} workspace
  * @param {string} workerName
  * @returns {object|null}
+ * @throws {Error} 読み取り失敗・JSON構文エラー・契約の形に合わない
  */
 function readContract(workspace, workerName) {
   const cp = contractPath(workspace, workerName);
-  try {
-    if (!fs.existsSync(cp)) return null;
-    const raw = fs.readFileSync(cp, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    if (!parsed.type || typeof parsed.type !== 'string') return null;
-    return parsed;
-  } catch {
-    return null;
+  const record = readRecordIfExists(cp, '応答契約');
+  if (!record.found) return null;
+  const { value } = record;
+  if (!isPlainObject(value)) {
+    throw new Error(`応答契約の形式が不正です: ${cp}: JSONオブジェクトではありません`);
   }
+  if (isMisplacedCursor(value)) return null;
+  const reason = invalidContractReason(value);
+  if (reason) throw new Error(`応答契約の形式が不正です: ${cp}: ${reason}`);
+  return value;
 }
 
 /**
@@ -115,6 +150,7 @@ function clearContract(workspace, workerName) {
 
 module.exports = {
   CONTRACT_TYPES,
+  SUPPORTED_ARTIFACTS,
   contractDir,
   contractPath,
   writeContract,

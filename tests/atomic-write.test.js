@@ -15,7 +15,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { cleanSpawnEnv } = require('./_spawn-env');
 
-const { atomicWriteJson, atomicWriteTextPair } = require('../scripts/shared/atomic-write');
+const { atomicWriteJson, atomicCreateJson, atomicWriteTextPair } = require('../scripts/shared/atomic-write');
 const ATOMIC_WRITE_PATH = path.join(__dirname, '..', 'scripts', 'shared', 'atomic-write.js');
 
 /** 一時ディレクトリを作り、テスト後に掃除する。コールバックの返すPromiseをawaitする。 */
@@ -167,3 +167,22 @@ test('atomicWriteTextPair: 既存ファイルの退避失敗時も元ファイ�
 // 従来の直接 writeFileSync では部分書き込みが別プロセスの読み取りに観測されうる
 // （項目12の readWorkersRaw リトライが防ぐ側面）。ここでは書き込み側の破損が起きない
 // ことを検証する。
+
+test('atomicCreateJson: 無い場所に作り、一時ファイルを残さない', async () => {
+  await withTempDir((dir) => {
+    const target = path.join(dir, 'new.json');
+    assert.equal(atomicCreateJson(target, { a: 1 }), target);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { a: 1 });
+    assert.deepEqual(fs.readdirSync(dir), ['new.json']);
+  });
+});
+
+test('atomicCreateJson: 既にあるファイルは上書きせず EEXIST で失敗し、一時ファイルを残さない', async () => {
+  await withTempDir((dir) => {
+    const target = path.join(dir, 'exists.json');
+    fs.writeFileSync(target, '{"keep":true}', 'utf8');
+    assert.throws(() => atomicCreateJson(target, { replaced: true }), (error) => error.code === 'EEXIST');
+    assert.equal(fs.readFileSync(target, 'utf8'), '{"keep":true}');
+    assert.deepEqual(fs.readdirSync(dir), ['exists.json']);
+  });
+});

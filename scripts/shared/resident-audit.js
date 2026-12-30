@@ -21,6 +21,8 @@
 const path = require('path');
 const fs = require('fs');
 const { workspaceRuntimeDir, assertValidWorkspace, assertDisjointRoots } = require('./storage-layout');
+const { atomicCreateJson } = require('./atomic-write');
+const { readRecordIfExists } = require('./json-file');
 
 /** 記録するイベント種別（取得側が未知種別を誤って受理しないよう固定値で宣言する）。 */
 const EVENT_TYPES = Object.freeze(['lock-denied', 'handoff-wait', 'notification']);
@@ -73,18 +75,52 @@ function recordResidentAuditEvent({ workspace, type, role, detail }) {
     createdAt: new Date().toISOString(),
     detail: detail || {},
   };
-  // 'wx'（新規作成のみ）で記録し、ファイル名衝突があれば fail closed で例外にする。
-  fs.writeFileSync(file, JSON.stringify(event, null, 2), { encoding: 'utf8', flag: 'wx' });
+  // 書きかけの内容を読まれないよう、staging → hard link で公開する（新規作成のみ。
+  // 既存ファイルは上書きせず EEXIST で fail closed にする）。
+  atomicCreateJson(file, event);
   return file;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * 監査イベントが、読み手の使う項目の形に合わなければ理由を返す。
+ * ownerPid と reason は欠けていてよい。出力に使わない項目は確かめない。
+ * @returns {string|null}
+ */
+function invalidEventReason(event) {
+  if (!isPlainObject(event)) return 'JSONオブジェクトではありません';
+  if (!EVENT_TYPES.includes(event.type)) return `type が未知の値か欠けています: ${JSON.stringify(event.type)}`;
+  if (!isNonEmptyString(event.role)) return 'role が空でない文字列ではありません';
+  const { detail } = event;
+  if (!isPlainObject(detail)) return 'detail がオブジェクトではありません';
+  if (event.type === 'notification' && !isNonEmptyString(detail.body)) {
+    return 'detail.body が空でない文字列ではありません';
+  }
+  if (detail.ownerPid !== undefined && detail.ownerPid !== null
+      && !(Number.isInteger(detail.ownerPid) && detail.ownerPid > 0)) {
+    return 'detail.ownerPid が正の整数ではありません';
+  }
+  if (event.type === 'lock-denied' && detail.reason !== undefined && typeof detail.reason !== 'string') {
+    return 'detail.reason が文字列ではありません';
+  }
+  return null;
 }
 
 /**
  * 未処理の監査イベントを一覧で返す（処理済み化は呼び出し側が removeResidentAuditEvent で行う）。
  *
- * 破損・読めないファイルは読み飛ばす（読めないイベントを勝手に削除・処理済み扱いにしない）。
+ * 壊れた・読めないファイルは削除せず、`error` に理由を付けて返す（`event` は null）。
+ * 呼び出し側が理由を通知し、ファイルは残す。列挙後に消えたファイルは含めない。
  *
  * @param {string} workspace
- * @returns {Array<{ file: string, event: object }>} ファイル名順（生成順）
+ * @returns {Array<{ file: string, event: object|null, error: string|null }>} ファイル名順（生成順）
  */
 function listUnprocessedResidentAuditEvents(workspace) {
   const dir = auditDir(workspace);
@@ -95,22 +131,26 @@ function listUnprocessedResidentAuditEvents(workspace) {
     if (e.code === 'ENOENT') return [];
     throw e;
   }
-  const events = [];
+  const entries = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(dir, name);
+    let record;
     try {
-      const raw = fs.readFileSync(file, 'utf8');
-      const event = JSON.parse(raw);
-      if (event === null || typeof event !== 'object' || Array.isArray(event)) continue;
-      events.push({ file, event });
-    } catch {
-      // 破損ファイルは残す（後続の人間調査に使える）。読み飛ばすだけ。
+      record = readRecordIfExists(file, '監査イベント');
+    } catch (error) {
+      entries.push({ file, event: null, error: error.message });
       continue;
     }
+    // 列挙の後で消えたファイルは未処理ではない。
+    if (!record.found) continue;
+    const reason = invalidEventReason(record.value);
+    entries.push(reason
+      ? { file, event: null, error: reason }
+      : { file, event: record.value, error: null });
   }
-  events.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
-  return events;
+  entries.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return entries;
 }
 
 /**

@@ -72,4 +72,25 @@ function readJsonFile(filePath) {
   }
 }
 
-module.exports = { JsonFileError, stripUtf8Bom, parseJsonText, readJsonFile };
+/**
+ * JSON の記録を読む。不在はファイルが無い（ENOENT）ときだけで、{ found: false } を返す。
+ * ファイルがあれば中身が JSON の null でも { found: true, value } を返し、検証は呼び出し側で行う
+ * （null を不在と取り違えないため）。構文エラー・ENOENT 以外の読み取り失敗は、
+ * パスを含めて例外にする（不在へ縮退させない）。
+ *
+ * @param {string} filePath
+ * @param {string} label 例外文に出す記録の名前
+ * @returns {{ found: false } | { found: true, value: unknown }}
+ */
+function readRecordIfExists(filePath, label) {
+  try {
+    return { found: true, value: readJsonFile(filePath) };
+  } catch (error) {
+    if (error instanceof JsonFileError && error.kind === 'read' && error.code === 'ENOENT') {
+      return { found: false };
+    }
+    throw new Error(`${label} の記録を読み取れません: ${filePath}: ${error.message}`, { cause: error });
+  }
+}
+
+module.exports = { JsonFileError, stripUtf8Bom, parseJsonText, readJsonFile, readRecordIfExists };

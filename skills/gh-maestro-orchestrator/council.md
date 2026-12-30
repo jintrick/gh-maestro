@@ -41,14 +41,14 @@ Usage: node "{{SCRIPTS_PATH}}/run-council.js" [--session <id>] [--group <group>]
 - `--session`: **新規時は省略可。** `run-council.js` が `--title` から ASCII スラッグを自動生成する（例: `"RAG構成の採用可否"` → `rag-architecture-discussion`）。既存 state と衝突する場合は `-2`/`-3`... を機械的に付与する。**`--resume` でのみ必須**（再開対象のセッションを一意に特定するため）
 - `--group`: 参加グループ（`council.groups` のキー）。省略時 `default`
 - `--context-file`: 追加の補足コンテクスト（任意。調査結果とともに `context_appendix` に併記され、Discussion にも投稿される）
-- `--resume`: 途中停止後の再開。`--session` 必須。state から進行状況を復元し、完了済みフェーズ・欠席扱い済み参加者は再実行しない（冪等）。完走済みなら即 exit 0
+- `--resume`: 途中停止後の再開。`--session` 必須。state から進行状況を復元し、完了済みフェーズ・欠席扱い済み参加者は再実行しない（冪等）。完走済みなら調査結果を読まずに即 exit 0
 
 **Discussion が正本の識別子であり、GitHub Issue への依存は一切ない**（`--issue` は存在しない）。ローカル成果物は `<workspace>/.gh-maestro/` 配下に作られる（すべてセッションIDで名前空間化される）:
 - state: `council-<session>.json`
 - 議論用worktree: `council-wt-<session>/`（参加モデルのジョブの cwd。完走・停止の両方で片付けられる）
 - 調査結果（任意）: `council-<session>.investigation.json`
 
-**実行フロー:** 事前確認（Discussions有効・カテゴリ・参加モデルのトークン検証。失敗は fail-closed）→ 議論用worktree 確保 → Discussion 作成 → **調査結果ファイル `council-<session>.investigation.json` が存在すれば、その `{findings, sources}` を Discussion 作成直後の初回コメントとして投稿し、同じ内容を意見フェーズの `context_appendix` へ全文埋め込む**（Discussion が調査結果の SSOT。**orchestrator は結果を要約・再編纂してはいけない**）→ 意見フェーズ（参加モデルをヘッドレス起動。失敗は参加者ごとに最大2回再試行、再試行後も失敗は欠席扱い）→ 投票フェーズ（意見フェーズで成功した参加者のみが対象。全意見を読んで投票）→ 投票集計・**テンプレート生成の要約投稿**（欠席者を必ず明記。LLM意味要約なし）→ worktree 片付け
+**実行フロー:** 調査結果ファイルの検証（ファイルがある場合。壊れている・読めない・`{findings, sources}` の形に合わないときは、何も変えずに終了コード 2。調査結果を投稿済みの議論の再開でも同じ）→ 事前確認（Discussions有効・カテゴリ・参加モデルのトークン検証。失敗は fail-closed）→ 議論用worktree 確保 → Discussion 作成 → **調査結果ファイル `council-<session>.investigation.json` が存在し未投稿なら、その `{findings, sources}` を Discussion 作成直後の初回コメントとして投稿し、同じ内容を意見フェーズの `context_appendix` へ全文埋め込む**（Discussion が調査結果の SSOT。**orchestrator は結果を要約・再編纂してはいけない**）→ 意見フェーズ（参加モデルをヘッドレス起動。失敗は参加者ごとに最大2回再試行、再試行後も失敗は欠席扱い）→ 投票フェーズ（意見フェーズで成功した参加者のみが対象。全意見を読んで投票）→ 投票集計・**テンプレート生成の要約投稿**（欠席者を必ず明記。LLM意味要約なし）→ worktree 片付け
 
 **終了コード:**
 
@@ -56,7 +56,7 @@ Usage: node "{{SCRIPTS_PATH}}/run-council.js" [--session <id>] [--group <group>]
 |---|---|
 | 0 | 完了（少なくとも1名成功で全フェーズ完走・要約投稿済み・worktree片付け済み） |
 | 1 | usage エラー |
-| 2 | 事前確認・config 不正（fail-closed。GitHub への書き込みなし） |
+| 2 | 事前確認・config 不正・調査結果ファイルの破損（fail-closed。GitHub への書き込みなし。調査結果ファイルは変えない） |
 | 3 | フェーズ停止（そのフェーズで1名も成功せず全滅。state に永続化済み） |
 
 **停止時エスカレーション:** exit 3 は「そのフェーズで1名も成功しなかった」ことを意味し、失敗理由が state に永続化される。これは自動再実行されない。orchestrator は Discussion URL と失敗理由を人間に伝え、`--resume` で再開するか人間と判断する。完走・停止のどちらでも worktree は片付け済みである（片付け失敗時のみ `COUNCIL_WT_REMOVED_FAILED` が出て exit 3 になり、手動片付けを促す）。

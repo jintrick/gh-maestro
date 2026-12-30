@@ -3945,6 +3945,130 @@ describe('配送を見送る条件', () => {
     });
   });
 
+  const contractPathOf = (dir, name) => require('../scripts/shared/response-contract').contractPath(dir, name);
+  function writeRawContract(dir, name, content) {
+    const cp = contractPathOf(dir, name);
+    fs.mkdirSync(path.dirname(cp), { recursive: true });
+    fs.writeFileSync(cp, content, 'utf8');
+    return cp;
+  }
+  const parseErrorOfBroken = () => {
+    try { JSON.parse('{broken'); } catch (error) { return error.message; }
+    return null;
+  };
+  function captureNotices() {
+    const notices = [];
+    supervisor._setNotifyOrchestrator((params) => { notices.push(params.body); return { status: 0 }; });
+    return notices;
+  }
+  function pendingCursor(retries) {
+    return {
+      since: '2024-06-01T12:00:00Z', seenIds: [200], deliveredIds: [],
+      pendingDeliveries: {
+        200: {
+          retries, lastAttempt: new Date(Date.now() - 200000).toISOString(),
+          lastError: 'e', lastMethod: 'resume-failed', lastFrom: 'orchestrator', lastBody: 'pending body',
+        },
+      },
+    };
+  }
+
+  test('応答契約が壊れたワーカーは起動せず一度だけ通知し、他へは配送する。直せば配送される', () => {
+    supervisor._setGhApiComments(mockGhApiComments(toBoth));
+    const notices = captureNotices();
+    withTempDir((dir) => {
+      setupWorkspace(dir, { workers });
+      const cp = writeRawContract(dir, 'issue-5-broken', '{broken');
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.deepEqual(r.lines.filter((l) => l.startsWith('DELIVERED:')), ['DELIVERED:issue-5-fix:101']);
+      assert.equal(lastSpawnCalls.length, 1, '壊れた契約のワーカーは起動していない');
+      const about = notices.filter((body) => body.includes(cp));
+      assert.equal(about.length, 1);
+      assert.ok(about[0].includes(parseErrorOfBroken()), '理由を示す');
+      assert.equal(fs.readFileSync(cp, 'utf8'), '{broken');
+
+      fs.rmSync(cp);
+      r.runOnce();
+      assert.ok(r.lines.includes('DELIVERED:issue-5-broken:100'), r.lines.join('\n'));
+    });
+  });
+
+  test('再試行の配送でも、契約が壊れていれば起動せず再試行回数を増やさない', () => {
+    supervisor._setGhApiComments(mockGhApiComments([]));
+    const notices = captureNotices();
+    withTempDir((dir) => {
+      setupWorkspace(dir, {
+        workers: { 'issue-5-broken': workers['issue-5-broken'] },
+        cursors: { 'issue-5-broken': pendingCursor(1) },
+      });
+      const cp = writeRawContract(dir, 'issue-5-broken', '{"type":"artifact-or-message"}');
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.equal(lastSpawnCalls.length, 0);
+      assert.equal(supervisor.readCursor(dir, 'issue-5-broken').pendingDeliveries['200'].retries, 1);
+      assert.equal(notices.filter((body) => body.includes(cp) && body.includes('artifact')).length, 1);
+    });
+  });
+
+  test('配送の断念時に契約が壊れていれば、消さずに通知する', () => {
+    supervisor._setGhApiComments(mockGhApiComments([]));
+    const notices = captureNotices();
+    withTempDir((dir) => {
+      setupWorkspace(dir, {
+        workers: { 'issue-5-broken': workers['issue-5-broken'] },
+        cursors: { 'issue-5-broken': pendingCursor(4) },
+      });
+      // worktree が無いと契約を読む前に配送が失敗し、5回目で断念する。
+      fs.rmSync(path.join(dir, '.gh-maestro', 'worktrees', 'issue-5-broken'), { recursive: true });
+      const cp = writeRawContract(dir, 'issue-5-broken', '{broken');
+
+      runMain(['--workspace', dir]).runOnce();
+
+      assert.equal(fs.readFileSync(cp, 'utf8'), '{broken');
+      assert.ok(notices.some((body) => body.includes(cp)));
+    });
+  });
+
+  test('起動後の後始末で契約が壊れていれば、消さずに配送を確定して一度通知する', () => {
+    const name = 'issue-5-broken';
+    supervisor._setGhApiComments(mockGhApiComments([toBoth[0]]));
+    const notices = captureNotices();
+    withTempDir((dir) => {
+      setupWorkspace(dir, {
+        workers: { [name]: workers[name] },
+        cursors: {
+          [name]: {
+            inFlightDelivery: {
+              commentId: 100, instanceId: 'settle-1', startedAt: TEST_SESSION_START_TIME,
+              from: 'orchestrator', body: '> test', previousInstanceId: null,
+              contract: { type: 'artifact-or-message', artifact: 'pr', issue: 5 },
+            },
+          },
+        },
+      });
+      createReceipt(supervisor.receiptPathFor(dir, name, 'settle-1'), {
+        state: 'launched', pid: 4321, resourceKey: 'a'.repeat(64), instanceId: 'settle-1',
+      });
+      const cp = writeRawContract(dir, name, '{broken');
+
+      const r = runMain(['--workspace', dir]);
+      r.runOnce();
+      r.runOnce();
+
+      assert.deepEqual(r.lines.filter((l) => l.startsWith('DELIVERED:')), [`DELIVERED:${name}:100`]);
+      assert.equal(lastSpawnCalls.length, 0);
+      assert.equal(fs.readFileSync(cp, 'utf8'), '{broken');
+      assert.equal(notices.filter((body) => body.includes(cp)).length, 1);
+    });
+  });
+
   // 起動記録を壊して、起動したかどうかを判定できない状態を作る。
   const undetermined = {
     '中継が失敗した': { relayFails: true },

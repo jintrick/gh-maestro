@@ -1002,20 +1002,86 @@ test('調査結果・context が無い場合は appendix 無しで完走', async
   });
 });
 
-test('壊れた調査結果ファイルは欠落扱いで続行（exit 0・警告のみ）', async () => {
-  await withCouncilEnv(async ({ workspace }) => {
-    const invPath = path.join(workspace, '.gh-maestro', `council-${AUTO_SESSION}.investigation.json`);
-    fs.mkdirSync(path.dirname(invPath), { recursive: true });
-    fs.writeFileSync(invPath, '{ not json', 'utf8');
-    const spawn = makeSpawnSync();
-    const jobs = makePhaseJobs(scenario({ opinion: [{ pid: 'agent-a' }], vote: [{ pid: 'agent-a' }] }));
-    const { mod } = loadModule({ spawn: spawn, resolveConfig: makeResolveConfig({ agents: ['agent-a'] }), phaseJobs: jobs });
-    const r = await runAndCapture(() => mod.runCouncil(args(workspace)));
-    assert.equal(r.code, 0);
-    assert.ok(r.err.includes('corrupt'), '警告を stderr に出す');
-    assert.ok(r.out.includes('COUNCIL_INVEST_POSTED false'));
+function investigationFile(workspace) {
+  return path.join(workspace, '.gh-maestro', `council-${AUTO_SESSION}.investigation.json`);
+}
+
+function loadSoloCouncil(plan) {
+  const jobs = makePhaseJobs(scenario(plan));
+  const loaded = loadModule({ spawn: makeSpawnSync(), resolveConfig: makeResolveConfig({ agents: ['agent-a'] }), phaseJobs: jobs });
+  return { ...loaded, jobs };
+}
+const SOLO_SUCCESS = { opinion: [{ pid: 'agent-a' }], vote: [{ pid: 'agent-a' }] };
+
+const brokenInvestigations = {
+  'JSON構文エラー': { write: (p) => fs.writeFileSync(p, '{ not json', 'utf8'), reason: () => {
+    try { JSON.parse('{ not json'); } catch (error) { return error.message; }
+    return null;
+  } },
+  'スキーマ違反': { write: (p) => fs.writeFileSync(p, JSON.stringify({ findings: 'X' }), 'utf8'), reason: () => 'sources' },
+  '読み取り失敗': { write: (p) => fs.mkdirSync(p), reason: () => 'EISDIR' },
+};
+for (const [kind, { write, reason }] of Object.entries(brokenInvestigations)) {
+  test(`壊れた調査結果ファイル（${kind}）は、GitHub へ書き込まず・ジョブを起動せず exit 2`, async () => {
+    await withCouncilEnv(async ({ workspace }) => {
+      const invPath = investigationFile(workspace);
+      fs.mkdirSync(path.dirname(invPath), { recursive: true });
+      write(invPath);
+      const { mod, gqlCalls, jobs } = loadSoloCouncil(SOLO_SUCCESS);
+      const r = await runAndCapture(() => mod.runCouncil(args(workspace)));
+      assert.equal(r.code, 2);
+      assert.ok(r.err.includes(invPath) && r.err.includes(reason()), r.err);
+      assert.equal(gqlCalls.length, 0);
+      assert.equal(jobs.calls.length, 0);
+    });
   });
-});
+}
+
+// 調査結果を投稿した後、意見フェーズで全滅して停止した議論を作る。
+async function stopAfterInvestigationPosted(workspace) {
+  const invPath = investigationFile(workspace);
+  fs.mkdirSync(path.dirname(invPath), { recursive: true });
+  fs.writeFileSync(invPath, JSON.stringify({ findings: '調査で分かったこと', sources: [] }), 'utf8');
+  const { mod } = loadSoloCouncil({ opinion: [{ pid: 'agent-a', outcomes: ['fail'] }] });
+  const r = await runAndCapture(() => mod.runCouncil(args(workspace)));
+  assert.equal(r.code, 3);
+  return invPath;
+}
+
+for (const status of ['stopped', 'running']) {
+  test(`投稿済みの議論（${status}）の再開でも、調査結果が壊れていれば state を変えず exit 2`, async () => {
+    await withCouncilEnv(async ({ workspace }) => {
+      const invPath = await stopAfterInvestigationPosted(workspace);
+      const statePath = stateFile(workspace, AUTO_SESSION);
+      const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(state.investigationPosted, true);
+      fs.writeFileSync(statePath, JSON.stringify({ ...state, status }), 'utf8');
+      const before = fs.readFileSync(statePath, 'utf8');
+      fs.writeFileSync(invPath, '{ not json', 'utf8');
+
+      const { mod, gqlCalls, jobs } = loadSoloCouncil(SOLO_SUCCESS);
+      const r = await runAndCapture(() => mod.runCouncil(args(workspace, { session: AUTO_SESSION, resume: true })));
+      assert.equal(r.code, 2);
+      assert.ok(r.err.includes(invPath));
+      assert.equal(gqlCalls.length, 0);
+      assert.equal(jobs.calls.length, 0);
+      assert.equal(fs.readFileSync(statePath, 'utf8'), before);
+    });
+  });
+}
+
+const postedResumes = { '正しいファイル': () => {}, 'ファイルなし': (p) => fs.rmSync(p) };
+for (const [kind, change] of Object.entries(postedResumes)) {
+  test(`投稿済みの議論の再開（${kind}）は完走し、調査結果を再投稿しない`, async () => {
+    await withCouncilEnv(async ({ workspace }) => {
+      change(await stopAfterInvestigationPosted(workspace));
+      const { mod, gqlCalls } = loadSoloCouncil(SOLO_SUCCESS);
+      const r = await runAndCapture(() => mod.runCouncil(args(workspace, { session: AUTO_SESSION, resume: true })));
+      assert.equal(r.code, 0, r.err);
+      assert.ok(!gqlCalls.some((c) => String(c.execOpts?.input ?? '').includes('調査で分かったこと')));
+    });
+  });
+}
 
 test('調査結果コメント投稿失敗はフェイルクローズ（exit 2）', async () => {
   await withCouncilEnv(async ({ workspace }) => {

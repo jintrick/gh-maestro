@@ -340,4 +340,32 @@ function atomicWriteText(filePath, content) {
   return filePath;
 }
 
-module.exports = { atomicWriteJson, atomicWriteText, atomicWriteTextPair, renameSyncWithRetry };
+/**
+ * JSON を「まだ無いときだけ」原子的に作る。書きかけの内容が読まれないよう、staging へ
+ * 書き終えてから hard link で最終名を作る。既存ファイルは上書きしない。
+ *
+ * staging 名は末尾が `.json` にならないため、`*.json` だけを読む一覧処理からは見えない。
+ * link が成功した後の staging 削除の失敗は、記録が既に公開済みなので成功として扱い警告する。
+ *
+ * @param {string} filePath
+ * @param {object} data
+ * @returns {string} 作成したファイルパス
+ * @throws {Error} 既にある（code: EEXIST）・ハードリンクを作れない・書き込み失敗
+ */
+function atomicCreateJson(filePath, data) {
+  const stagingPath = stageText(filePath, JSON.stringify(data, null, 2));
+  try {
+    fs.linkSync(stagingPath, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(stagingPath); } catch {}
+    throw error;
+  }
+  try {
+    fs.unlinkSync(stagingPath);
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') process.emitWarning(error);
+  }
+  return filePath;
+}
+
+module.exports = { atomicWriteJson, atomicCreateJson, atomicWriteText, atomicWriteTextPair, renameSyncWithRetry };
