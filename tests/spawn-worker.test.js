@@ -50,6 +50,8 @@ const FAST_CLI_PRELOAD = (() => {
   const processLivenessPath = require.resolve('../scripts/shared/process-liveness');
   const workerLivenessPath = require.resolve('../scripts/shared/worker-liveness');
   const statusPanePath = require.resolve('../scripts/shared/ensure-status-pane');
+  const monitorActivationPath = require.resolve('../scripts/shared/monitor-activation');
+  const closedPrGuardPath = require.resolve('../scripts/shared/closed-pr-guard');
   const source = [
     "'use strict';",
     `const childProcess = require(${JSON.stringify(childProcessPath)});`,
@@ -75,12 +77,24 @@ const FAST_CLI_PRELOAD = (() => {
     'lifecycle._setLiveness(checker);',
     `const lease = require(${JSON.stringify(leasePath)});`,
     'lease._setLiveness(checker);',
+    `const monitorActivation = require(${JSON.stringify(monitorActivationPath)});`,
+    'if (process.env.GHM_TEST_ISOLATE_DOWNSTREAM === "1") {',
+    `  const closedPrGuard = require(${JSON.stringify(closedPrGuardPath)});`,
+    '  closedPrGuard.checkClosedPr = () => { throw new Error("PASSED_MONITOR_GUARD"); };',
+    '}',
     'if (process.env.GHM_TEST_MONITOR_STATE === "down") {',
     '  lease.isResidentLeaseLive = () => false;',
+    '  monitorActivation.readActiveMonitor = () => ({ schemaVersion: 1, instanceId: "inst-1", pid: process.pid, sessionId: "s", paneId: null, activatedNonce: null });',
     '} else if (process.env.GHM_TEST_MONITOR_STATE === "unknown") {',
     '  lease.isResidentLeaseLive = () => { const e = new Error("endpoint unknown"); e.code = "LIVENESS_UNKNOWN"; throw e; };',
+    '  monitorActivation.readActiveMonitor = () => ({ schemaVersion: 1, instanceId: "inst-1", pid: process.pid, sessionId: "s", paneId: null, activatedNonce: null });',
+    '} else if (process.env.GHM_TEST_MONITOR_STATE === "real") {',
+    '  lease.isResidentLeaseLive = () => true;',
     '} else {',
     '  lease.isResidentLeaseLive = () => true;',
+    '  lease.createResidentLeaseStore = () => ({ read: () => ({ instanceId: "test-inst", pid: process.pid }) });',
+    '  monitorActivation.readActiveMonitor = () => ({ schemaVersion: 1, instanceId: "test-inst", pid: process.pid, sessionId: "s", paneId: null, activatedNonce: null });',
+    '  monitorActivation.readActivationSignal = () => null;',
     '}',
     `const statusPane = require(${JSON.stringify(statusPanePath)});`,
     "statusPane.ensureStatusPane = () => ({ ok: false, stage: 'test', error: 'injected' });",
@@ -1056,23 +1070,52 @@ test('inspectLocalBranchForWorktreeRetry: 判定できない各失敗種別は�
   }
 });
 
-test('ensureMonitorRunning: 監視未稼働（false）または生死判定不能（例外）ではフェイルクローズで拒否する', () => {
-  assert.doesNotThrow(() => ensureMonitorRunning('/tmp/ws', () => true));
-  assert.throws(
-    () => ensureMonitorRunning('/tmp/ws', () => false),
-    /稼働していないためワーカーを起動できません/,
-  );
-  assert.throws(
-    () => ensureMonitorRunning('/tmp/ws', () => {
-      const err = new Error('endpoint unknown');
-      err.code = 'LIVENESS_UNKNOWN';
-      throw err;
-    }),
-    /endpoint unknown/,
-  );
+test('ensureMonitorRunning: 稼働中記録・lease一致・ペイン一致・状態一致の全条件を検証し、不整合は MONITOR_NOT_RUNNING で拒否する', () => {
+  const baseActive = {
+    schemaVersion: 1,
+    instanceId: 'inst-1',
+    pid: process.pid,
+    sessionId: 'sess-1',
+    paneId: '7',
+    activatedNonce: 'n1',
+  };
+  const baseSignal = {
+    schemaVersion: 1,
+    state: 'active',
+    sessionId: 'sess-1',
+    nonce: 'n1',
+    paneId: '7',
+    reason: 'resume',
+  };
+  const runGuard = (overrides = {}) => ensureMonitorRunning('/tmp/ws', {
+    env: { WEZTERM_PANE: '7' },
+    readActiveMonitorFn: () => baseActive,
+    isResidentLeaseLiveFn: () => true,
+    readResidentLeaseFn: () => ({ instanceId: 'inst-1', pid: process.pid }),
+    readActivationSignalFn: () => baseSignal,
+    ...overrides,
+  });
+
+  // 全一致なら通過
+  assert.doesNotThrow(() => runGuard());
+
+  // 1. activeMonitor 不在（25秒待機中 / 非配送 msg-poll）
+  assert.throws(() => runGuard({ readActiveMonitorFn: () => null }), { code: 'MONITOR_NOT_RUNNING' });
+  // 2. lease 死亡 / 非配送 instanceId 不一致
+  assert.throws(() => runGuard({ isResidentLeaseLiveFn: () => false }), { code: 'MONITOR_NOT_RUNNING' });
+  assert.throws(() => runGuard({ readResidentLeaseFn: () => ({ instanceId: 'other-inst', pid: process.pid }) }), { code: 'MONITOR_NOT_RUNNING' });
+  // 3. 強制終了の残骸（ペイン不一致）
+  assert.throws(() => runGuard({ env: { WEZTERM_PANE: '99' } }), { code: 'MONITOR_NOT_RUNNING' });
+  // 4. 切替済み（standby）または新合図と nonce 不一致（残骸 / 待機中）
+  assert.throws(() => runGuard({ readActivationSignalFn: () => ({ ...baseSignal, state: 'standby', reason: 'switch-away' }) }), { code: 'MONITOR_NOT_RUNNING' });
+  assert.throws(() => runGuard({ readActivationSignalFn: () => ({ ...baseSignal, nonce: 'n2' }) }), { code: 'MONITOR_NOT_RUNNING' });
+  // 5. 生死判定不能例外はそのままフェイルクローズ
+  assert.throws(() => runGuard({
+    isResidentLeaseLiveFn: () => { const e = new Error('endpoint unknown'); e.code = 'LIVENESS_UNKNOWN'; throw e; },
+  }), { code: 'LIVENESS_UNKNOWN' });
 });
 
-test('CLI: 監視未稼働または生死判定不能のときは worktree を作らず終了コード 1 で拒否する', () => {
+test('CLI: 監視未稼働または生死判定不能のときは監視ガードで拒否され、後続処理へ進まず worktree を作らない', () => {
   ensureGitTemplate();
   for (const state of ['down', 'unknown']) {
     const dir = tempDirScope.mkdtemp('ghm-spawn-no-mon-');
@@ -1092,10 +1135,34 @@ test('CLI: 監視未稼働または生死判定不能のときは worktree を�
       '--short-prompt', 'do work',
     ], {
       encoding: 'utf8',
-      env: { ...process.env, GHM_TEST_MONITOR_STATE: state },
+      env: { ...process.env, GHM_TEST_MONITOR_STATE: state, GHM_TEST_ISOLATE_DOWNSTREAM: '1' },
     });
 
     assert.equal(r.status, 1, `monitor=${state} で拒否されること: stderr=${r.stderr}`);
+    const expectedCode = state === 'down' ? /\[MONITOR_NOT_RUNNING\]/ : /\[LIVENESS_UNKNOWN\]/;
+    assert.match(r.stderr, expectedCode, '監視確認による拒否コードが出力されること');
+    assert.doesNotMatch(r.stderr, /PASSED_MONITOR_GUARD/, '監視ガードより後ろへ進まないこと');
     assert.equal(fs.existsSync(path.join(ws, '.gh-maestro', 'worktrees')), false, 'worktree を作らない');
   }
+
+  // 監視ガードを通過した場合は隔離した下流（PASSED_MONITOR_GUARD）まで到達することを対照確認
+  const passDir = tempDirScope.mkdtemp('ghm-spawn-pass-mon-');
+  const passWs = path.join(passDir, 'ws');
+  fs.cpSync(gitTemplate, passWs, { recursive: true });
+  readStateLib.initializeState(passWs, 'orchestrator', { sessionId: TEST_SESSION_ID });
+  const passRes = spawnSync(process.execPath, [
+    '--require', FAST_CLI_PRELOAD,
+    SCRIPT,
+    '--skill', 'gh-maestro-coder',
+    '--issue', '5',
+    '--description', 'implement',
+    '--repo', 'owner/repo',
+    '--workspace', passWs,
+    '--session-id', TEST_SESSION_ID,
+    '--short-prompt', 'do work',
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, GHM_TEST_ISOLATE_DOWNSTREAM: '1' },
+  });
+  assert.match(passRes.stderr, /PASSED_MONITOR_GUARD/, '監視稼働時はガードを通過して下流へ進むこと');
 });

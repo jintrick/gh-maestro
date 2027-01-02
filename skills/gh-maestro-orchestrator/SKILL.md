@@ -290,7 +290,7 @@ plugin monitorの停止、slow state、worker-statusの復旧詳細はmonitor-re
 
 ### 強制終了後の /resume による復旧
 
-Claude Code が強制終了したあとで会話を戻す場合は、`/gh-maestro` を再実行せず、`claude --resume` または起動済み Claude Code 内の `/resume` で会話を戻す。plugin monitor は `when: "always"` で待機起動しており、セッション ID の直接一致または `orchestrator-resume-hook.js` が書く復旧シグナルを検知して、残った旧 monitor を停止したうえで監視（受信・配送・PR 監視）を自動で再開する。セッション内 `/resume` では直後の通知欠落窓を避けるため25秒の安定待機後に初回スキャンを行う。ワーカー記録（`workers.json`）と PR 監視対象（`pr-monitor-target.json`）は保持され、orchestrator のコンテキストも増えない。監視が稼働していない状態では `spawn-worker.js` がワーカー起動を拒否する。詳細は `monitor-recovery.md` を参照する。
+Claude Code が強制終了したあとで会話を戻す場合は、`/gh-maestro` を再実行せず、`claude --resume` または起動済み Claude Code 内の `/resume` で会話を戻す。plugin monitor は `when: "always"` で待機起動しており、セッション ID の直接一致または `orchestrator-resume-hook.js` が書く復旧シグナルを検知して、残った旧 monitor を停止したうえで監視（受信・配送・PR 監視）を自動で再開する。セッション内 `/resume` では直後の通知欠落窓を避けるため25秒の安定待機後に初回スキャンを行う。同じペインで非 orchestrator 会話へ切り替えた（`/resume` / `/clear`）ときは稼働中の監視・待機を停止して standby に戻り、切り替え先の会話に通知を流さない。ワーカー記録（`workers.json`）と PR 監視対象（`pr-monitor-target.json`）は保持され、orchestrator のコンテキストも増えない。実際に監視を開始した配送 monitor の記録（`orchestrator-active-monitor.json`）と状態が揃っていないときは、`spawn-worker.js` がワーカー起動を拒否する。詳細は `monitor-recovery.md` を参照する。
 
 ### ワーカーの役割・モデル配分と起動
 

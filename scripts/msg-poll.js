@@ -41,9 +41,21 @@ const {
   cleanup: lifecycleCleanup,
 } = require('./process-lifecycle');
 const processLiveness = require('./shared/process-liveness');
-const { acquireResidentLease, msgPollRole } = require('./shared/worker-lease');
+const {
+  acquireResidentLease,
+  isResidentLeaseLive,
+  createResidentLeaseStore,
+  roleLeaseKey,
+  msgPollRole,
+  MSGPOLL_ORCHESTRATOR_ROLE,
+} = require('./shared/worker-lease');
 const { readMarkedSessionId, markerPath } = require('./orchestrator-stop-hook');
-const { readActivationSignal, activationSignalPath } = require('./shared/monitor-activation');
+const {
+  readActivationSignal,
+  activationSignalPath,
+  writeActiveMonitor,
+  clearActiveMonitorIfMatches,
+} = require('./shared/monitor-activation');
 const {
   listUnprocessedResidentAuditEvents,
   removeResidentAuditEvent,
@@ -411,6 +423,7 @@ function main(argsOverride, opts = {}) {
   const role = msgPollRole(self);
   let residentLease = null;
   let residentIdentity = null;
+  let residentInstanceId = null;
   // plugin monitor の起動失敗は、stderr だけでは orchestrator に届かない。
   const notifyStartupFailure = (message) => {
     if (deliveryEnabled) writeOut(formatResidentNotification('msg-poll.js', message));
@@ -451,6 +464,8 @@ function main(argsOverride, opts = {}) {
         return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode, intervalMs, residentLease: null };
       }
       residentLease = res;
+      const leaseEntry = createResidentLeaseStore(workspace).read(roleLeaseKey(role));
+      residentInstanceId = leaseEntry && leaseEntry.instanceId ? leaseEntry.instanceId : null;
     } catch (e) {
       notifyStartupFailure(`⚠️ 監視の排他を取得できないため monitor を終了します: ${e.message}`);
       writeErr(`msg-poll: 監視の排他を取得できません。${e.message}`);
@@ -953,6 +968,7 @@ function main(argsOverride, opts = {}) {
     waitMs,
     residentLease,
     residentIdentity,
+    residentInstanceId,
     issueArg,
     releaseDelivery,
     deliveryEnabled,
@@ -1039,24 +1055,41 @@ function evaluateActivationStep({
   claudeSessionId,
   paneId = null,
   initialNonce = null,
+  allowDirectMatch = true,
   runtimeRoot,
   resumeSettleMs = RESUME_SETTLE_MS,
+  readActivationSignalFn = readActivationSignal,
+  readMarkedSessionIdFn = readMarkedSessionId,
 }) {
-  const signal = readActivationSignal(activationSignalPath(workspace, runtimeRoot));
+  const signal = readActivationSignalFn(activationSignalPath(workspace, runtimeRoot));
   if (
     signal
     && signal.nonce !== initialNonce
     && (signal.paneId === null || signal.paneId === paneId)
   ) {
+    if (signal.state === 'active') {
+      return {
+        activated: true,
+        reason: signal.reason,
+        settleMs: signal.reason === 'resume' ? resumeSettleMs : 0,
+        nonce: signal.nonce,
+        sessionId: signal.sessionId,
+      };
+    }
     return {
-      activated: true,
-      reason: signal.reason,
-      settleMs: signal.reason === 'resume' ? resumeSettleMs : 0,
+      activated: false,
+      standbySignalNonce: signal.nonce,
     };
   }
-  const markedSessionId = readMarkedSessionId(markerPath(workspace, runtimeRoot));
-  if (markedSessionId && claudeSessionId && markedSessionId === claudeSessionId) {
-    return { activated: true, reason: 'direct', settleMs: 0 };
+  const markedSessionId = readMarkedSessionIdFn(markerPath(workspace, runtimeRoot));
+  if (allowDirectMatch && markedSessionId && claudeSessionId && markedSessionId === claudeSessionId) {
+    return {
+      activated: true,
+      reason: 'direct',
+      settleMs: 0,
+      nonce: signal ? signal.nonce : null,
+      sessionId: claudeSessionId,
+    };
   }
   return { activated: false };
 }
@@ -1065,7 +1098,7 @@ function evaluateActivationStep({
  * orchestrator のセッション一致または起動・復旧シグナルを待機する。
  *
  * @param {object} params
- * @returns {Promise<{ activated: boolean, aborted?: boolean, reason?: string, settleMs?: number }>}
+ * @returns {Promise<{ activated: boolean, aborted?: boolean, reason?: string, settleMs?: number, nonce?: string|null, sessionId?: string|null, allowDirectMatch?: boolean }>}
  */
 async function waitForOrchestratorActivation({
   workspace,
@@ -1074,26 +1107,204 @@ async function waitForOrchestratorActivation({
   runtimeRoot,
   pollMs = STANDBY_POLL_MS,
   resumeSettleMs = RESUME_SETTLE_MS,
+  allowDirectMatch: initialAllowDirectMatch = true,
+  initialNonce: providedInitialNonce,
   signal: abortSignal,
   sleepFn = sleepWithAbort,
+  readActivationSignalFn = readActivationSignal,
+  readMarkedSessionIdFn = readMarkedSessionId,
 }) {
-  const initialSignal = readActivationSignal(activationSignalPath(workspace, runtimeRoot));
-  const initialNonce = initialSignal ? initialSignal.nonce : null;
+  let initialNonce = providedInitialNonce;
+  if (initialNonce === undefined) {
+    const initialSignal = readActivationSignalFn(activationSignalPath(workspace, runtimeRoot));
+    initialNonce = initialSignal ? initialSignal.nonce : null;
+  }
+  let allowDirectMatch = initialAllowDirectMatch;
   while (true) {
     if (abortSignal && abortSignal.aborted) {
-      return { activated: false, aborted: true };
+      return { activated: false, aborted: true, allowDirectMatch };
     }
     const step = evaluateActivationStep({
       workspace,
       claudeSessionId,
       paneId,
       initialNonce,
+      allowDirectMatch,
       runtimeRoot,
       resumeSettleMs,
+      readActivationSignalFn,
+      readMarkedSessionIdFn,
     });
-    if (step.activated) return step;
+    if (step.standbySignalNonce) {
+      initialNonce = step.standbySignalNonce;
+      allowDirectMatch = false;
+    }
+    if (step.activated) {
+      return { ...step, allowDirectMatch };
+    }
     await sleepFn(pollMs, abortSignal);
   }
+}
+
+function releaseResultLease(result) {
+  if (!result) return;
+  if (typeof result.releaseDelivery === 'function') result.releaseDelivery();
+  if (result.residentLease && typeof result.residentLease.release === 'function') {
+    result.residentLease.release();
+  }
+}
+
+/**
+ * orchestrator の plugin monitor を同一プロセス内で standby ⇄ active 循環させる。
+ * 終了シグナル（abortSignal）が来るまで終了せず、停止完了後に次の合図を受け付ける。
+ *
+ * @param {object} opts
+ */
+async function runPluginMonitorLifecycle({
+  rawArgs,
+  workspace,
+  claudeSessionId,
+  paneId = null,
+  runtimeRoot,
+  pollMs = STANDBY_POLL_MS,
+  resumeSettleMs = RESUME_SETTLE_MS,
+  signal: abortSignal,
+  sleepFn = sleepWithAbort,
+  startMonitorFn = (args) => main(args, { streamOutput: true }),
+  registerProcessFn = registerProcess,
+  lifecycleCleanupFn = lifecycleCleanup,
+  runPluginMonitorFn = runPluginMonitor,
+  writeActiveMonitorFn = writeActiveMonitor,
+  clearActiveMonitorFn = clearActiveMonitorIfMatches,
+  readActivationSignalFn = readActivationSignal,
+  readMarkedSessionIdFn = readMarkedSessionId,
+  writeOut = (line) => process.stdout.write(`${line}\n`),
+  writeErr = (line) => process.stderr.write(`${line}\n`),
+  pid = process.pid,
+}) {
+  const initialSig = readActivationSignalFn(activationSignalPath(workspace, runtimeRoot));
+  let lastHandledNonce = initialSig ? initialSig.nonce : null;
+  let allowDirectMatch = true;
+
+  const isAborted = () => Boolean(abortSignal && abortSignal.aborted);
+
+  while (!isAborted()) {
+    const activation = await waitForOrchestratorActivation({
+      workspace,
+      claudeSessionId,
+      paneId,
+      runtimeRoot,
+      pollMs,
+      resumeSettleMs,
+      allowDirectMatch,
+      initialNonce: lastHandledNonce,
+      signal: abortSignal,
+      sleepFn,
+      readActivationSignalFn,
+      readMarkedSessionIdFn,
+    });
+    if (activation.aborted) break;
+    allowDirectMatch = activation.allowDirectMatch;
+    if (activation.nonce !== undefined && activation.nonce !== null) {
+      lastHandledNonce = activation.nonce;
+    }
+
+    const result = startMonitorFn(rawArgs);
+    for (const l of (result.errLines || [])) writeErr(l);
+
+    if (result.code !== 0) {
+      releaseResultLease(result);
+      return { exitCode: result.code };
+    }
+    if (result.scanOnce === null) {
+      releaseResultLease(result);
+      for (const l of (result.lines || [])) writeOut(l);
+      return { exitCode: 0 };
+    }
+
+    registerProcessFn(result.workspace, {
+      processRef: result.residentIdentity,
+      script: 'msg-poll.js',
+      workerName: null,
+    });
+    const instanceId = result.residentInstanceId || `pid-${pid}`;
+
+    let settleInterruptedBySwitchAway = false;
+    let settleInterruptedByNewActive = false;
+    if ((activation.settleMs || 0) > 0) {
+      let remaining = activation.settleMs;
+      while (remaining > 0 && !isAborted()) {
+        const stepMs = Math.min(pollMs, remaining);
+        await sleepFn(stepMs, abortSignal);
+        remaining -= stepMs;
+        if (isAborted()) break;
+        const nextSignal = readActivationSignalFn(activationSignalPath(workspace, runtimeRoot));
+        if (
+          nextSignal
+          && nextSignal.nonce !== lastHandledNonce
+          && (nextSignal.paneId === null || nextSignal.paneId === paneId)
+        ) {
+          if (nextSignal.state === 'standby') {
+            lastHandledNonce = nextSignal.nonce;
+            allowDirectMatch = false;
+            settleInterruptedBySwitchAway = true;
+          } else {
+            settleInterruptedByNewActive = true;
+          }
+          break;
+        }
+      }
+    }
+
+    if (isAborted() || settleInterruptedBySwitchAway || settleInterruptedByNewActive) {
+      lifecycleCleanupFn(result.workspace);
+      releaseResultLease(result);
+      if (isAborted()) break;
+      continue;
+    }
+
+    const pluginMonitor = runPluginMonitorFn({
+      workspace: result.workspace,
+      scan: result.scanOnce,
+      intervalMs: result.intervalMs,
+      writeOut,
+      previousStopError: result.previousStopError,
+    });
+    writeActiveMonitorFn(result.workspace, {
+      instanceId,
+      pid,
+      sessionId: activation.sessionId || claudeSessionId || null,
+      paneId,
+      activatedNonce: activation.nonce ?? null,
+      runtimeRoot,
+    });
+
+    while (!isAborted()) {
+      await sleepFn(pollMs, abortSignal);
+      if (isAborted()) break;
+      const nextSignal = readActivationSignalFn(activationSignalPath(workspace, runtimeRoot));
+      if (
+        nextSignal
+        && nextSignal.nonce !== lastHandledNonce
+        && (nextSignal.paneId === null || nextSignal.paneId === paneId)
+      ) {
+        if (nextSignal.state === 'standby') {
+          lastHandledNonce = nextSignal.nonce;
+          allowDirectMatch = false;
+        }
+        break;
+      }
+    }
+
+    await pluginMonitor.stop().catch((e) => {
+      writeErr(`msg-poll: PR監視の停止に失敗しました: ${e.message}`);
+    });
+    clearActiveMonitorFn(result.workspace, instanceId, runtimeRoot);
+    lifecycleCleanupFn(result.workspace);
+    releaseResultLease(result);
+  }
+
+  return { exitCode: 0 };
 }
 
 async function runCliEntry(rawArgs = process.argv.slice(2)) {
@@ -1106,7 +1317,6 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
   const isWait = !parsedForCli.help && !hasValidationErrors && !parsedForCli.onceMode && parsedForCli.waitArg != null;
   const isContinuous = !parsedForCli.help && !hasValidationErrors && !parsedForCli.onceMode && !isWait;
 
-  let settleMs = 0;
   if (
     isContinuous
     && parsedForCli.self === 'orchestrator'
@@ -1116,27 +1326,28 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
     const ws = resolveWorkspace(parsedForCli.workspaceArg);
     if (!ws) process.exit(0);
 
-    const standbyAbort = new AbortController();
-    const onStandbySignal = () => standbyAbort.abort();
-    process.on('SIGINT', onStandbySignal);
-    process.on('SIGTERM', onStandbySignal);
-    let activation;
+    const lifecycleAbort = new AbortController();
+    const onStopSignal = () => lifecycleAbort.abort();
+    process.on('SIGINT', onStopSignal);
+    process.on('SIGTERM', onStopSignal);
+
     try {
-      activation = await waitForOrchestratorActivation({
+      const outcome = await runPluginMonitorLifecycle({
+        rawArgs,
         workspace: ws,
         claudeSessionId: process.env.CLAUDE_CODE_SESSION_ID,
         paneId: process.env.WEZTERM_PANE || null,
-        signal: standbyAbort.signal,
+        signal: lifecycleAbort.signal,
       });
+      process.exit(outcome.exitCode || 0);
     } catch (e) {
       process.stderr.write(`msg-poll: ${e.message}\n`);
       process.exit(1);
     } finally {
-      process.off('SIGINT', onStandbySignal);
-      process.off('SIGTERM', onStandbySignal);
+      process.off('SIGINT', onStopSignal);
+      process.off('SIGTERM', onStopSignal);
     }
-    if (activation.aborted) process.exit(0);
-    settleMs = activation.settleMs || 0;
+    return;
   }
 
   // 継続モード・--wait モードでは scanOnce の出力をリアルタイムに stdout へ流す
@@ -1145,10 +1356,7 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
   // role lease の解放は main() の成功・失敗を問わず、全 exit 経路で行う。
   // main() が lease を取得していない（help・エラー・--once）場合は null で no-op。
   function releaseResidentLease() {
-    if (typeof result.releaseDelivery === 'function') result.releaseDelivery();
-    if (result.residentLease && typeof result.residentLease.release === 'function') {
-      result.residentLease.release();
-    }
+    releaseResultLease(result);
   }
 
   // 初期エラー／help はここで出力
@@ -1233,7 +1441,6 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
   let intervalHandle = null;
   let pluginMonitor = null;
   let stopping = false;
-  const settleAbort = new AbortController();
 
   function finishCleanup() {
     lifecycleCleanup(result.workspace);
@@ -1244,7 +1451,6 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
   function cleanup() {
     if (stopping) return;
     stopping = true;
-    settleAbort.abort();
     if (intervalHandle) clearInterval(intervalHandle);
     if (!pluginMonitor) return finishCleanup();
     // lease は最後に放す。PR監視の停止中に、次の monitor が PR 監視を始めないようにする。
@@ -1257,10 +1463,6 @@ async function runCliEntry(rawArgs = process.argv.slice(2)) {
   process.on('SIGTERM', cleanup);
 
   if (result.deliveryEnabled) {
-    if (settleMs > 0) {
-      await sleepWithAbort(settleMs, settleAbort.signal);
-      if (stopping) return;
-    }
     pluginMonitor = runPluginMonitor({
       workspace: result.workspace,
       scan: sc,
@@ -1297,6 +1499,7 @@ module.exports = {
   RESUME_SETTLE_MS,
   evaluateActivationStep,
   waitForOrchestratorActivation,
+  runPluginMonitorLifecycle,
   sleepWithAbort,
   // 内部ロジックの単体テスト用
   parseArgs,

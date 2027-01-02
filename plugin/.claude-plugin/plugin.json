@@ -29,6 +29,19 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/orchestrator-resume-hook.js"
+            ],
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [

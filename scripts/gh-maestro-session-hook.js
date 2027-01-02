@@ -255,6 +255,7 @@ function recordOrchestratorSession(workspace, options = {}) {
     if (writeSignal) {
       const env = options.env || process.env;
       writeSignal(workspace, {
+        state: 'active',
         sessionId,
         reason: 'session-start',
         paneId: env.WEZTERM_PANE || null,

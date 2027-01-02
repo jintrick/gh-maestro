@@ -1,26 +1,36 @@
 #!/usr/bin/env node
 'use strict';
 
-// gh-maestro plugin の SessionStart（matcher: resume）hook から呼ばれる。
-// 起動済みの Claude Code の中で /resume したとき、戻した会話が orchestrator なら
-// 待機中の plugin monitor へ復旧シグナルを書く。stdout には何も出さない。
+// gh-maestro plugin の SessionStart（matcher: resume / clear）hook から呼ばれる。
+// orchestrator 会話への /resume、および稼働中・settle 待機中ペインからの別会話への
+// 切替（/resume <other>, /clear）を検知して待機中・稼働中 plugin monitor へ合図を書く。
+// stdout には何も出力しない。
 
 const fs = require('fs');
-const { parseFlags } = require('./shared/workspace');
-const { parseHookInput, resolveOrchestratorWorkspace } = require('./orchestrator-stop-hook');
-const { writeActivationSignal } = require('./shared/monitor-activation');
+const { parseFlags, resolveWorkspace } = require('./shared/workspace');
+const { parseHookInput, readMarkedSessionId, markerPath } = require('./orchestrator-stop-hook');
+const { isWorkerIdentity } = require('./shared/resident-force-guard');
+const {
+  writeActivationSignal,
+  readActivationSignal,
+  activationSignalPath,
+  readActiveMonitor,
+  activeMonitorPath,
+} = require('./shared/monitor-activation');
 
-const USAGE = `orchestrator-resume-hook.js — /resume 時に orchestrator の監視復旧シグナルを書くhook
+const USAGE = `orchestrator-resume-hook.js — SessionStart(resume/clear)時に監視の切替・復旧合図を書くhook
 
 Usage:
-  node orchestrator-resume-hook.js            SessionStart（resume）hook
+  node orchestrator-resume-hook.js            SessionStart（resume / clear）hook
   node orchestrator-resume-hook.js --help | -h
 
 hook の入力JSON（session_id, cwd）を標準入力から読む（TTYならエラー）。
-session_id が /gh-maestro のセッション初期化で記録されたIDと一致するときだけ、
-runtime 領域の orchestrator-monitor-activation.json へ復旧シグナル（reason: "resume"）を書く。
+GH_MAESTRO_WORKER がワーカー名（ヘッドレスワーカー・Review Manager 等）のときは何も書かず終了コード0。
+orchestrator セッション記録が無い、または workspace を解決できないときは何も書かず終了コード0。
+session_id が記録と一致するときは state: "active", reason: "resume" を書く。
+一致しないときは、稼働中または settle 待機中の監視と同じペインから切り替えた場合だけ
+state: "standby", reason: "switch-away" を書く（別ペインの会話は無視する）。
 stdout には何も出力しない（orchestrator のコンテキストを増やさない）。
-一致しないとき・記録が無いとき・workspace を解決できないときは何もせず終了コード0。
 記録ファイルが破損している場合や入力不正時は修復せず終了コード1。`;
 
 const SPEC = {
@@ -35,14 +45,50 @@ const SPEC = {
  * @returns {object|null} 書き込んだシグナル。対象外なら null
  */
 function runResumeHook(input, deps = {}) {
-  const workspace = resolveOrchestratorWorkspace(input, deps);
-  if (!workspace) return null;
   const env = deps.env || process.env;
+  if (isWorkerIdentity(env.GH_MAESTRO_WORKER)) return null;
+
+  const resolveWorkspaceFn = deps.resolveWorkspaceFn || resolveWorkspace;
+  const workspace = resolveWorkspaceFn(env.CLAUDE_PROJECT_DIR || input.cwd);
+  if (!workspace) return null;
+
+  const markedSessionId = readMarkedSessionId(markerPath(workspace, deps.runtimeRoot));
+  if (!markedSessionId) return null;
+
+  const paneId = env.WEZTERM_PANE || null;
   const writeSignal = deps.writeActivationSignalFn || writeActivationSignal;
+
+  if (input.session_id === markedSessionId) {
+    return writeSignal(workspace, {
+      state: 'active',
+      sessionId: input.session_id,
+      reason: 'resume',
+      paneId,
+      runtimeRoot: deps.runtimeRoot,
+      now: deps.now,
+      randomUUID: deps.randomUUID,
+    });
+  }
+
+  const readActiveFn = deps.readActiveMonitorFn || readActiveMonitor;
+  const readSignalFn = deps.readActivationSignalFn || readActivationSignal;
+  const matchesPane = (targetPane) => targetPane === null || targetPane === paneId;
+
+  const activeMonitor = readActiveFn(activeMonitorPath(workspace, deps.runtimeRoot));
+  const currentSignal = readSignalFn(activationSignalPath(workspace, deps.runtimeRoot));
+
+  const isActivePane = Boolean(activeMonitor && matchesPane(activeMonitor.paneId));
+  const isSettlingPane = Boolean(
+    currentSignal && currentSignal.state === 'active' && matchesPane(currentSignal.paneId),
+  );
+
+  if (!isActivePane && !isSettlingPane) return null;
+
   return writeSignal(workspace, {
+    state: 'standby',
     sessionId: input.session_id,
-    reason: 'resume',
-    paneId: env.WEZTERM_PANE || null,
+    reason: 'switch-away',
+    paneId,
     runtimeRoot: deps.runtimeRoot,
     now: deps.now,
     randomUUID: deps.randomUUID,

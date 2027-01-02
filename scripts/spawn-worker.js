@@ -67,6 +67,12 @@ const {
   isRolelessWorkerName,
 } = require('./shared/roleless-worker');
 const { prepareScriptGuidance } = require('./shared/orchestrator-guidance');
+const {
+  activeMonitorPath,
+  readActiveMonitor,
+  activationSignalPath,
+  readActivationSignal,
+} = require('./shared/monitor-activation');
 
 const defaultEnsureStatusPane = ensureStatusPaneLib;
 let _ensureStatusPane = defaultEnsureStatusPane;
@@ -594,16 +600,51 @@ function inspectLocalBranchForWorktreeRetry({
   return { status: 'has_unmerged_commits', baseRef, aheadCount };
 }
 
-function ensureMonitorRunning(targetWorkspace, isResidentLeaseLiveFn = workerLease.isResidentLeaseLive) {
+function ensureMonitorRunning(targetWorkspace, opts = {}) {
+  const resolvedOpts = typeof opts === 'function' ? { isResidentLeaseLiveFn: opts } : opts;
+  const env = resolvedOpts.env || process.env;
+  const isResidentLeaseLiveFn = resolvedOpts.isResidentLeaseLiveFn || workerLease.isResidentLeaseLive;
+  const readResidentLeaseFn = resolvedOpts.readResidentLeaseFn
+    || ((ws, role) => workerLease.createResidentLeaseStore(ws).read(workerLease.roleLeaseKey(role)));
+  const readActiveMonitorFn = resolvedOpts.readActiveMonitorFn || readActiveMonitor;
+  const readActivationSignalFn = resolvedOpts.readActivationSignalFn || readActivationSignal;
+  const runtimeRoot = resolvedOpts.runtimeRoot;
+
+  const failGuard = (message) => {
+    const error = new Error(message);
+    error.code = 'MONITOR_NOT_RUNNING';
+    throw error;
+  };
+
+  const activeMonitor = readActiveMonitorFn(activeMonitorPath(targetWorkspace, runtimeRoot));
+  if (!activeMonitor) {
+    failGuard('orchestrator の稼働中監視記録が見つかりません。/resume または Claude Code を再起動して監視を復旧してください');
+  }
+
   const live = isResidentLeaseLiveFn({
     workspace: targetWorkspace,
     role: workerLease.MSGPOLL_ORCHESTRATOR_ROLE,
   });
   if (!live) {
-    throw new Error(
+    failGuard(
       'orchestrator の監視（msg-poll --plugin-monitor）が稼働していないためワーカーを起動できません。'
       + '/resume または Claude Code を再起動して監視を復旧してください',
     );
+  }
+
+  const leaseEntry = readResidentLeaseFn(targetWorkspace, workerLease.MSGPOLL_ORCHESTRATOR_ROLE);
+  if (!leaseEntry || leaseEntry.instanceId !== activeMonitor.instanceId) {
+    failGuard('稼働中監視記録と resident lease の instanceId が一致しません');
+  }
+
+  const callerPane = env.WEZTERM_PANE || null;
+  if (callerPane && activeMonitor.paneId && callerPane !== activeMonitor.paneId) {
+    failGuard('稼働中監視記録のペインが現在のペインと一致しません');
+  }
+
+  const signal = readActivationSignalFn(activationSignalPath(targetWorkspace, runtimeRoot));
+  if (signal && (signal.state !== 'active' || activeMonitor.activatedNonce !== signal.nonce)) {
+    failGuard('orchestrator の監視が現在の会話状態と一致していません（待機中または切替済み）');
   }
 }
 
@@ -802,6 +843,7 @@ const logPath      = spec.logPath;
 try {
   ensureMonitorRunning(workspace);
 } catch (e) {
+  if (e && e.code) console.error(`spawn-worker: [${e.code}] ${e.message}`);
   fail(e.message);
 }
 

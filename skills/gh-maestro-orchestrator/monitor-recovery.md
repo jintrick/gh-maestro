@@ -7,9 +7,10 @@
 - `/gh-maestro` を一度も実行していないワークスペースや非 orchestrator 会話では、待機状態に留まり、lease 取得・GitHub ポーリング・既存監視の奪取を行わない。
 - `/gh-maestro` 実行時（`/clear`・`/resume`・`/branch` で会話 ID が変わった後を含む）は、`gh-maestro-session-hook.js` の記録・起動シグナル（`reason: "session-start"`）または `CLAUDE_CODE_SESSION_ID` 一致により即座に稼働する。
 - 強制終了後に `claude --resume <会話ID>` で起動し直した場合は、`CLAUDE_CODE_SESSION_ID` の一致により即座に稼働する。
-- 起動済みの Claude Code の中で `/resume` した場合は、`SessionStart`（`matcher: "resume"`）の `orchestrator-resume-hook.js` が復旧シグナル（`reason: "resume"`）を書き、同じペインの待機 monitor が即座に旧 monitor を停止して lease を引き継いだうえで、`/resume` 直後の通知欠落窓を避けるため 25 秒待機してから初回スキャンを開始する。これにより `/gh-maestro` を再実行せずにワーカー記録と PR 監視対象を保持したまま復旧できる。
+- 起動済みの Claude Code の中で `/resume` した場合は、`SessionStart`（`matcher: "resume"` / `"clear"`）の `orchestrator-resume-hook.js` が復旧シグナル（`state: "active", reason: "resume"`）を書き、同じペインの待機 monitor が即座に旧 monitor を停止して lease を引き継いだうえで、`/resume` 直後の通知欠落窓を避けるため 25 秒待機してから初回スキャンを開始する。これにより `/gh-maestro` を再実行せずにワーカー記録と PR 監視対象を保持したまま復旧できる。
+- 同じペインで稼働中または 25 秒待機中に別の会話へ切り替えた（`/resume` / `/clear`）場合は、`orchestrator-resume-hook.js` が `state: "standby", reason: "switch-away"` を書き、monitor は監視を停止し `orchestrator-active-monitor.json` と lease を解放して待機状態へ戻る（以降の直接一致では再稼働せず、新しい `active` 合図まで待機する）。別ペインの非 orchestrator 会話や `GH_MAESTRO_WORKER` を持つワーカー会話は合図を書かない。
 
-通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次の対話型セッションで `/resume` または `/gh-maestro` によりplugin monitorが稼働したとき、残ったmonitorと子、旧版の受信監視・PR監視を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。監視が稼働していない状態では、`spawn-worker.js` がワーカーの起動を拒否する。
+通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次の対話型セッションで `/resume` または `/gh-maestro` によりplugin monitorが稼働したとき、残ったmonitorと子、旧版の受信監視・PR監視を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。実際に受信・PR監視を開始した配送 monitor だけが `orchestrator-active-monitor.json` を書き、残骸 monitor・非配送 `msg-poll`・25 秒待機中・切替後などこの記録と一致しない状態では `spawn-worker.js` がワーカーの起動を拒否する。
 
 ## install後の確認
 
