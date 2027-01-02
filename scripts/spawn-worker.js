@@ -36,9 +36,10 @@ const { checkAgentExists } = require('./shared/agent-exec');
 const { launchAgentHeadless } = require('./shared/headless-launch');
 const { buildNormalWorkerLaunchSpec } = require('./shared/worker-factory');
 const { isWorkerAlive, observeWorker } = require('./shared/worker-liveness');
+const workerLease = require('./shared/worker-lease');
 const { createNormalWorkerStore, acquireLease: acquireWorkerLease, isLeaseLive,
         activateLease: activateWorkerLease, releaseLease: releaseWorkerLease,
-        acquireLeaseLock, releaseLeaseLock } = require('./shared/worker-lease');
+        acquireLeaseLock, releaseLeaseLock } = workerLease;
 const { killProcessTree } = require('./shared/kill-tree');
 const { worktreeAdd } = require('./shared/git-worktree');
 const { removeWorktreeWithLinkGuard } = require('./shared/worktree-removal');
@@ -118,6 +119,8 @@ Usage: node spawn-worker.js --skill <skill-name> --issue <N> --description <desc
                             [--guidance-signal <name>]
 
 Arguments:
+  orchestrator の監視（msg-poll --plugin-monitor）が稼働していない場合、または
+  生存確認ができない場合はワーカーを起動せず終了コード 1 で拒否する。
   --skill <name>          起動するワーカースキル名
   --issue <N>             ワーカーのアンカー Issue（正の整数）
   --description <desc>    ワーカーの説明。workerName（worktreeディレクトリ名・gitブランチ名・
@@ -591,6 +594,19 @@ function inspectLocalBranchForWorktreeRetry({
   return { status: 'has_unmerged_commits', baseRef, aheadCount };
 }
 
+function ensureMonitorRunning(targetWorkspace, isResidentLeaseLiveFn = workerLease.isResidentLeaseLive) {
+  const live = isResidentLeaseLiveFn({
+    workspace: targetWorkspace,
+    role: workerLease.MSGPOLL_ORCHESTRATOR_ROLE,
+  });
+  if (!live) {
+    throw new Error(
+      'orchestrator の監視（msg-poll --plugin-monitor）が稼働していないためワーカーを起動できません。'
+      + '/resume または Claude Code を再起動して監視を復旧してください',
+    );
+  }
+}
+
 module.exports = {
   shouldPruneStaleWorker,
   cleanupRolelessWorkers,
@@ -600,6 +616,7 @@ module.exports = {
   ensureStatusPaneForWorkspace,
   activateLaunchedWorkerLease,
   inspectLocalBranchForWorktreeRetry,
+  ensureMonitorRunning,
   WORKER_ENDPOINT_WAIT_MS,
   _setEnsureStatusPane: (fn) => { _ensureStatusPane = fn || defaultEnsureStatusPane; },
   _setRecordCycleEvent: (fn) => { _recordCycleEvent = fn || recordCycleEvent; },
@@ -781,6 +798,12 @@ try {
 const workerName   = spec.workerName;
 const worktreeDir  = spec.worktreeDir;
 const logPath      = spec.logPath;
+
+try {
+  ensureMonitorRunning(workspace);
+} catch (e) {
+  fail(e.message);
+}
 
 // 同名のクローズ済みPRが残るブランチは再提出先にならないため、リース取得や
 // worktree作成などの副作用より前に起動を止める。照会不能も安全側へ倒す。

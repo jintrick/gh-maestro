@@ -21,7 +21,6 @@ test('plugin manifest and monitors: a fixed interactive session monitor has no d
 
   for (const entry of monitors) {
     assert.deepEqual(Object.keys(entry).sort(), ['command', 'description', 'name', 'when']);
-    assert.equal(entry.when, 'on-skill-invoke:gh-maestro');
     assert.match(entry.command, /^node "/);
     assert.match(entry.command, /\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\//);
     assert.match(entry.command, /\$\{CLAUDE_PROJECT_DIR\}/);

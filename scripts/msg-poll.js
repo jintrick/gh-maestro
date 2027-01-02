@@ -42,6 +42,8 @@ const {
 } = require('./process-lifecycle');
 const processLiveness = require('./shared/process-liveness');
 const { acquireResidentLease, msgPollRole } = require('./shared/worker-lease');
+const { readMarkedSessionId, markerPath } = require('./orchestrator-stop-hook');
+const { readActivationSignal, activationSignalPath } = require('./shared/monitor-activation');
 const {
   listUnprocessedResidentAuditEvents,
   removeResidentAuditEvent,
@@ -83,7 +85,11 @@ Options:
                           多重起動を検知して exit 1 する）。
   --plugin-monitor       Claude Code plugin monitor から起動されたことをregistryへ記録する。
                           orchestrator の継続モードでこれを指定したときだけ、ワーカーへの配送と
-                          PR監視も同じプロセスで行う。
+                          PR監視も同じプロセスで行う。CLAUDE_CODE_SESSION_ID が設定されている場合は
+                          orchestrator セッションの一致または /resume・/gh-maestro の起動シグナルを
+                          待機してから監視を開始し、/resume 経由のときは通知安定のため
+                          25秒待機後に初回スキャンを開始する。workspace を解決できない場合は
+                          何も出力せず終了コード 0 で終了する。
   --hang-threshold-sec <sec>
                           ワーカーのログ更新がこの秒数を超えて止まったらハングの疑いを通知する
                           （正の整数。既定: ${DEFAULT_HANG_THRESHOLD_MS / 1000}）。配送を行う起動でだけ指定できる。
@@ -332,13 +338,18 @@ function main(argsOverride, opts = {}) {
     return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0 };
   }
 
+  const isOrchestratorPluginMonitor = isOrchestrator && pluginMonitor && !onceMode && !waitMode;
+
   const workspace = resolveWorkspace(parsed.workspaceArg);
   if (!workspace) {
+    if (isOrchestratorPluginMonitor) {
+      return { code: 0, lines: out, errLines: err, scanOnce: null, onceMode: true, intervalMs: 0 };
+    }
     writeErr('msg-poll: ワークスペースを解決できません。--workspace を指定するか、.gh-maestro/ のあるディレクトリで実行してください。');
     return { code: 1, lines: out, errLines: err, scanOnce: null, onceMode: false, intervalMs: 0 };
   }
 
-  const deliveryEnabled = isOrchestrator && pluginMonitor && !onceMode && !waitMode;
+  const deliveryEnabled = isOrchestratorPluginMonitor;
   let hangThresholdMs = DEFAULT_HANG_THRESHOLD_MS;
   if (hangThresholdArg != null) {
     if (!deliveryEnabled || !/^[1-9]\d*$/.test(hangThresholdArg)) {
@@ -992,9 +1003,100 @@ async function runWaitMode(result) {
 
 // ── CLI エントリポイント ──────────────────────────────────────────────────
 
-if (require.main === module) {
-  const rawArgs = process.argv.slice(2);
+const STANDBY_POLL_MS = 1000;
+const RESUME_SETTLE_MS = 25000;
 
+function sleepWithAbort(ms, abortSignal) {
+  if (ms <= 0 || (abortSignal && abortSignal.aborted)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(() => {
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * standby 中の plugin monitor が稼働へ遷移すべきか1回分を判定する。
+ *
+ * @param {object} params
+ * @param {string} params.workspace
+ * @param {string|null} params.claudeSessionId 起動時に受け取った CLAUDE_CODE_SESSION_ID
+ * @param {string|null} params.paneId 自身の WEZTERM_PANE（無ければ null）
+ * @param {string|null} params.initialNonce standby 開始時点で既にあったシグナルの nonce
+ * @param {string} [params.runtimeRoot]
+ * @param {number} [params.resumeSettleMs]
+ * @returns {{ activated: boolean, reason?: string, settleMs?: number }}
+ */
+function evaluateActivationStep({
+  workspace,
+  claudeSessionId,
+  paneId = null,
+  initialNonce = null,
+  runtimeRoot,
+  resumeSettleMs = RESUME_SETTLE_MS,
+}) {
+  const signal = readActivationSignal(activationSignalPath(workspace, runtimeRoot));
+  if (
+    signal
+    && signal.nonce !== initialNonce
+    && (signal.paneId === null || signal.paneId === paneId)
+  ) {
+    return {
+      activated: true,
+      reason: signal.reason,
+      settleMs: signal.reason === 'resume' ? resumeSettleMs : 0,
+    };
+  }
+  const markedSessionId = readMarkedSessionId(markerPath(workspace, runtimeRoot));
+  if (markedSessionId && claudeSessionId && markedSessionId === claudeSessionId) {
+    return { activated: true, reason: 'direct', settleMs: 0 };
+  }
+  return { activated: false };
+}
+
+/**
+ * orchestrator のセッション一致または起動・復旧シグナルを待機する。
+ *
+ * @param {object} params
+ * @returns {Promise<{ activated: boolean, aborted?: boolean, reason?: string, settleMs?: number }>}
+ */
+async function waitForOrchestratorActivation({
+  workspace,
+  claudeSessionId,
+  paneId = null,
+  runtimeRoot,
+  pollMs = STANDBY_POLL_MS,
+  resumeSettleMs = RESUME_SETTLE_MS,
+  signal: abortSignal,
+  sleepFn = sleepWithAbort,
+}) {
+  const initialSignal = readActivationSignal(activationSignalPath(workspace, runtimeRoot));
+  const initialNonce = initialSignal ? initialSignal.nonce : null;
+  while (true) {
+    if (abortSignal && abortSignal.aborted) {
+      return { activated: false, aborted: true };
+    }
+    const step = evaluateActivationStep({
+      workspace,
+      claudeSessionId,
+      paneId,
+      initialNonce,
+      runtimeRoot,
+      resumeSettleMs,
+    });
+    if (step.activated) return step;
+    await sleepFn(pollMs, abortSignal);
+  }
+}
+
+async function runCliEntry(rawArgs = process.argv.slice(2)) {
   // main() と同じ parseArgs() を再利用する（解析ロジックを2箇所に分けない）。
   const parsedForCli = parseArgs(rawArgs);
   // 検証エラー（未知引数・値欠落等）がある場合は main() がエラー終了するため、
@@ -1004,8 +1106,41 @@ if (require.main === module) {
   const isWait = !parsedForCli.help && !hasValidationErrors && !parsedForCli.onceMode && parsedForCli.waitArg != null;
   const isContinuous = !parsedForCli.help && !hasValidationErrors && !parsedForCli.onceMode && !isWait;
 
+  let settleMs = 0;
+  if (
+    isContinuous
+    && parsedForCli.self === 'orchestrator'
+    && parsedForCli.pluginMonitor
+    && process.env.CLAUDE_CODE_SESSION_ID
+  ) {
+    const ws = resolveWorkspace(parsedForCli.workspaceArg);
+    if (!ws) process.exit(0);
+
+    const standbyAbort = new AbortController();
+    const onStandbySignal = () => standbyAbort.abort();
+    process.on('SIGINT', onStandbySignal);
+    process.on('SIGTERM', onStandbySignal);
+    let activation;
+    try {
+      activation = await waitForOrchestratorActivation({
+        workspace: ws,
+        claudeSessionId: process.env.CLAUDE_CODE_SESSION_ID,
+        paneId: process.env.WEZTERM_PANE || null,
+        signal: standbyAbort.signal,
+      });
+    } catch (e) {
+      process.stderr.write(`msg-poll: ${e.message}\n`);
+      process.exit(1);
+    } finally {
+      process.off('SIGINT', onStandbySignal);
+      process.off('SIGTERM', onStandbySignal);
+    }
+    if (activation.aborted) process.exit(0);
+    settleMs = activation.settleMs || 0;
+  }
+
   // 継続モード・--wait モードでは scanOnce の出力をリアルタイムに stdout へ流す
-  const result = main(undefined, { streamOutput: isContinuous || isWait });
+  const result = main(rawArgs, { streamOutput: isContinuous || isWait });
 
   // role lease の解放は main() の成功・失敗を問わず、全 exit 経路で行う。
   // main() が lease を取得していない（help・エラー・--once）場合は null で no-op。
@@ -1029,7 +1164,7 @@ if (require.main === module) {
   }
 
   if (result.scanOnce === null) {
-    // --help
+    // --help または非 gh-maestro プロジェクトでの静かな終了
     releaseResidentLease();
     for (const l of result.lines) process.stdout.write(l + '\n');
     process.exit(0);
@@ -1098,6 +1233,7 @@ if (require.main === module) {
   let intervalHandle = null;
   let pluginMonitor = null;
   let stopping = false;
+  const settleAbort = new AbortController();
 
   function finishCleanup() {
     lifecycleCleanup(result.workspace);
@@ -1108,6 +1244,7 @@ if (require.main === module) {
   function cleanup() {
     if (stopping) return;
     stopping = true;
+    settleAbort.abort();
     if (intervalHandle) clearInterval(intervalHandle);
     if (!pluginMonitor) return finishCleanup();
     // lease は最後に放す。PR監視の停止中に、次の monitor が PR 監視を始めないようにする。
@@ -1120,6 +1257,10 @@ if (require.main === module) {
   process.on('SIGTERM', cleanup);
 
   if (result.deliveryEnabled) {
+    if (settleMs > 0) {
+      await sleepWithAbort(settleMs, settleAbort.signal);
+      if (stopping) return;
+    }
     pluginMonitor = runPluginMonitor({
       workspace: result.workspace,
       scan: sc,
@@ -1132,6 +1273,10 @@ if (require.main === module) {
     intervalHandle = setInterval(sc, result.intervalMs);
     // interval は unref しない — イベントループを維持する
   }
+}
+
+if (require.main === module) {
+  runCliEntry();
 }
 
 // ── テスト用 export ──────────────────────────────────────────────────────
@@ -1148,6 +1293,11 @@ module.exports = {
   _setParentLiveness: (value) => { _parentLiveness = value || processLiveness; },
   main,
   runWaitMode,
+  STANDBY_POLL_MS,
+  RESUME_SETTLE_MS,
+  evaluateActivationStep,
+  waitForOrchestratorActivation,
+  sleepWithAbort,
   // 内部ロジックの単体テスト用
   parseArgs,
   parseMarker,

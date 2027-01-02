@@ -14,6 +14,7 @@ const { parseFlags, resolveWorkspace } = require('./shared/workspace');
 const { parseJsonText } = require('./shared/json-file');
 const { stripAnsi } = require('./shared/strip-ansi');
 const { markOrchestratorSession } = require('./orchestrator-stop-hook');
+const { writeActivationSignal } = require('./shared/monitor-activation');
 
 const USAGE = `gh-maestro-session-hook.js — /gh-maestro のセッション開始hook
 
@@ -242,6 +243,8 @@ function recordOrchestratorSession(workspace, options = {}) {
   if (isStdinTTY()) return '';
   const readStdin = options.readStdinFn || (() => fs.readFileSync(0, 'utf8'));
   const mark = options.markSessionFn || markOrchestratorSession;
+  const writeSignal = options.writeActivationSignalFn
+    || (options.markSessionFn ? null : writeActivationSignal);
   try {
     const input = parseJsonText(readStdin());
     const sessionId = input && typeof input === 'object' ? input.session_id : undefined;
@@ -249,6 +252,15 @@ function recordOrchestratorSession(workspace, options = {}) {
       return 'gh-maestro-session-hook: hook入力に session_id が無いため、orchestratorセッションを記録しませんでした（通知は送られません）\n';
     }
     mark(workspace, sessionId);
+    if (writeSignal) {
+      const env = options.env || process.env;
+      writeSignal(workspace, {
+        sessionId,
+        reason: 'session-start',
+        paneId: env.WEZTERM_PANE || null,
+        runtimeRoot: options.runtimeRoot,
+      });
+    }
     return '';
   } catch (error) {
     return `gh-maestro-session-hook: orchestratorセッションを記録できませんでした（通知は送られません）: ${error.message}\n`;
