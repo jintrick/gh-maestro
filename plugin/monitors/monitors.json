@@ -3,6 +3,6 @@
     "name": "gh-maestro-monitor",
     "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/msg-poll.js\" orchestrator --plugin-monitor --workspace \"${CLAUDE_PROJECT_DIR}\"",
     "description": "Deliver gh-maestro messages and monitor pull requests for the interactive session.",
-    "when": "on-skill-invoke:gh-maestro"
+    "when": "always"
   }
 ]

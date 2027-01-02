@@ -288,6 +288,10 @@ plugin monitorの停止、slow state、worker-statusの復旧詳細はmonitor-re
 
 同じセッションでコンパクションが起きると、gh-maestro pluginのhook（scripts/orchestrator-compact-hook.js）が、/gh-maestroを実行したセッションに限って再読込を指示する。要約に残った記憶で手順を進めない。このスキルを読み込み直し、「中断中の作業の再開」の1で現在工程を読み取り、その工程の手順書を開き直して続ける。PR監視target・monitor・worktree・ワーカープロセスは残っているので、同2の再設定はしない。/gh-maestroの起動手順もやり直さない。セッション変数が要約から失われていたら、値を推測せず人間に示す。
 
+### 強制終了後の /resume による復旧
+
+Claude Code が強制終了したあとで会話を戻す場合は、`/gh-maestro` を再実行せず、`claude --resume` または起動済み Claude Code 内の `/resume` で会話を戻す。plugin monitor は `when: "always"` で待機起動しており、セッション ID の直接一致または `orchestrator-resume-hook.js` が書く復旧シグナルを検知して、残った旧 monitor を停止したうえで監視（受信・配送・PR 監視）を自動で再開する。セッション内 `/resume` では直後の通知欠落窓を避けるため25秒の安定待機後に初回スキャンを行う。ワーカー記録（`workers.json`）と PR 監視対象（`pr-monitor-target.json`）は保持され、orchestrator のコンテキストも増えない。監視が稼働していない状態では `spawn-worker.js` がワーカー起動を拒否する。詳細は `monitor-recovery.md` を参照する。
+
 ### ワーカーの役割・モデル配分と起動
 
 各ワーカーの特長を理解し、タスクに応じて自律的に選ぶ。
@@ -363,10 +367,10 @@ repoはworkspaceのgit remoteから解決してもよい。assistantはorchestra
 
 ### セッションのplugin monitorとワーカーへの配送
 
-セッション開始時、他のタスクより前に/gh-maestroを実行する。インストール済みpluginの固定monitor 1つが、受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorを手動で張り直したり、msg-poll.jsにIssue別引数を追加したりしない。
+セッション開始時、他のタスクより前に/gh-maestroを実行する。インストール済みpluginの固定monitor 1つ（`when: "always"` で待機起動し、`/gh-maestro` または orchestrator の `/resume` で稼働する）が、受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorを手動で張り直したり、msg-poll.jsにIssue別引数を追加したりしない。
 理由と経緯: docs/adr/0041-monitors-run-as-plugin-for-session-lifetime.md
 
-plugin monitorは対話型セッションでだけ起動する。通常のセッション終了はClaude Codeがmonitorとその子を停止する。Claude Codeを強制終了した場合はmonitorが残ることがあり、次のセッションでmonitorが起動すると、残ったmonitorと子を止めて引き継ぐ。後から起動したmonitorが有効な世代となる。現在のセッションでNEW_MESSAGEがstdoutへ届くことを確認し、前セッションのstdoutには依存しない。重複・停止時の確認はmonitor-recovery.mdを参照し、plugin管理monitorを手動で重複起動しない。
+plugin monitorは対話型セッションでだけ起動する。gh-maestro を使っていないプロジェクト（ワークスペースを解決できない場合）では何も出力せず終了コード 0 で終了し、`/gh-maestro` 未実行のワークスペースや非 orchestrator 会話では待機状態に留まって既存監視を奪わない。通常のセッション終了はClaude Codeがmonitorとその子を停止する。Claude Codeを強制終了した場合はmonitorが残ることがあり、次のセッションで `claude --resume` または `/resume` により復旧したmonitor、あるいは新たに `/gh-maestro` を実行したmonitorが、残ったmonitorと子を止めて引き継ぐ。後から起動・復旧したmonitorが有効な世代となる。現在のセッションでNEW_MESSAGEがstdoutへ届くことを確認し、前セッションのstdoutには依存しない。重複・停止時の確認はmonitor-recovery.mdを参照し、plugin管理monitorを手動で重複起動しない。
 
 msg-send.jsの追加指示は、orchestratorのplugin monitor（`msg-poll.js`）が配送する。配送のために起動する常駐はなく、監視が動いていない間の指示はIssueに残り、次に監視が起動した後で届く。配送の出来事と診断は `$WORKSPACE/.gh-maestro/worker-delivery.log` に追記され、stdoutには出ない。作業中で未報告のworkerには追加指示を送れず、拒否本文はファイルへ退避される。報告を待ち、報告と退避本文を統合して一度に送る。worker終了後に送る、gh issue commentで直接投稿する等の迂回はしない。
 

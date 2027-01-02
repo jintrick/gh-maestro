@@ -20,6 +20,7 @@ const {
   parseWorkerArgs,
   ensureStatusPaneForWorkspace,
   inspectLocalBranchForWorktreeRetry,
+  ensureMonitorRunning,
   _setEnsureStatusPane,
 } = require(SCRIPT);
 const readStateLib = require('../scripts/shared/read-state');
@@ -74,6 +75,13 @@ const FAST_CLI_PRELOAD = (() => {
     'lifecycle._setLiveness(checker);',
     `const lease = require(${JSON.stringify(leasePath)});`,
     'lease._setLiveness(checker);',
+    'if (process.env.GHM_TEST_MONITOR_STATE === "down") {',
+    '  lease.isResidentLeaseLive = () => false;',
+    '} else if (process.env.GHM_TEST_MONITOR_STATE === "unknown") {',
+    '  lease.isResidentLeaseLive = () => { const e = new Error("endpoint unknown"); e.code = "LIVENESS_UNKNOWN"; throw e; };',
+    '} else {',
+    '  lease.isResidentLeaseLive = () => true;',
+    '}',
     `const statusPane = require(${JSON.stringify(statusPanePath)});`,
     "statusPane.ensureStatusPane = () => ({ ok: false, stage: 'test', error: 'injected' });",
     'if (process.env.GHM_TEST_CAPTURE_AGENT_ARGV) {',
@@ -1045,5 +1053,49 @@ test('inspectLocalBranchForWorktreeRetry: 判定できない各失敗種別は�
       spawnSyncFn: tc.fn,
     });
     assert.equal(result.status, 'unknown', `${tc.name} は unknown になること`);
+  }
+});
+
+test('ensureMonitorRunning: 監視未稼働（false）または生死判定不能（例外）ではフェイルクローズで拒否する', () => {
+  assert.doesNotThrow(() => ensureMonitorRunning('/tmp/ws', () => true));
+  assert.throws(
+    () => ensureMonitorRunning('/tmp/ws', () => false),
+    /稼働していないためワーカーを起動できません/,
+  );
+  assert.throws(
+    () => ensureMonitorRunning('/tmp/ws', () => {
+      const err = new Error('endpoint unknown');
+      err.code = 'LIVENESS_UNKNOWN';
+      throw err;
+    }),
+    /endpoint unknown/,
+  );
+});
+
+test('CLI: 監視未稼働または生死判定不能のときは worktree を作らず終了コード 1 で拒否する', () => {
+  ensureGitTemplate();
+  for (const state of ['down', 'unknown']) {
+    const dir = tempDirScope.mkdtemp('ghm-spawn-no-mon-');
+    const ws = path.join(dir, 'ws');
+    fs.cpSync(gitTemplate, ws, { recursive: true });
+    readStateLib.initializeState(ws, 'orchestrator', { sessionId: TEST_SESSION_ID });
+
+    const r = spawnSync(process.execPath, [
+      '--require', FAST_CLI_PRELOAD,
+      SCRIPT,
+      '--skill', 'gh-maestro-coder',
+      '--issue', '5',
+      '--description', 'implement',
+      '--repo', 'owner/repo',
+      '--workspace', ws,
+      '--session-id', TEST_SESSION_ID,
+      '--short-prompt', 'do work',
+    ], {
+      encoding: 'utf8',
+      env: { ...process.env, GHM_TEST_MONITOR_STATE: state },
+    });
+
+    assert.equal(r.status, 1, `monitor=${state} で拒否されること: stderr=${r.stderr}`);
+    assert.equal(fs.existsSync(path.join(ws, '.gh-maestro', 'worktrees')), false, 'worktree を作らない');
   }
 });

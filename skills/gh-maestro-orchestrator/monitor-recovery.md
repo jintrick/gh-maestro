@@ -1,8 +1,15 @@
 # 監視・配送系の異常時対応（参照専用）
 
-対話型セッションでは、Claude Code plugin の monitor `gh-maestro-monitor` 1つが、`msg-poll.js orchestrator --plugin-monitor` の1プロセスで受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorツールは既定5分、最大30分で終了するため、`persistent` を付けたり、30分ごとに同じMonitorを張り直したりしてはならない。
+対話型セッションでは、Claude Code plugin の monitor `gh-maestro-monitor` 1つが、`when: "always"` で起動し、`msg-poll.js orchestrator --plugin-monitor` の1プロセスで受信監視、ワーカーへの配送、PR監視を行う。通常のMonitorツールは既定5分、最大30分で終了するため、`persistent` を付けたり、30分ごとに同じMonitorを張り直したりしてはならない。
 
-通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次の対話型セッションでplugin monitorが起動したとき、残ったmonitorと子、旧版の受信監視・PR監視を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。
+`gh-maestro-monitor` は待機状態（standby）から始まり、以下の条件を満たしたときだけ稼働状態（active）になる:
+- ワークスペースを解決できない（gh-maestro を使っていない）プロジェクトでは、stdout/stderr に何も出力せず終了コード 0 で静かに終了する。
+- `/gh-maestro` を一度も実行していないワークスペースや非 orchestrator 会話では、待機状態に留まり、lease 取得・GitHub ポーリング・既存監視の奪取を行わない。
+- `/gh-maestro` 実行時（`/clear`・`/resume`・`/branch` で会話 ID が変わった後を含む）は、`gh-maestro-session-hook.js` の記録・起動シグナル（`reason: "session-start"`）または `CLAUDE_CODE_SESSION_ID` 一致により即座に稼働する。
+- 強制終了後に `claude --resume <会話ID>` で起動し直した場合は、`CLAUDE_CODE_SESSION_ID` の一致により即座に稼働する。
+- 起動済みの Claude Code の中で `/resume` した場合は、`SessionStart`（`matcher: "resume"`）の `orchestrator-resume-hook.js` が復旧シグナル（`reason: "resume"`）を書き、同じペインの待機 monitor が即座に旧 monitor を停止して lease を引き継いだうえで、`/resume` 直後の通知欠落窓を避けるため 25 秒待機してから初回スキャンを開始する。これにより `/gh-maestro` を再実行せずにワーカー記録と PR 監視対象を保持したまま復旧できる。
+
+通常のセッション終了ではClaude Codeがplugin monitorとその子を停止する。Claude Codeを強制終了するとmonitorが残ることがある。次の対話型セッションで `/resume` または `/gh-maestro` によりplugin monitorが稼働したとき、残ったmonitorと子、旧版の受信監視・PR監視を停止して引き継ぐ。通常のMonitorツールへ手動再接続せず、後発monitorから通知が届くことを確認する。plugin monitors は対話型セッション専用で、`-p` の非対話実行では起動しない。監視が稼働していない状態では、`spawn-worker.js` がワーカーの起動を拒否する。
 
 ## install後の確認
 
@@ -12,9 +19,9 @@
 
 ## monitorの確認
 
-1. `/gh-maestro` を実行した現在の対話型セッションに、plugin monitor `gh-maestro-monitor` がロードされていることを確認する。
+1. `/gh-maestro` を実行した、または `/resume` で復旧した現在の対話型セッションに、plugin monitor `gh-maestro-monitor` がロードされていることを確認する。
 2. `node "{{SCRIPTS_PATH}}/process-lifecycle.js" status --workspace $WORKSPACE --script msg-poll.js` でregistryの事実を確認する。生存していても、別セッションのstdoutを現在の画面へ届ける根拠にはしない。
-3. Claude Codeの強制終了後に残ったmonitorは、次の対話型セッションで自動引き継ぎされる。monitorの起動後に現在のセッションへ通知が届くことを確認する。pluginのロード失敗・引き継ぎ後のmonitor終了・`NEW_MESSAGE` の欠落が続く場合は、対話型セッションを起動し直す。復旧が止まり人間の対応が必要なときだけ、停止している通知経路と必要な操作を示して尋ねる。手動でmonitorを重複起動しない。
+3. Claude Codeの強制終了後に残ったmonitorは、次の対話型セッションで `/resume`（`claude --resume` またはセッション内 `/resume`）または `/gh-maestro` を実行した時点で自動引き継ぎされる。monitorの稼働後に現在のセッションへ通知が届くことを確認する。pluginのロード失敗・引き継ぎ後のmonitor終了・`NEW_MESSAGE` の欠落が続く場合は、対話型セッションを起動し直し `/resume` で戻す。復旧が止まり人間の対応が必要なときだけ、停止している通知経路と必要な操作を示して尋ねる。手動でmonitorを重複起動しない。
 
 `RESIDENT_NOTIFICATION` の `source` が `msg-poll.js` の場合は受信監視の通知である。監視の排他を取得できない通知ではmonitor全体が終了しているので、本文の理由とPIDを確認して原因を解消し、セッションを起動し直す。リポジトリを解決できない通知では、解決できしだい受信と配送が自動で始まる。巡回の例外の通知ではmonitorは動き続けるので、本文の理由を確認して原因を解消する。
 
